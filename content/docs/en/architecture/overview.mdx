@@ -1,9 +1,11 @@
 ---
 title: "Architecture Overview"
-description: "Five-layer system architecture, module dependencies, and data flow from user message to AI response."
+description: "Request path through interface, gateway, orchestrator, harness, and storage, plus module dependencies and the data flow from user message to AI response."
 ---
 
-Aleph is organized into five horizontal layers that form a clean processing pipeline: **Interface**, **Gateway**, **Orchestrator**, **Harness**, and **Storage**. Every user message traverses these layers top-to-bottom; every response travels back up. This page maps the full system, shows how modules depend on one another, and traces a request through the entire lifecycle.
+Aleph is organized into five horizontal stages that form a clean processing pipeline: **Interface**, **Gateway**, **Orchestrator**, **Harness**, and **Storage**. Every user message traverses these stages top-to-bottom; every response travels back up. This page maps the full system, shows how modules depend on one another, and traces a request through the entire lifecycle.
+
+This pipeline is the **request path** — the order in which a message travels. It is not the axis along which the agent is built. For that, see [Runtime Layers](/docs/en/architecture/runtime-layers): Prompt → Context → Harness → Loop → Graph, each with one owner and one job.
 
 For deeper dives into individual subsystems, see [Gateway Architecture](./gateway), [Harness](./harness), [Session Service](./session-service), [Tool Architecture](./tools), and [Memory System](./memory).
 
@@ -26,6 +28,8 @@ Aleph's architecture is built on four principles that govern every design decisi
 ---
 
 ## System Layers
+
+The five stages below are the request path. They describe where a message goes, not what the agent is made of.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -141,6 +145,24 @@ The Harness layer runs the core intelligence loop. When a message arrives, `Agen
 ### Layer 5: Storage
 
 The bottom layer provides persistent storage and state management. **Memory** uses SQLite with `sqlite-vec` extension for vector search, plus markdown notes and wikilink graphs. **Resilience** stores task recovery and state in SQLite. **Config** persists settings via TOML files and key management. See [Memory System](./memory) for details.
+
+---
+
+## Request Path Is Not the Build Axis
+
+The five stages above answer "where does a message go". They do not answer "how is the agent built". Those are different questions, and mixing them produces diagrams that look tidy but hide the actual ownership boundaries.
+
+The build axis is five layers, each with a single owner:
+
+| Build layer | Owns | Code |
+|-------------|------|------|
+| **Prompt** | Everything the model is told | `src/thinker/`, `src/harness/agent/prompt.rs` |
+| **Context** | The working set that survives compaction | `src/context/` |
+| **Harness** | The think→act loop itself | `src/harness/` |
+| **Loop** | Goals, wakes, and strategies across turns | `src/looping/`, `src/goal/`, `src/strategy/` |
+| **Graph** | Governance topology across loops | `src/loop_graph/` |
+
+Two consequences follow. First, the Gateway and Orchestrator are *request-path* stages, not build layers: they route and dispatch, but they do not think. Second, the capability plane (`src/capability/`) cuts across every build layer — anything externally composable is a Capability, whichever layer mounts it. [Runtime Layers](/docs/en/architecture/runtime-layers) develops this axis layer by layer.
 
 ---
 
