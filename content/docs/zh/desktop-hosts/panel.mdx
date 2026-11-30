@@ -3,7 +3,7 @@ title: "Panel 宿主"
 description: "Leptos WASM 与 TSX Panel 的构建产物、嵌入方式和 Gateway 传输"
 ---
 
-默认发布路径由 NSH WebView 加载 Gateway 提供的 Leptos/WASM Panel；浏览器也打开同一地址。TSX AppView 是 macOS 上显式启用的开发入口。
+默认发布路径由 NSH WebView 加载 Gateway 提供的 Leptos/WASM Panel；浏览器也打开同一地址。TSX AppView 是迁移候选：保持 opt-in（`tsx-panel` 构建覆盖 macOS、Linux 与 Windows），生产入口仍是 Leptos。
 
 ## Panel 是什么
 
@@ -45,7 +45,7 @@ Web 打包不会自动启用静态路由。将 Gateway 配置 `[gateway]` 下的
 
 ### 编译开关
 
-`tsx-panel` 默认关闭，当前接入的是 macOS 的 NSH JS 运行时（`desktop/nsh-shell/Cargo.toml`、`desktop/nsh-shell/src/app.rs`）。开启后，如果 `bundle.js` 或 `capabilities.json` 缺失，构建会失败并提示先运行 `just panel-tsx-bundle`（`desktop/nsh-shell/build.rs`）。
+`tsx-panel` 默认关闭，接入的是 macOS、Linux 与 Windows 的 NSH JS 运行时（`desktop/nsh-shell/Cargo.toml`、`desktop/nsh-shell/src/app.rs`、`desktop/nsh-shell/src/panel_surface/`）。开启后，如果 `bundle.js` 或 `capabilities.json` 缺失，构建会失败并提示先运行 `just panel-tsx-bundle`（`desktop/nsh-shell/build.rs`）。
 
 ### 原生组件 `aleph/panel-surface`
 
@@ -74,9 +74,9 @@ Web 打包不会自动启用静态路由。将 Gateway 配置 `[gateway]` 下的
 
 ### 选择渲染器
 
-在支持 `tsx-panel` 的构建中，非 QA 启动设置 `ALEPH_SHELL_PANEL=tsx` 会挂载 `aleph/panel-surface`；未设置时挂载 `web_view`，不同时运行两者。无效或不受支持的显式选择会让壳拒绝启动，而不是回退到 WebView（`desktop/nsh-shell/src/app.rs`）。
+在支持 `tsx-panel` 的构建中，非 QA 启动设置 `ALEPH_SHELL_PANEL=tsx` 会挂载 `aleph/panel-surface`；未设置时挂载 `web_view`，不同时运行两者。无效或不受支持的显式选择会让壳拒绝启动，而不是回退到 WebView（`desktop/nsh-shell/src/cli.rs`）。
 
-在 macOS 上，先用 `--desktop-ipc` 指定 socket 路径并启动 Gateway（`src/bin/aleph-server/cli.rs`），再运行：
+在 macOS 与 Linux 上，先用 `--desktop-ipc` 指定 socket 路径并启动 Gateway（`src/bin/aleph-server/cli.rs`），再运行：
 
 ```sh
 just shell-tsx-dev /absolute/path/to/socket
@@ -114,7 +114,7 @@ WebView 桥接使用带 `kind` 标签的 JSON。`shared/protocol/src/panel_shell
 | 渲染路径 | 到 Gateway 的传输 | 认证与准入 |
 |---|---|---|
 | Leptos（浏览器或 WebView） | 旧 `/ws` 上的 WebSocket JSON-RPC（`interfaces/webchat/src/context.rs`、`src/gateway/server/mod.rs`）。 | 沿用旧入口的认证；`system.hello` 只协商协议，不建立调用者身份（`src/gateway/server/connection/upgrade.rs`、`src/gateway/handlers/system_hello.rs`）。 |
-| TSX（NSH 桌面） | `aleph.rpc` 走 `AlephClient::connect_local` 建立的本地 Desktop IPC 连接，macOS 用 Unix socket（`desktop/nsh-shell/src/panel_host.rs`、`shared/client/src/connection.rs`）。 | 同账号由操作系统认证；Unix socket 的父目录须由该用户持有、权限为 `0700`（`shared/client/src/local_ipc.rs`、`src/gateway/server/connection/local_ipc.rs`）。 |
+| TSX（NSH 桌面） | `aleph.rpc` 走 `AlephClient::connect_local` 建立的本地 Desktop IPC 连接，macOS 与 Linux 用 Unix socket（`desktop/nsh-shell/src/panel_host.rs`、`shared/client/src/connection.rs`）。 | 同账号由操作系统认证；Unix socket 的父目录须由该用户持有、权限为 `0700`（`shared/client/src/local_ipc.rs`、`src/gateway/server/connection/local_ipc.rs`）。Windows 命名管道端点已在代码树中，但生产入口仍然关闭（`shared/client/src/local_ipc/windows.rs`）。 |
 | TSX（Web） | 同源 `wss://…/v1/ws`，子协议 `aleph.protocol.v1`。二进制消息由 4 字节大端长度和 UTF-8 JSON 组成，首帧为 `system.hello`（`interfaces/panel/web/host.js`、`shared/protocol/src/framing.rs`）。 | 原生 TLS 路由校验来源，`POST /v1/session` 签发短期、仅限当前主机的 Cookie，引用现有的设备凭据（`src/gateway/server/connection/web_v1.rs`）。 |
 
 Desktop IPC 与 Web v1 共用 Gateway 的[协议 v1 方法清单](../gateway/protocol-v1)，实现见 `src/gateway/server/connection/mod.rs`。
@@ -125,8 +125,17 @@ Desktop IPC 与 Web v1 共用 Gateway 的[协议 v1 方法清单](../gateway/pro
 - 桌面发布使用默认构建，打包 NSH、`aleph-server` 及其内嵌的 Leptos 资源。`tsx-panel` 默认关闭（`desktop/nsh-shell/Cargo.toml`、`.github/workflows/aleph-app-release.yml`）。
 - TSX 尚未覆盖全部经典 Panel 标签页；需要经典渲染器的标签页会显示不可用提示（`interfaces/panel/shell/Shell.tsx`）。
 - TSX 侧的 `aleph:memory-nebula` 标签页由 Gateway 注入声明，依赖 `graph.query`、`graph.search`、`graph.node_detail` 三个方法都已挂载；未挂载时该标签页不存在（`src/gateway/handlers/panel_capabilities.rs`、`src/gateway/handlers/mod.rs`）。
+- Desktop IPC 目前只覆盖本地 Unix 端点：客户端侧开关是 `cfg!(unix)`，所以 Windows 包在自带本地 Gateway 场景下仍走 WebView 传输（`shared/client/src/local_ipc.rs`、`desktop/nsh-shell/src/app.rs`）。
 
 > **状态：规划中** — S4 的一致性快照与持久观察事件回放见 `docs/superpowers/specs/2026-11-22-nsh-panel-modular-refactor-design.md`。当前 TSX 获取的是能力快照（`interfaces/panel/shell/Shell.tsx`），这不等同于会话或任务状态的恢复；Gateway 的 `system.hello` 没有宣布快照或回放特性（`src/gateway/handlers/system_hello.rs`）。
+
+## 迁移现状
+
+生产在用的 Panel 仍是 Leptos/WASM 那一个：发布流程把 `interfaces/webchat/dist/` 编进 `aleph-server`（`src/gateway/control_plane/assets.rs`），NSH WebView 与浏览器从 Gateway 根地址加载同一份产物。
+
+NSH Panel 分阶段替换它，而不是一次性切换。迁移设计（`docs/superpowers/specs/2026-11-28-nsh-panel-full-migration-design.md`）在候选成熟期间保留 Leptos 生产入口，只有候选自证可用后才退役：先升级 NSH 0.7.2 并固定 TSX bundle 与 Web 包，再在三个桌面平台与浏览器上形成可发布候选，然后切换默认入口，最后才移除 Leptos 入口及其构建链。
+
+进展：S5 的连续工作已大部分交付（`docs/superpowers/plans/2026-11-29-nsh-panel-s5-continuation.md`），而 S6 切换计划（`docs/superpowers/plans/2026-11-30-nsh-panel-s6-cutover.md`）尚未开始——其中每一项任务都还未勾选。切换落地之前，随包发布的仍是 Leptos Panel。
 
 ## 历史：S1 传输验证
 
