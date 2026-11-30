@@ -5,7 +5,7 @@ description: "RPC methods for the embedded terminal: spawn a session, write inpu
 
 `pty.*` is the RPC face of Aleph's **embedded terminal** (the embedded PTY). The terminal capability lives under the `aleph/terminal` namespace, and every RPC method becomes one capability call against the same session manager (`src/gateway/handlers/pty.rs`, `src/capability/tool_adapters.rs`). The Panel and the `terminal` tool use the same path: the RPC is not a second implementation of the terminal, it is one of its call faces.
 
-All seven methods are `Class::Admin` — only an operator may call them (`src/gateway/method_census.rs`, `src/gateway/method_admin.rs`). They are registered in `register_pty_handlers` (`src/bin/aleph-server/commands/start/builder/handlers/system.rs`).
+All seven methods are `Class::Admin` — only an operator may call them (`src/gateway/method_census.rs`, `src/gateway/method_admin.rs`). They are registered by `GatewayServer::register_terminal_handlers` (`src/gateway/server/mod.rs`).
 
 | Method | Class | Purpose |
 |---|---|---|
@@ -26,7 +26,7 @@ All seven methods are `Class::Admin` — only an operator may call them (`src/ga
   ```
 
 - **No execution tier**: `pty.*` bypasses `[sandbox.command_policy]` and the exec tier. The session-grained switch is the only predicate this layer has — a command-grained policy is not expressible over an interactive byte stream, so there is no finer grain to offer (`src/config/types/policies/terminal.rs`).
-- **Ownership**: every method except `pty.spawn` and `pty.list` requires the session to belong to the caller. A session that is not yours is answered as "not found", not as "forbidden" (`require_owned_session`).
+- **Ownership**: every method except `pty.spawn` and `pty.list` requires the session to belong to the caller. A session that is not yours is answered as "not found", not as "forbidden" (`capture_owned_session` in `src/gateway/handlers/pty.rs`, over the single `owner_admits` predicate in `src/gateway/pty/types.rs`).
 - **Starting directory**: `cwd` on `pty.spawn` is a request, not an authorization. The server canonicalises it and compares it with the registered workspace roots, refusing anything outside them; a blank value falls back to the first registered root, never to the daemon's own working directory (`src/gateway/pty/jail.rs`). The jail bounds the **starting** directory only: a `cd` typed inside the terminal is not constrained.
 - **Concurrency ceiling**: `[policies.terminal] max_sessions` (64 by default) closes the oldest session first when the ceiling is crossed (`src/gateway/pty/manager.rs`). `scrollback_lines` (1000 by default) is the number of scrollback lines the server retains per session, and it applies to sessions started afterwards.
 
@@ -84,7 +84,7 @@ Failure cases (`PtyHistoryError` in `shared/protocol/src/pty.rs`):
 | A single row exceeds the page byte budget (262 144 bytes, `PTY_HISTORY_MAX_BYTES`) | `PTY history row exceeds page byte budget` |
 | The session is on the alternate screen (a full-screen program) | `PTY history is unavailable` |
 
-The history comes from the primary screen's existing retention ring and the read is bounded and read-only: paging indexes the retention window directly instead of scanning every retained row (`src/gateway/pty/screen/history.rs`).
+The history comes from the provider process's primary-screen retention ring and the read is bounded and read-only: paging indexes the retention window directly instead of scanning every retained row (`crates/aleph-terminal-provider/src/screen/history.rs`).
 
 ## pty.attach
 

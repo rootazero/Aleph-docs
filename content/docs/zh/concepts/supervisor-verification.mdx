@@ -1,29 +1,40 @@
 ---
 title: "进程监管器"
-description: "用于外部 CLI 工具的基于 PTY 的进程控制，以及代理循环的 Turn 级验证器与 shell 停止钩子。"
+description: "用于外部 CLI 工具的终端能力进程控制，以及代理循环的 Turn 级验证器与 shell 停止钩子。"
 ---
 
-`gateway/pty` 与 `verification` 模块共同承担外部进程控制与代理循环验证职责：网关侧把交互式 CLI 工具放进伪终端（embedded terminal），验证侧给代理循环装配 Turn 级验证器链与 shell 停止钩子。所有裁决仍是 LLM 自检 + 钩子回执，代码不替代理做完成度判断（R7/R10）。
+`gateway/pty` 与 `verification` 模块共同承担外部进程控制与代理循环验证职责：网关侧提供**终端能力**，验证侧给代理循环装配 Turn 级验证器链与 shell 停止钩子。所有裁决仍是 LLM 自检 + 钩子回执，代码不替代理做完成度判断（R7/R10）。
 
 ## 设计理念
 
-1. **PTY 嵌入** — `gateway/pty/` 用 `portable-pty` 包装本地 shell / `cmd.exe`，输出经 WebSocket `pty.screen` / `pty.exit` topic 推送（不走第二个端口）。
+1. **终端即能力** — 终端挂在 `aleph/terminal` 命名空间下，由专门的 provider 进程实现；Core 持有元数据与准入规则，真正的伪终端在 provider 进程里。输出经 WebSocket `pty.screen` / `pty.exit` topic 推送（不走第二个端口）。
 2. **Turn 级验证** — `verification::VerifierChain` 在 Think→Act 之间跑，链上挂着 `StopHookVerifier`（shell 钩子）、`ToolLoopVerifier`（死循环看门狗）、`ExtensionStopHookVerifier`（`HookEvent::Stop` 钩子）、`ScratchpadGoalVerifier`（执行列表未完成就阻停）、`MutationEvidenceVerifier`（写入未取证柔阻一次）。
 3. **只读式 shell 钩子** — `ShellStopHook` 跑外部命令，exit 0/2/3 = 通过/阻停/退出循环；exit 其它、超时、信号、shell 元字符全部走 `Error`，由调用方决定 fail-open 还是 fail-closed。
 
 ---
 
-## 嵌入终端（`src/gateway/pty/`）
+## 终端能力（`src/gateway/pty/` + `crates/aleph-terminal-provider/`）
 
 ```text
-pty/
-├── mod.rs             # 模块入口 + 公共 re-export
-├── session.rs         # PtySession：portable_pty master/child 包装，Send + Sync
-├── manager.rs         # 进程级 PtyManager：64 个会话上限，TTL + FIFO 淘汰
-└── handler (in gateway/handlers/pty.rs)
+src/gateway/pty/                    # Core 侧：元数据、准入、结算
+├── mod.rs        # 能力元数据 + workspace_roots()
+├── types.rs      # SessionOwner + owner_admits()：唯一的所有权判定
+├── manager.rs    # PtyManager：会话表、FIFO 淘汰、退出记录
+├── provider.rs   # 与终端伴生进程的惰性连接
+├── provider_install.rs  # manifest + SHA-256 摘要的安装解析
+└── jail.rs       # 起始目录围栏
+
+crates/aleph-terminal-provider/     # provider 侧：真正的伪终端
+├── src/session.rs   # PtySession::spawn(options: &TerminalSpawn, sink: ExitSink)
+├── src/screen/      # 网格、差分与滚动历史保留环
+└── src/process/     # 原生进程处理（unix / windows）
 ```
 
-`PtySession::spawn(opts)` 创建 `portable_pty::native_pty_system()`，clone 出 writer / reader / killer，把 `pty.screen` 帧（渲染终端差分）推上事件总线；`PtyManager` 是 process-global 单例（`OnceLock`），并发的 `pty.spawn` 走到容量上限时淘汰最老会话。`commands`：`pty.spawn`、`pty.input`、`pty.resize`、`pty.close`、`pty.list`；流式事件 `pty.screen` / `pty.exit` 经 `events.subscribe("pty.*")` 接收。
+这个切分正是能力原则的落地：Core 自己不持有任何伪终端。`TerminalCapabilitySource`（`src/capability/tool_adapters.rs`）挂载 `PtyManager`，由它维护会话元数据、按 FIFO 淘汰越过并发上限的最老会话，并保留一个有界的退出记录环，让刚关闭的会话仍能回答「这是谁的」。真正的终端在 provider 进程里，由 Core 从规范的服务器安装目录解析出来：manifest 携带版本、平台、协议号与 SHA-256 摘要，摘要与可执行文件必须匹配才会启动（`src/gateway/pty/provider_install.rs`）。两侧之间是长度前缀分帧协议（`crates/aleph-terminal-provider-ipc/`、`shared/protocol/src/terminal_provider.rs` 的 `TERMINAL_PROVIDER_PROTOCOL`）。
+
+所有权只有一个推导来源。`src/gateway/pty/types.rs` 的 `owner_admits(created_by, actor)` 同时被 `pty.list` 的过滤、面向具体会话的方法、以及 `pty.screen` / `pty.exit` 的投递过滤消费，因此一条规则不会只在一个面上生效而在另一个面上失效。
+
+`commands`：`pty.spawn`、`pty.input`、`pty.resize`、`pty.close`、`pty.list`、`pty.attach`、`pty.history`；流式事件 `pty.screen` / `pty.exit` 经 `events.subscribe("pty.*")` 接收。
 
 ---
 
@@ -131,11 +142,18 @@ Aleph 的完成度判断**永远在提示词里**，不在 Rust 代码里（`src
 
 ## 代码位置
 
-**PTY 嵌入：**
-- `src/gateway/pty/mod.rs` — 模块入口 + `PtySession` / `SpawnOptions` re-export
-- `src/gateway/pty/session.rs` — `PtySession::spawn` 用 `portable_pty::native_pty_system()`
-- `src/gateway/pty/manager.rs` — 进程级 `PtyManager`（64 会话上限 + 10 min TTL + FIFO 淘汰）
-- `src/gateway/handlers/pty.rs` — RPC：`pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list`
+**终端能力：**
+- `src/gateway/pty/mod.rs` — 能力元数据 + `workspace_roots()`
+- `src/gateway/pty/types.rs` — `SessionOwner` + `owner_admits()`：唯一的所有权判定
+- `src/gateway/pty/manager.rs` — `PtyManager`：会话表、越过 `max_sessions` 后的 FIFO 淘汰、有界退出记录
+- `src/gateway/pty/provider.rs` — Core 侧与终端伴生进程的连接
+- `src/gateway/pty/provider_install.rs` — manifest + SHA-256 摘要的安装解析
+- `src/gateway/pty/jail.rs` — 起始目录围栏
+- `src/capability/tool_adapters.rs` — `TerminalCapabilitySource`：挂载的能力所有者
+- `src/gateway/handlers/pty.rs` — RPC：`pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` / `pty.attach` / `pty.history`
+- `crates/aleph-terminal-provider/src/session.rs` — 基于原生进程句柄的 `PtySession::spawn`
+- `crates/aleph-terminal-provider/src/screen/history.rs` — 滚动历史保留环
+- `crates/aleph-terminal-provider-ipc/src/` — provider IPC 分帧
 
 **验证器链：**
 - `src/verification/mod.rs` — 模块入口，列举 5 个 verifier 子模块并 re-export

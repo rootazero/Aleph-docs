@@ -183,14 +183,21 @@ def known_crates(repo: Path) -> set[str]:
 
 
 def known_just_targets(repo: Path) -> set[str]:
-    """justfile 里定义的 recipe 名。"""
+    """justfile 里定义的 recipe 名。
+
+    recipe 行可以带参数与默认值（`shell-build server="" provider="" out="…":`），
+    只匹配「名字 + 冒号」会把这些 recipe 当成不存在，于是文档里合法的
+    `just shell-build` 被误报。赋值行（`release_dir := "…"`）不是 recipe，
+    用 `:(?!=)` 把它们排除掉。
+    """
     targets: set[str] = set()
+    recipe_re = re.compile(r"^([a-zA-Z0-9_.-]+)(?:\s+[A-Za-z0-9_]+(?:=[^\s]*)?)*\s*:(?!=)")
     for name in ("justfile", "Justfile", ".justfile"):
         path = repo / name
         if not path.is_file():
             continue
         for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            match = re.match(r"^([a-zA-Z0-9_.-]+):", line)
+            match = recipe_re.match(line)
             if match:
                 targets.add(match.group(1))
     return targets

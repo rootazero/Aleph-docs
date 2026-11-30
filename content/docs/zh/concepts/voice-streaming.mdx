@@ -1,6 +1,6 @@
 ---
 title: "语音对话运行时"
-description: "流式 ASR、TTS provider fallback、语音正则化、voice-as-context、Panel 实时字幕与端到端对话循环；底层使用 portable_pty 嵌入式终端与 WhisperLive/Deepgram 双方言适配。"
+description: "流式 ASR、TTS provider fallback、语音正则化、voice-as-context、Panel 实时字幕与端到端对话循环；与终端能力（独立 provider 进程）及 WhisperLive/Deepgram 双方言适配并行。"
 ---
 
 `gateway/voice` 与 `gateway/pty` 共同承担 26.7.22+ 后的语音栈：流式 ASR（Deepgram / WhisperLiveKit）、TTS provider fallback、域词偏置、voice-as-context 信号接入上下文聚合，以及端到端 4-reference gap-analysis hardening。Round 2 / 2b 后的语音栈是「**流式 ASR + 本地自托管 + 跨 provider fallback**」的复合架构，**不再**支持「按批 + 单 provider」。
@@ -254,20 +254,13 @@ tts_format = "wav"                       # 或 "opus"（Telegram-native）
 
 ---
 
-## 嵌入式终端 + PTY（`src/gateway/pty/`）
+## 终端能力（`src/gateway/pty/`）
 
-> 注：PTY **不**专属于语音栈；它是 `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` 一组 gateway 级 RPC，语音栈仅借用 `portable_pty` 设施。**与 voice 并列**，不嵌套。
+> 注：终端 **不**专属于语音栈；它是 `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` 一组 gateway 级 RPC，由终端能力提供。语音栈除了共用 Gateway 之外与它没有交集。**与 voice 并列**，不嵌套。
 
-```rust
-pub struct PtySession {
-    master: Mutex<Box<dyn MasterPty + Send>>,  // portable-pty handle
-    writer: Mutex<Box<dyn Write + Send>>,       // stdin
-    killer:  Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    closed:  AtomicBool,
-}
-```
+终端是完整意义上的能力：Core 侧不再持有任何伪终端，只保存会话元数据与结算；真正的终端进程以独立 provider 可执行文件（`crates/aleph-terminal-provider/`）运行，Core 经长度前缀 IPC 帧协议与之通信（`crates/aleph-terminal-provider-ipc/`，`TERMINAL_PROVIDER_PROTOCOL` 定义在 `shared/protocol/src/terminal_provider.rs`）。provider 从服务的规范安装位置解析——其 manifest 记录 revision、平台、协议版本与 SHA-256 摘要，摘要必须与可执行文件匹配后才会启动（`src/gateway/pty/provider_install.rs`）。
 
-`PtyManager` 是 process-global 单例（`OnceLock<PtyManager>`），最多 64 个并发会话，FIFO 淘汰最老 + 10 min TTL 兜底；`pty.screen` 帧（有界差分）推上 `events.subscribe("pty.screen")`，`pty.exit` 推 `pty.exit`。**与 voice 无关** —— 这是终端嵌入能力（早期 Hermes 时代用 Python 实现的同一个东西，现在已用 Rust 重写），语音栈只借用 `portable-pty` 这个 crate（`src/gateway/pty/` 与 `src/gateway/voice/` 平级）。
+`PtyManager`（`src/gateway/pty/manager.rs`）在 Core 侧保存会话表：并发会话上限为 `max_sessions`（默认 64），超出后 FIFO 淘汰最老的一个；另有一圈有界的最近退出记录，使刚关闭的会话仍能解析出归属者。归属判定只有一条推导路径——`src/gateway/pty/types.rs` 的 `owner_admits(created_by, actor)`——`pty.list` 过滤、按地址寻址的方法以及 `pty.screen` / `pty.exit` 投递都用它。`pty.screen` 帧（有界差分）推上 `events.subscribe("pty.screen")`，`pty.exit` 推 `pty.exit`。**与 voice 无关** —— `src/gateway/pty/` 与 `src/gateway/voice/` 平级。
 
 ---
 
@@ -319,7 +312,7 @@ delta 文本类型由 `aleph_protocol::voice_text` 提供（共享给 Panel 端 
 - `src/gateway/voice/hallucination.rs` — re-export `aleph_protocol::voice_text::filter_transcript`
 - `src/gateway/voice/streaming/{mod,relay,deepgram,whisperlive}.rs` — 流式契约 + WS relay + 双方言适配
 - `src/gateway/voice/streaming/relay.rs` — `StreamRegistry`（64 容量 / 10 min TTL / FIFO）+ `start_stream` + 终局 `{closed:true}` 事件
-- `src/gateway/pty/{mod,session,manager}.rs` — 嵌入式终端（与 voice 平级，**非** voice 内部）
+- `src/gateway/pty/{mod,types,manager,provider}.rs` — Core 侧终端能力（与 voice 平级，**非** voice 内部）；终端进程本体在 `crates/aleph-terminal-provider/`
 - `src/gateway/handlers/voice.rs` — voice 全部 RPC（~620 行）
 - `src/config/types/voice_local.rs` — `[voice]` / `[voice.streaming]` / `[voice.format]` 配置 + `normalize_voice_local`（填 default / disable 时清理）
 - `interfaces/webchat/src/platform/wide/views/voice/{audio,caption_state,level,machine,mod,orb,sentence,vad,wav,voice_playback}.rs` — 10 个 Panel 子模块

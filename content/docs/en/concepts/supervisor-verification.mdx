@@ -1,29 +1,40 @@
 ---
 title: "Process Supervisor"
-description: "PTY-based process control for external CLI tools, and the Turn-level verifier chain plus shell stop hooks for the agent loop."
+description: "Terminal-capability process control for external CLI tools, and the Turn-level verifier chain plus shell stop hooks for the agent loop."
 ---
 
-The `gateway/pty` and `verification` modules split external process control and agent-loop verification: the gateway side runs an interactive CLI tool inside a pseudo-terminal (embedded terminal), and the verification side equips the agent loop with a Turn-level verifier chain and shell stop hooks. All verdicts remain LLM self-checks plus hook receipts — the code never substitutes its own completion judgment (R7/R10).
+The `gateway/pty` and `verification` modules split external process control and agent-loop verification: the gateway side exposes the **terminal capability**, and the verification side equips the agent loop with a Turn-level verifier chain and shell stop hooks. All verdicts remain LLM self-checks plus hook receipts — the code never substitutes its own completion judgment (R7/R10).
 
 ## Design Philosophy
 
-1. **PTY-embedded terminal** — `gateway/pty/` wraps a local shell / `cmd.exe` via `portable-pty`; output is pushed over the WebSocket `pty.screen` / `pty.exit` topics (no second port).
+1. **Terminal as a capability** — the terminal is registered under the `aleph/terminal` namespace and served by a dedicated provider process; Core owns the metadata and the admission rules, the provider process owns the actual pseudo-terminal. Output is pushed over the WebSocket `pty.screen` / `pty.exit` topics (no second port).
 2. **Turn-level verification** — `verification::VerifierChain` runs between Think and Act with `StopHookVerifier` (shell hooks), `ToolLoopVerifier` (death-loop watchdog), `ExtensionStopHookVerifier` (`HookEvent::Stop` extension hooks), `ScratchpadGoalVerifier` (block stop while the execution list has unchecked items), and `MutationEvidenceVerifier` (a one-shot nudge when a file mutation has no post-edit evidence).
 3. **Read-only shell hook** — `ShellStopHook` runs an external command; exit 0/2/3 = pass/block/halt; everything else (other exit codes, timeouts, signals, shell metacharacters) maps to `Error`, leaving fail-open vs fail-closed to the caller.
 
 ---
 
-## Embedded Terminal (`src/gateway/pty/`)
+## Terminal Capability (`src/gateway/pty/` + `crates/aleph-terminal-provider/`)
 
 ```text
-pty/
-├── mod.rs        # entry + public re-exports
-├── session.rs    # PtySession: portable_pty master/child wrapper, Send + Sync
-├── manager.rs    # process-global PtyManager: 64-session cap, TTL + FIFO eviction
-└── handler (in gateway/handlers/pty.rs)
+src/gateway/pty/                    # Core side: metadata, admission, settlement
+├── mod.rs        # capability metadata + workspace_roots()
+├── types.rs      # SessionOwner + owner_admits(): the one ownership predicate
+├── manager.rs    # PtyManager: session table, FIFO eviction, exit records
+├── provider.rs   # lazy connection to the terminal companion process
+├── provider_install.rs  # manifest + SHA-256 digest install resolution
+└── jail.rs       # starting-directory jail
+
+crates/aleph-terminal-provider/     # provider side: the actual pseudo-terminal
+├── src/session.rs   # PtySession::spawn(options: &TerminalSpawn, sink: ExitSink)
+├── src/screen/      # grid, diffing, and the scrollback retention ring
+└── src/process/     # native process handling (unix / windows)
 ```
 
-`PtySession::spawn(opts)` builds a `portable_pty::native_pty_system()` session, clones the writer / reader / killer halves, and pushes `pty.screen` frames (diffs of the rendered terminal) onto the gateway event bus; `PtyManager` is a process-global singleton (`OnceLock`), and concurrent `pty.spawn` calls that overflow the 64-session cap evict the oldest entry. The RPCs are `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list`; the streaming `pty.screen` / `pty.exit` events are delivered via `events.subscribe("pty.*")`.
+The split follows the capability principle: Core holds no pseudo-terminal of its own. `TerminalCapabilitySource` (`src/capability/tool_adapters.rs`) mounts a `PtyManager` that tracks session metadata, enforces the concurrent-session ceiling with FIFO eviction of the oldest session, and keeps a bounded ring of exit records so a just-closed session can still answer "who owned this". The actual terminal lives in the provider process, which Core resolves from the canonical server installation: a manifest carries the revision, platform, protocol version, and a SHA-256 digest, and the digest must match the executable before it is launched (`src/gateway/pty/provider_install.rs`). The two sides speak a length-prefixed framing protocol (`crates/aleph-terminal-provider-ipc/`, `TERMINAL_PROVIDER_PROTOCOL` in `shared/protocol/src/terminal_provider.rs`).
+
+Ownership has exactly one derivation. `owner_admits(created_by, actor)` in `src/gateway/pty/types.rs` is consumed by `pty.list`'s filter, the addressed methods, and the `pty.screen` / `pty.exit` delivery filter, so a rule enforced on one face cannot be missing on another.
+
+The RPCs are `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` / `pty.attach` / `pty.history`; the streaming `pty.screen` / `pty.exit` events are delivered via `events.subscribe("pty.*")`.
 
 ---
 
@@ -131,11 +142,18 @@ A `VerifyStopHook` Rust struct (a P0-era LLM-based verifier candidate) was never
 
 ## Code Locations
 
-**PTY embedded terminal:**
-- `src/gateway/pty/mod.rs` — entry + `PtySession` / `SpawnOptions` re-exports
-- `src/gateway/pty/session.rs` — `PtySession::spawn` uses `portable_pty::native_pty_system()`
-- `src/gateway/pty/manager.rs` — process-global `PtyManager` (64-session cap + 10 min TTL + FIFO eviction)
-- `src/gateway/handlers/pty.rs` — RPCs: `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list`
+**Terminal capability:**
+- `src/gateway/pty/mod.rs` — capability metadata + `workspace_roots()`
+- `src/gateway/pty/types.rs` — `SessionOwner` + `owner_admits()`: the one ownership predicate
+- `src/gateway/pty/manager.rs` — `PtyManager`: session table, FIFO eviction past `max_sessions`, bounded exit records
+- `src/gateway/pty/provider.rs` — the Core-side connection to the terminal companion process
+- `src/gateway/pty/provider_install.rs` — manifest + SHA-256 digest install resolution
+- `src/gateway/pty/jail.rs` — the starting-directory jail
+- `src/capability/tool_adapters.rs` — `TerminalCapabilitySource`: the mounted capability owner
+- `src/gateway/handlers/pty.rs` — RPCs: `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` / `pty.attach` / `pty.history`
+- `crates/aleph-terminal-provider/src/session.rs` — `PtySession::spawn` on native process handles
+- `crates/aleph-terminal-provider/src/screen/history.rs` — the scrollback retention ring
+- `crates/aleph-terminal-provider-ipc/src/` — the provider IPC framing
 
 **Verifier chain:**
 - `src/verification/mod.rs` — module entry, re-exports the five verifier submodules

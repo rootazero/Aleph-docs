@@ -1,6 +1,6 @@
 ---
 title: "Voice Conversation Runtime"
-description: "Streaming ASR, TTS provider fallback, speech regularization, voice-as-context, Panel live captions, and the end-to-end conversation loop. Backed by portable_pty-embedded terminals and WhisperLive/Deepgram dual-protocol adapters."
+description: "Streaming ASR, TTS provider fallback, speech regularization, voice-as-context, Panel live captions, and the end-to-end conversation loop. Runs beside the terminal capability (a separate provider process) and WhisperLive/Deepgram dual-protocol adapters."
 ---
 
 The `gateway/voice` and `gateway/pty` modules together carry the 26.7.22+ voice stack: streaming ASR (Deepgram / WhisperLiveKit), TTS provider fallback, vocabulary biasing, voice-as-context signals into context aggregation, and end-to-end 4-reference gap-analysis hardening. The Round-2 / 2b voice stack is a "**streaming ASR + local self-host + cross-provider fallback**" composite architecture; "batch + single provider" is no longer supported.
@@ -254,20 +254,13 @@ At startup `normalize_voice_local` injects a synthetic entry named `"local"` int
 
 ---
 
-## Embedded Terminal + PTY (`src/gateway/pty/`)
+## Terminal Capability (`src/gateway/pty/`)
 
-> Note: PTY is **not** voice-stack-specific; it is the `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` set of gateway-level RPCs. The voice stack merely reuses the `portable-pty` crate. **Parallel to voice, not nested under it.**
+> Note: the terminal is **not** voice-stack-specific; it is the `pty.spawn` / `pty.input` / `pty.resize` / `pty.close` / `pty.list` set of gateway-level RPCs, served by the terminal capability. The voice stack shares nothing with it but the Gateway. **Parallel to voice, not nested under it.**
 
-```rust
-pub struct PtySession {
-    master: Mutex<Box<dyn MasterPty + Send>>,  // portable-pty handle
-    writer: Mutex<Box<dyn Write + Send>>,       // stdin
-    killer:  Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    closed:  AtomicBool,
-}
-```
+The terminal is a capability in the full sense: the Core owns no pseudo-terminal at all. It keeps session metadata and settlement, while the actual terminal process runs as a separate provider executable (`crates/aleph-terminal-provider/`) that the Core talks to over a length-prefixed IPC framing protocol (`crates/aleph-terminal-provider-ipc/`, `TERMINAL_PROVIDER_PROTOCOL` in `shared/protocol/src/terminal_provider.rs`). The provider is resolved from the canonical server install — its manifest carries revision, platform, protocol version and a SHA-256 digest, and the digest must match the executable before it is launched (`src/gateway/pty/provider_install.rs`).
 
-`PtyManager` is a process-global singleton (`OnceLock<PtyManager>`), capped at 64 concurrent sessions with FIFO eviction + 10 min TTL; `pty.screen` frames (bounded diffs) are pushed on `events.subscribe("pty.screen")` and `pty.exit` on `pty.exit`. **It has nothing to do with voice** — it's the terminal-embed primitive (the same thing was implemented in Python in the early Hermes days and has since been rewritten in Rust), and voice just reuses the `portable-pty` crate (`src/gateway/pty/` sits beside `src/gateway/voice/`, not under it).
+`PtyManager` (`src/gateway/pty/manager.rs`) holds the session table on the Core side: at most `max_sessions` concurrent sessions (64 by default) with FIFO eviction of the oldest, plus a bounded ring of recent exits so a session that just closed still resolves its owner. Ownership has exactly one derivation — `owner_admits(created_by, actor)` in `src/gateway/pty/types.rs` — used by the `pty.list` filter, by the addressed methods, and by `pty.screen` / `pty.exit` delivery. `pty.screen` frames (bounded diffs) are pushed on `events.subscribe("pty.screen")` and `pty.exit` on `pty.exit`. **It has nothing to do with voice** — `src/gateway/pty/` sits beside `src/gateway/voice/`, not under it.
 
 ---
 
@@ -319,7 +312,7 @@ The delta text is typed by `aleph_protocol::voice_text` (shared with the Panel c
 - `src/gateway/voice/hallucination.rs` — re-exports `aleph_protocol::voice_text::filter_transcript`
 - `src/gateway/voice/streaming/{mod,relay,deepgram,whisperlive}.rs` — streaming contract + WS relay + dual-protocol adapters
 - `src/gateway/voice/streaming/relay.rs` — `StreamRegistry` (64-cap / 10-min TTL / FIFO) + `start_stream` + terminal `{closed:true}` event
-- `src/gateway/pty/{mod,session,manager}.rs` — embedded terminal (parallel to voice, **not** inside voice)
+- `src/gateway/pty/{mod,types,manager,provider}.rs` — terminal capability on the Core side (parallel to voice, **not** inside voice); the terminal process itself lives in `crates/aleph-terminal-provider/`
 - `src/gateway/handlers/voice.rs` — all voice RPCs (~620 lines)
 - `src/config/types/voice_local.rs` — `[voice]` / `[voice.streaming]` / `[voice.format]` config + `normalize_voice_local` (fill defaults / clear on disable)
 - `interfaces/webchat/src/platform/wide/views/voice/{audio,caption_state,level,machine,mod,orb,sentence,vad,wav,voice_playback}.rs` — 10 Panel submodules

@@ -5,7 +5,7 @@ description: "内嵌终端的 RPC 方法：创建会话、写入输入、读取�
 
 `pty.*` 是 Aleph **内嵌终端**（嵌入式 PTY）的 RPC 面。终端能力挂在 `aleph/terminal` 命名空间下，RPC 侧的每个方法都转成一次能力调用，落到同一个会话管理器上（`src/gateway/handlers/pty.rs`、`src/capability/tool_adapters.rs`）。Panel 与 `terminal` 工具走的是同一条通路：RPC 不是终端的第二套实现，而是它的一个调用面。
 
-七个方法全部是 `Class::Admin`，只有 operator 能调用（`src/gateway/method_census.rs`、`src/gateway/method_admin.rs`）。注册点在 `src/bin/aleph-server/commands/start/builder/handlers/system.rs` 的 `register_pty_handlers`。
+七个方法全部是 `Class::Admin`，只有 operator 能调用（`src/gateway/method_census.rs`、`src/gateway/method_admin.rs`）。注册点是 `src/gateway/server/mod.rs` 的 `GatewayServer::register_terminal_handlers`。
 
 | 方法 | 分类 | 作用 |
 |---|---|---|
@@ -25,7 +25,7 @@ description: "内嵌终端的 RPC 方法：创建会话、写入输入、读取�
   the embedded terminal is disabled: set `[policies.terminal] enabled = true` in config.toml to turn it on
   ```
 - **不经过执行等级**：`pty.*` 绕过 `[sandbox.command_policy]` 与 exec 等级门控。这一层唯一的谓词就是上面那个会话级开关——交互式字节流上表达不了命令级策略，所以没有更细的粒度可给（`src/config/types/policies/terminal.rs`）。
-- **所有权**：除 `pty.spawn` 与 `pty.list` 外的方法都要求会话属于调用方，不属于你的会话按「找不到」处理，而不是按「无权限」处理（`require_owned_session`）。
+- **所有权**：除 `pty.spawn` 与 `pty.list` 外的方法都要求会话属于调用方，不属于你的会话按「找不到」处理，而不是按「无权限」处理（`src/gateway/handlers/pty.rs` 的 `capture_owned_session`，基于 `src/gateway/pty/types.rs` 里唯一的所有权判定 `owner_admits`）。
 - **起始目录**：`pty.spawn` 的 `cwd` 只是一项请求。服务器把它规范化后与已登记的工作区根比较，落在根之外一律拒绝；空值回落到第一个登记的根，而不是守护进程自己的当前目录（`src/gateway/pty/jail.rs`）。约束只覆盖**起始**目录：进入终端后敲一次 `cd` 不受约束。
 - **并发上限**：`[policies.terminal] max_sessions`（默认 64）超出后按 FIFO 关闭最老的会话（`src/gateway/pty/manager.rs`）。`scrollback_lines`（默认 1000）是每个会话由服务端持有的滚动行数，只对之后新建的会话生效。
 
@@ -83,7 +83,7 @@ description: "内嵌终端的 RPC 方法：创建会话、写入输入、读取�
 | 单行超出页字节预算（262 144 字节，`PTY_HISTORY_MAX_BYTES`） | `PTY history row exceeds page byte budget` |
 | 会话当前处于备用屏（全屏程序） | `PTY history is unavailable` |
 
-历史来自主屏已有的保留环，读取是有界且只读的：分页直接索引保留窗口，不扫描全部保留行（`src/gateway/pty/screen/history.rs`）。
+历史来自 provider 进程主屏已有的保留环，读取是有界且只读的：分页直接索引保留窗口，不扫描全部保留行（`crates/aleph-terminal-provider/src/screen/history.rs`）。
 
 ## pty.attach
 
