@@ -1,6 +1,6 @@
 ---
 title: "Thinker"
-description: "Prompt assembly with 36 layers (19 Stable / 17 Dynamic), cache-zone split, scaffold-byte ratchet, and UnifiedMessage streaming."
+description: "Prompt assembly with 38 layers (24 Stable / 14 Dynamic), cache-zone split, scaffold-byte ratchet, and UnifiedMessage streaming."
 ---
 
 # Thinker
@@ -48,9 +48,11 @@ The main-loop path emits a `SystemPromptPart` Stable prefix (cacheable by the LL
 
 ---
 
-## 36 Layers
+## 38 Layers
 
-`PromptPipeline::default_layers()` registers **36 layers** in priority order, anchored by `test_default_layers_count` (`assert_eq!(pipeline.layer_count(), 36)`). 19 sit in the **Stable** prefix zone (priority `< 1700`, eligible for section-level caching) and 17 sit in the **Dynamic** suffix zone (priority `>= 1700`, never cached). The split is locked by `stable_layers_come_before_dynamic`.
+`PromptPipeline::default_layers()` registers **38 layers** in priority order, anchored by `test_default_layers_count` (`assert_eq!(pipeline.layer_count(), 38)`). 24 sit in the **Stable** prefix zone (priority `< 1700`, eligible for section-level caching) and 14 sit in the **Dynamic** suffix zone (priority `>= 1700`, never cached). The split is locked by `stable_layers_come_before_dynamic`, and the Dynamic count by `dynamic_names.len() == 14`.
+
+Each layer declares its own priority and stability, so the registration block in `src/thinker/prompt_pipeline.rs` is the authoritative order.
 
 ### Stable Zone (Priority < 1700)
 
@@ -62,49 +64,51 @@ Content rarely changes — eligible for provider section-level caching.
 | 55 | `AgentRoleLayer` | Sub-agent role header + protocol blocks |
 | 60 | `CuratedMemoryLayer` | Pre-rendered `<CuratedMemory>` + `<UserProfile>` envelope |
 | 70 | `StrategyLayer` | Active StraTA strategy (welded `<strategy>` envelope) |
-| 75 | `ChainContextLayer` | Subagent delegation depth (root ⇒ silent) |
-| 100 | `ProfileLayer` | `AGENTS.md` workspace overlay |
-| 200 | `RoleLayer` | Base assistant role |
+| 75 | `ProfileLayer` | Workspace persona overlay (`AGENTS.md`) |
+| 80 | `IdentityFilesLayer` | `IDENTITY.md` / `TOOLS.md` / `HEARTBEAT.md` |
+| 90 | `ExtraFilesLayer` | `[prompt.extra_files]` |
+| 100 | `RoleLayer` | Core role definition |
+| 105 | `RoomRosterLayer` | `<room_context>` — who else is in the room; silent for non-project rooms |
 | 300 | `EnvironmentLayer` | Process-invariant half (Stable facts: machine / OS) |
 | 400 | `RuntimeCapabilitiesLayer` | Detected Python / Node / FFmpeg runtimes |
-| 502 | `ToolRuntimeStateLayer` | Snapshot of the 30s-TTL tool-health cache |
 | 600 | `SecurityLayer` | Cross-tool safety posture (Static zone facts only) |
-| 605 | `ProtocolTokensLayer` | Background-paradigm JSON-RPC protocol tokens |
-| 700 | `OperationalGuidelinesLayer` | Background operational rules |
-| 800 | `MultiStepConductLayer` | Autonomous scratchpad planning + interactive progress narration |
-| 810 | `ProviderGuidanceLayer` | `model_behaviors/{family}.md` baseline + delta |
-| 900 | `SessionBudgetLayer` | Resolved per-run `iteration_cap` |
-| 950 | `CitationStandardsLayer` | Citation formatting |
+| 700 | `ProtocolTokensLayer` | Background-paradigm JSON-RPC protocol tokens |
+| 800 | `OperationalGuidelinesLayer` | Background operational rules |
+| 805 | `MultiStepConductLayer` | Autonomous scratchpad planning + interactive progress narration |
+| 810 | `ProviderGuidanceLayer` | Per-family `.md` delta (`model_behaviors/{behavior}.md`) |
+| 820 | `SessionBudgetLayer` | Resolved per-run `iteration_cap` |
+| 900 | `CitationStandardsLayer` | Citation formatting |
 | 1050 | `SkillInstructionsLayer` | Active skill instructions |
+| 1060 | `AgentCatalogLayer` | Available sub-agent catalog |
 | 1100 | `SpecialActionsLayer` | Self-correction logging + flagging |
+| 1105 | `MemoryProtocolLayer` | Cross-tool memory-write guidance (destination ladder) |
 | 1300 | `GuidelinesLayer` | General guidelines |
 | 1600 | `LanguageLayer` | `[general] language` configured response language |
 
 ### Dynamic Zone (Priority ≥ 1700)
 
-Per-request content — never cached. 17 layers (pinned by `dynamic_names.len() == 17`).
+Per-request content — never cached. 14 layers (pinned by `dynamic_names.len() == 14`).
 
 | Priority | Layer | Notes |
 |----------|-------|-------|
-| 1701 | `RuntimeContextLayer` | Per-run varying half (cwd, time) — separate from `EnvironmentLayer` |
-| 1702 | `ToolRuntimeStateLayer` was 502; moved to Dynamic so probe flips don't invalidate the cached prefix |
+| 1702 | `ChainContextLayer` | Subagent call-chain depth (root ⇒ silent) |
+| 1703 | `ToolRuntimeStateLayer` | Snapshot of the 30s-TTL tool-health cache |
+| 1705 | `McpInstructionsLayer` | Connected MCP server instructions |
+| 1710 | `VoiceModeLayer` | Voice-transcribed turn |
 | 1715 | `DoctorRepairHintLayer` | WebRich paradigm + failing doctor check |
-| 1720 | `VoiceModeLayer` | Voice-transcribed turn |
-| 1725 | `McpInstructionsLayer` | Connected MCP server instructions |
-| 1730 | `IdentityFilesLayer` | `IDENTITY.md` / `TOOLS.md` / `HEARTBEAT.md` |
-| 1735 | `ExtraFilesLayer` | `[prompt.extra_files]` |
-| 1740 | `MemoryProtocolLayer` | Cross-tool memory-write guidance |
-| 1750 | `TimerLoopLayer` | Active watch loop status |
-| 1753 | `GraphTopologyLayer` | Loop-graph governance topology |
-| 1754 | `StandingGoalLayer` | Active standing goal |
-| 1755 | `ExecutionPlanLayer` | Active scratchpad plan with at least one item |
-| 1756 | `StrategyPointerLayer` | Strategy guardrails echoed near the read head |
-| 1757 | `SessionContextGuideLayer` | History carrying compaction summaries |
+| 1720 | `RuntimeContextLayer` | Per-run varying half (cwd, time) — separate from `EnvironmentLayer` |
+| 1745 | `MemoryWindowLayer` | "these memory blocks are already in front of you" |
+| 1750 | `SessionContextGuideLayer` | History carrying compaction summaries |
+| 1753 | `TimerLoopLayer` | Active watch loop status |
+| 1754 | `GraphTopologyLayer` | Loop-graph governance topology |
+| 1755 | `StandingGoalLayer` | Active standing goal |
+| 1756 | `ExecutionPlanLayer` | Active scratchpad plan with at least one item |
+| 1757 | `StrategyPointerLayer` | Strategy guardrails echoed near the read head |
 | 1758 | `OperatingEnvelopeLayer` | Approval tier + usage mode (Dynamic so a composer pill flip does not invalidate the prefix) |
-| 1760 | `AgentCatalogLayer` | Available sub-agent catalog |
-| 1799 | `ProviderGuidanceLayer` runtime delta | Per-request `behavior_name` resolution |
 
-Layers removed as dead injection surfaces: `ToolsLayer` (text-schema fallback; native `tool_use` always wins), `ToolUsageGrammarLayer`, `ThinkingGuidanceLayer`, `GenerationModelsLayer`, `CustomInstructionsLayer`, `InboundContextLayer`, `SessionResumeLayer`, `McpResourceIndexLayer`, `McpToolIndexLayer`, `HydratedToolsLayer`, `SkillModeLayer`, `HeartbeatLayer`, `ResponseFormatLayer`, `MemoryAugmentationLayer`. The three R9 ratchets (`reachable_layers`, `scaffold_bytes_ratchet`, `no_sentence_is_stated_twice`, `no_environment_fact_is_stated_twice`) pin the surviving set.
+The classification criterion is: **does this layer's content vary within a session?** Yes → Dynamic. No → Stable, with a priority below 1700. A layer whose two halves disagree is split into two layers rather than rated by the worse half.
+
+Layers removed as dead injection surfaces: `ToolsLayer` (text-schema fallback; native `tool_use` always wins), `ToolUsageGrammarLayer`, `ThinkingGuidanceLayer`, `GenerationModelsLayer`, `CustomInstructionsLayer`, `InboundContextLayer`, `SessionResumeLayer`, `McpResourceIndexLayer`, `McpToolIndexLayer`, `HydratedToolsLayer`, `SkillModeLayer`, `HeartbeatLayer`, `ResponseFormatLayer`, `MemoryAugmentationLayer`. The prompt contract ratchets (`reachable_layers`, `scaffold_bytes_ratchet`, `dynamic_tail_bytes_ratchet`, `conditionally_silent_dynamic_layers_are_bounded`, `no_sentence_is_stated_twice`, `no_environment_fact_is_stated_twice`) pin the surviving set.
 
 ---
 
@@ -125,25 +129,23 @@ The former `Hydration` / `Soul` / `Context` paths were retracted; their last rea
 
 | Mode | Behavior |
 |------|----------|
-| `Full` (default) | All 36 layers participate |
-| `Compact` | Excludes 15 heavy Stable layers; keeps Dynamic facts per request |
+| `Full` (default) | All 38 layers participate |
+| `Compact` | Excludes 15 heavy layers; keeps Dynamic facts per request |
 | `Minimal` | Only the configured response language + soul + curated memory |
 
 ---
 
 ## Scaffold-Byte Ratchet
 
-`prompt_contract::scaffold_bytes_ratchet` measures the always-on prompt scaffold across all 5 paradigms and enforces `SCAFFOLD_CEILING_BYTES = 5_913` (2026-07-26, WebRich worst case). The ceiling is the max across paradigms rather than a single chosen one because no paradigm dominates:
+`prompt_contract::scaffold_bytes_ratchet` measures the always-on prompt scaffold across all 5 paradigms and enforces `SCAFFOLD_CEILING_BYTES = 7_600` (`src/thinker/prompt_contract.rs`). The ceiling is the max across paradigms rather than a single chosen one because no paradigm dominates. A second ratchet, `dynamic_tail_bytes_ratchet`, bounds the uncached dynamic block at `DYNAMIC_TAIL_CEILING_BYTES = 1_100` — bytes parked in the Dynamic zone are re-written at 1.25× whenever a volatile neighbour moves, so size there is not free.
+
+Read the numbers with the offline command rather than by hand:
 
 ```
-Background  4,904 B  (default daemon paradigm)
-CLI         ~5,140 B
-Messaging   ~5,200 B
-WebRich     5,913 B   ← ceiling (Background-only + MultiStepConductLayer + DoctorRepairHintLayer)
-Embedded    ~5,000 B
+aleph-server prompt-size --path cached --paradigm <paradigm>
 ```
 
-The byte budget is measured by `aleph-server prompt-size --path cached --paradigm <paradigm>` against a `production_shaped` `LayerInput` that fills the four always-present fields (`runtime_context`, `approval_tier`, `session_mode`, `sandbox_summary`) so the ratchet's view matches the bytes the gateway actually sends.
+A build of the current tree measures the fixed scaffold at roughly 4.4–5.2 kB depending on paradigm (WebRich the largest, Embedded the smallest); the byte ratchet uses a frozen stand-in input so its ceiling stays machine-independent.
 
 ---
 
@@ -165,12 +167,14 @@ The byte budget is measured by `aleph-server prompt-size --path cached --paradig
 
 ---
 
-## R10's Three Ratchets
+## Prompt Contract Ratchets
 
 | Test | File | Guards |
 |------|------|--------|
 | `reachable_layers` | `src/thinker/prompt_contract.rs` | Every registered layer either contributes under some paradigm or is on `CONDITIONALLY_SILENT` with the session content that wakes it |
 | `scaffold_bytes_ratchet` | `src/thinker/prompt_contract.rs` | Always-on prompt ≤ `SCAFFOLD_CEILING_BYTES` across all paradigms |
+| `dynamic_tail_bytes_ratchet` | `src/thinker/prompt_contract.rs` | Uncached dynamic block ≤ `DYNAMIC_TAIL_CEILING_BYTES` |
+| `conditionally_silent_dynamic_layers_are_bounded` | `src/thinker/prompt_contract.rs` | A Dynamic layer that stays silent must stay small |
 | `no_sentence_is_stated_twice` | `src/thinker/prompt_contract.rs` | Cross-layer sentence-level duplication is forbidden |
 | `no_environment_fact_is_stated_twice` | `src/thinker/prompt_contract.rs` | The same environment fact (OS, cwd, time, …) must not be stated by two layers |
 

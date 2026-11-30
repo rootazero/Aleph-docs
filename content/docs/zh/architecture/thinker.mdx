@@ -1,6 +1,6 @@
 ---
 title: "思考器"
-description: "36 层的提示组装（19 Stable / 17 Dynamic）、缓存区分裂、骨架字节棘轮、UnifiedMessage 流式。"
+description: "38 层的提示组装（24 Stable / 14 Dynamic）、缓存区分裂、骨架字节棘轮、UnifiedMessage 流式。"
 ---
 
 # 思考器
@@ -48,9 +48,11 @@ let prompt = builder.build_for_agent(&agent_def, &tools, &soul);
 
 ---
 
-## 36 层
+## 38 层
 
-`PromptPipeline::default_layers()` 注册 **36 层**（按优先级排序），由 `test_default_layers_count` 锁定（`assert_eq!(pipeline.layer_count(), 36)`）。**19 层**位于 **Stable** 前缀区（优先级 `< 1700`，符合 section 级缓存资格），**17 层**位于 **Dynamic** 后缀区（优先级 `>= 1700`，从不缓存）。区分由 `stable_layers_come_before_dynamic` 锁定。
+`PromptPipeline::default_layers()` 注册 **38 层**（按优先级排序），由 `test_default_layers_count` 锁定（`assert_eq!(pipeline.layer_count(), 38)`）。**24 层**位于 **Stable** 前缀区（优先级 `< 1700`，符合 section 级缓存资格），**14 层**位于 **Dynamic** 后缀区（优先级 `>= 1700`，从不缓存）。区分由 `stable_layers_come_before_dynamic` 锁定，Dynamic 数量由 `dynamic_names.len() == 14` 锁定。
+
+每个层自行声明优先级与稳定性，因此 `src/thinker/prompt_pipeline.rs` 里的注册块就是权威顺序。
 
 ### Stable 区（优先级 < 1700）
 
@@ -62,49 +64,51 @@ let prompt = builder.build_for_agent(&agent_def, &tools, &soul);
 | 55 | `AgentRoleLayer` | 子代理角色标头 + 协议块 |
 | 60 | `CuratedMemoryLayer` | 预渲染的 `<CuratedMemory>` + `<UserProfile>` 信封 |
 | 70 | `StrategyLayer` | 活动的 StraTA 策略（焊接的 `<strategy>` 信封） |
-| 75 | `ChainContextLayer` | 子代理委派深度（根 ⇒ 静默） |
-| 100 | `ProfileLayer` | `AGENTS.md` 工作空间覆盖 |
-| 200 | `RoleLayer` | 基础助手角色 |
+| 75 | `ProfileLayer` | 工作空间人格覆盖（`AGENTS.md`） |
+| 80 | `IdentityFilesLayer` | `IDENTITY.md` / `TOOLS.md` / `HEARTBEAT.md` |
+| 90 | `ExtraFilesLayer` | `[prompt.extra_files]` |
+| 100 | `RoleLayer` | 核心角色定义 |
+| 105 | `RoomRosterLayer` | `<room_context>`——房间里还有谁；非项目房间则静默 |
 | 300 | `EnvironmentLayer` | 进程不变的一半（Stable 事实：机器 / OS） |
 | 400 | `RuntimeCapabilitiesLayer` | 检测到的 Python / Node / FFmpeg 运行时 |
-| 502 | `ToolRuntimeStateLayer` | 30s-TTL 工具健康缓存的快照 |
 | 600 | `SecurityLayer` | 跨工具安全姿态（仅 Static 区事实） |
-| 605 | `ProtocolTokensLayer` | Background paradigm 的 JSON-RPC 协议令牌 |
-| 700 | `OperationalGuidelinesLayer` | Background 操作规则 |
-| 800 | `MultiStepConductLayer` | 自主 scratchpad 规划 + 交互式进度叙述 |
-| 810 | `ProviderGuidanceLayer` | `model_behaviors/{family}.md` 基线 + 增量 |
-| 900 | `SessionBudgetLayer` | 解析后的 per-run `iteration_cap` |
-| 950 | `CitationStandardsLayer` | 引用格式 |
+| 700 | `ProtocolTokensLayer` | Background paradigm 的 JSON-RPC 协议令牌 |
+| 800 | `OperationalGuidelinesLayer` | Background 操作规则 |
+| 805 | `MultiStepConductLayer` | 自主 scratchpad 规划 + 交互式进度叙述 |
+| 810 | `ProviderGuidanceLayer` | 按族 `.md` 增量（`model_behaviors/{behavior}.md`） |
+| 820 | `SessionBudgetLayer` | 解析后的 per-run `iteration_cap` |
+| 900 | `CitationStandardsLayer` | 引用格式 |
 | 1050 | `SkillInstructionsLayer` | 活动技能指令 |
+| 1060 | `AgentCatalogLayer` | 可用子代理目录 |
 | 1100 | `SpecialActionsLayer` | 自我纠错日志 + flagging |
+| 1105 | `MemoryProtocolLayer` | 跨工具记忆写入指引（目的地阶梯） |
 | 1300 | `GuidelinesLayer` | 一般指南 |
 | 1600 | `LanguageLayer` | `[general] language` 配置的响应语言 |
 
 ### Dynamic 区（优先级 ≥ 1700）
 
-每个请求的内容——从不缓存。17 层（由 `dynamic_names.len() == 17` 锁定）。
+每个请求的内容——从不缓存。14 层（由 `dynamic_names.len() == 14` 锁定）。
 
 | 优先级 | 层 | 说明 |
 |----------|-------|-------|
-| 1701 | `RuntimeContextLayer` | 每 run 变化的一半（cwd、时间）——与 `EnvironmentLayer` 分离 |
-| 1702 | `ToolRuntimeStateLayer` 原本位于 502；移至 Dynamic，避免探测翻转使缓存前缀失效 |
+| 1702 | `ChainContextLayer` | 子代理调用链深度（根 ⇒ 静默） |
+| 1703 | `ToolRuntimeStateLayer` | 30s-TTL 工具健康缓存的快照 |
+| 1705 | `McpInstructionsLayer` | 已连接的 MCP 服务器指令 |
+| 1710 | `VoiceModeLayer` | 语音转写轮次 |
 | 1715 | `DoctorRepairHintLayer` | WebRich paradigm + 失败的 doctor 检查 |
-| 1720 | `VoiceModeLayer` | 语音转写轮次 |
-| 1725 | `McpInstructionsLayer` | 已连接的 MCP 服务器指令 |
-| 1730 | `IdentityFilesLayer` | `IDENTITY.md` / `TOOLS.md` / `HEARTBEAT.md` |
-| 1735 | `ExtraFilesLayer` | `[prompt.extra_files]` |
-| 1740 | `MemoryProtocolLayer` | 跨工具记忆写入指引 |
-| 1750 | `TimerLoopLayer` | 活动 watch loop 状态 |
-| 1753 | `GraphTopologyLayer` | loop-graph 治理拓扑 |
-| 1754 | `StandingGoalLayer` | 活动常驻目标 |
-| 1755 | `ExecutionPlanLayer` | 至少有 1 项的活动 scratchpad 计划 |
-| 1756 | `StrategyPointerLayer` | 在读头附近回显策略护栏 |
-| 1757 | `SessionContextGuideLayer` | 带有压缩摘要的历史 |
+| 1720 | `RuntimeContextLayer` | 每 run 变化的一半（cwd、时间）——与 `EnvironmentLayer` 分离 |
+| 1745 | `MemoryWindowLayer` | 「这些记忆块已经在你面前」 |
+| 1750 | `SessionContextGuideLayer` | 带有压缩摘要的历史 |
+| 1753 | `TimerLoopLayer` | 活动 watch loop 状态 |
+| 1754 | `GraphTopologyLayer` | loop-graph 治理拓扑 |
+| 1755 | `StandingGoalLayer` | 活动常驻目标 |
+| 1756 | `ExecutionPlanLayer` | 至少有 1 项的活动 scratchpad 计划 |
+| 1757 | `StrategyPointerLayer` | 在读头附近回显策略护栏 |
 | 1758 | `OperatingEnvelopeLayer` | 审批 tier + usage mode（Dynamic，使 composer 药丸翻转不会让前缀失效） |
-| 1760 | `AgentCatalogLayer` | 可用子代理目录 |
-| 1799 | `ProviderGuidanceLayer` 运行时增量 | 每请求 `behavior_name` 解析 |
 
-已作为死注入面删除的层：`ToolsLayer`（文本 schema 回退；原生 `tool_use` 总是胜出）、`ToolUsageGrammarLayer`、`ThinkingGuidanceLayer`、`GenerationModelsLayer`、`CustomInstructionsLayer`、`InboundContextLayer`、`SessionResumeLayer`、`McpResourceIndexLayer`、`McpToolIndexLayer`、`HydratedToolsLayer`、`SkillModeLayer`、`HeartbeatLayer`、`ResponseFormatLayer`、`MemoryAugmentationLayer`。R9 三把棘轮（`reachable_layers`、`scaffold_bytes_ratchet`、`no_sentence_is_stated_twice`、`no_environment_fact_is_stated_twice`）锁住存活集合。
+分类准则是：**这个层的内容在一次会话内会变吗？** 会 → Dynamic；不会 → Stable，且优先级低于 1700。两半性质相反的层应当拆成两个层，而不是按较差的那一半评级。
+
+已作为死注入面删除的层：`ToolsLayer`（文本 schema 回退；原生 `tool_use` 总是胜出）、`ToolUsageGrammarLayer`、`ThinkingGuidanceLayer`、`GenerationModelsLayer`、`CustomInstructionsLayer`、`InboundContextLayer`、`SessionResumeLayer`、`McpResourceIndexLayer`、`McpToolIndexLayer`、`HydratedToolsLayer`、`SkillModeLayer`、`HeartbeatLayer`、`ResponseFormatLayer`、`MemoryAugmentationLayer`。提示契约棘轮（`reachable_layers`、`scaffold_bytes_ratchet`、`dynamic_tail_bytes_ratchet`、`conditionally_silent_dynamic_layers_are_bounded`、`no_sentence_is_stated_twice`、`no_environment_fact_is_stated_twice`）锁住存活集合。
 
 ---
 
@@ -125,25 +129,23 @@ let prompt = builder.build_for_agent(&agent_def, &tools, &soul);
 
 | 模式 | 行为 |
 |------|----------|
-| `Full`（默认） | 全部 36 层参与 |
-| `Compact` | 排除 15 个重型 Stable 层；保留 Dynamic 事实 |
+| `Full`（默认） | 全部 38 层参与 |
+| `Compact` | 排除 15 个重型层；保留 Dynamic 事实 |
 | `Minimal` | 仅配置响应语言 + soul + curated memory |
 
 ---
 
 ## 骨架字节棘轮
 
-`prompt_contract::scaffold_bytes_ratchet` 跨 5 个 paradigm 测量 always-on 提示骨架，并强制 `SCAFFOLD_CEILING_BYTES = 5_913`（2026-07-26，WebRich 最坏情况）。上限取跨 paradigm 的最大值而非单一选定的 paradigm，因为没有 paradigm 占主导：
+`prompt_contract::scaffold_bytes_ratchet` 跨 5 个 paradigm 测量 always-on 提示骨架，并强制 `SCAFFOLD_CEILING_BYTES = 7_600`（`src/thinker/prompt_contract.rs`）。上限取跨 paradigm 的最大值而非单一选定的 paradigm，因为没有 paradigm 占主导。第二把棘轮 `dynamic_tail_bytes_ratchet` 把无缓存的 Dynamic 区块限制在 `DYNAMIC_TAIL_CEILING_BYTES = 1_100`——停在 Dynamic 区的字节会在任何易变邻居移动时被以 1.25 倍重写，所以放在那里的体积不是免费的。
+
+数字请用离线命令读取，而不是手算：
 
 ```
-Background  4,904 B  （守护进程默认 paradigm）
-CLI         ~5,140 B
-Messaging   ~5,200 B
-WebRich     5,913 B   ← 上限（Background 独有 + MultiStepConductLayer + DoctorRepairHintLayer）
-Embedded    ~5,000 B
+aleph-server prompt-size --path cached --paradigm <paradigm>
 ```
 
-字节预算由 `aleph-server prompt-size --path cached --paradigm <paradigm>` 测量，作用于 `production_shaped` 的 `LayerInput`——后者会填上 4 个始终存在的字段（`runtime_context`、`approval_tier`、`session_mode`、`sandbox_summary`），确保棘轮的视野与网关实际发出的字节一致。
+当前树的构建测得固定骨架约 4.4–5.2 kB（随 paradigm 不同，WebRich 最大、Embedded 最小）；字节棘轮使用冻结的替代输入，因此其上限与机器无关。
 
 ---
 
@@ -165,12 +167,14 @@ Embedded    ~5,000 B
 
 ---
 
-## R10 的三把棘轮
+## 提示契约棘轮
 
 | 测试 | 文件 | 守护 |
 |------|------|--------|
 | `reachable_layers` | `src/thinker/prompt_contract.rs` | 每个注册层要么在某些 paradigm 下贡献内容，要么列入 `CONDITIONALLY_SILENT` 并说明唤醒它的会话内容 |
 | `scaffold_bytes_ratchet` | `src/thinker/prompt_contract.rs` | always-on 提示在所有 paradigm 下 ≤ `SCAFFOLD_CEILING_BYTES` |
+| `dynamic_tail_bytes_ratchet` | `src/thinker/prompt_contract.rs` | 无缓存的 Dynamic 区块 ≤ `DYNAMIC_TAIL_CEILING_BYTES` |
+| `conditionally_silent_dynamic_layers_are_bounded` | `src/thinker/prompt_contract.rs` | 保持静默的 Dynamic 层必须保持小巧 |
 | `no_sentence_is_stated_twice` | `src/thinker/prompt_contract.rs` | 跨层句子级重复被禁止 |
 | `no_environment_fact_is_stated_twice` | `src/thinker/prompt_contract.rs` | 同一个环境事实（OS、cwd、时间、…）不得被两个层陈述 |
 
