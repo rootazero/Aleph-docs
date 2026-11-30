@@ -428,6 +428,12 @@ This table distinguishes production wiring, test-only logic, and retained contra
 
 `src/capability/ui.rs` and `src/capability/ui_surface.rs` are the **runtime-owned** `aleph/ui` surface capability (`UI_NAMESPACE = "aleph/ui"`). The live UI path runs through `src/capability/ui_surface.rs` and `src/gateway/capability_ui.rs` for rendering and input transport. It has **nothing to do** with plugin UI: plugin UI goes through `src/extension/panel_publication/`.
 
+### The terminal as a capability instance
+
+The terminal is the clearest case of the principle, because the descriptor and the implementation are separable. Each terminal session is registered as its own capability: kind `CapabilityKind::Terminal`, id in the `aleph/terminal` namespace, lifetime `LifetimeScope::Session`, owner `OwnerRef::Runtime`, and a visibility scope that carries the creating principal (`src/capability/tool_adapters.rs`). The registration goes through the special-capability registry with a provider handle attached, and the ownership tree binds the id to the owner so that a lease is issued against a generation (`src/capability/zahir_facade.rs`).
+
+What sits behind that descriptor is a **replaceable implementation**: the terminal provider process (`crates/aleph-terminal-provider/`), selected from a canonical server install whose manifest carries a revision, a platform, a protocol version, and a SHA-256 digest that must match the executable before it is launched (`src/gateway/pty/provider_install.rs`). The Core holds no pseudo-terminal of its own. A consumer that talks to the capability does not know whether the session runs in a companion process, and swapping the provider revision changes the implementation without changing the contract.
+
 ## From plugin declarations to runtime descriptors
 
 Manifest adapters parse plugin components into `CapabilityDeclaration` values (`src/extension/capability.rs`, `src/extension/manifest/adapter.rs`). The extension host validates those declarations and registers each component with its owning registry. Once a callable tool reaches `ToolHandlerRegistry`, `ToolBackendAdapter` can project that entry as a runtime descriptor (`src/capability/backend.rs`). Zahir manages the runtime owner binding and lease. Skills and agents continue to operate through their respective registries. See [Extensions](../concepts/extensions) and the [Capability Overview](./overview).

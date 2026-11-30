@@ -17,6 +17,20 @@ A `CapabilityDescriptor` identifies a capability and records its schema, revisio
 | Manage | The provider registry owns activation and lifecycle. Revocation or a change in owner generation invalidates existing leases. |
 | Replace | The slot contract identifies the assembly point. Configurable replacement and a unified slot catalog are described in [Slots and Replacement](./slots-and-replacement). |
 
+## Where the capability plane sits
+
+The capability plane is not a sixth layer of the agent. It cuts across the whole build axis — Prompt, Context, Harness, Loop, Graph — because every layer that needs something outside itself reaches for it as a capability instead of calling into another module. [Runtime Layers](/docs/en/architecture/runtime-layers) lays out that axis; this page covers the plane underneath it.
+
+Two consequences follow. First, **a tool is one kind of capability, not the only kind**: `CapabilityKind` also covers `Terminal`, `Ui`, `Skill`, `Agent`, `Task`, `EventSource`, `Subscription`, `Plugin`, and `Hook` (`src/capability/descriptor.rs`). Second, the contract is what makes an implementation replaceable — the descriptor, its owner, its visibility, and its lease stay stable while the thing behind them changes.
+
+| Layer | How it reaches outside itself |
+|---|---|
+| Prompt | Through text. It describes capabilities to the model; it does not invoke them. |
+| Context | Through the context capability fabric (`src/context/fabric.rs`) — a declared wire contract with a single admission funnel, not a direct module call. |
+| Harness | Through capabilities: tools (`ToolService`), terminal sessions (`CapabilityKind::Terminal`), memory backends. |
+| Loop | Through in-process stores and the scheduler. It owns no external side effect of its own. |
+| Graph | Through its own store (`src/loop_graph/store.rs`). It answers topology questions; every semantic verdict stays an ordinary LLM turn. |
+
 ## Production paths
 
 The runtime facade resolves mounted Tool, provider, special, and memory backends. Scoped tools, terminal and shell operations, and the runtime-owned `aleph/ui` surface have their own execution entry points. Other kinds can be named by the contract while their capability-layer adapters await mounting. [Capability Model](./capability-model) lists the mounted paths and the remaining design work.

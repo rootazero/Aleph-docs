@@ -17,6 +17,20 @@ description: Aleph 如何跨运行时边界描述、发现、调用、观察与�
 | 管理 | provider 注册表负责激活与生命周期，撤销或所有者换代会使既有租约失效。 |
 | 替换 | 槽位契约标识组装位置。可配置替换与统一槽位目录见[槽位与替换](./slots-and-replacement)。 |
 
+## 能力平面在运行分层中的位置
+
+能力平面不是 agent 的第六层。它横切整条构建主轴 —— Prompt、Context、Harness、Loop、Graph —— 因为每个需要外部事物的层，都是以能力的方式去取，而不是直接调用另一个模块。[运行分层](/docs/zh/architecture/runtime-layers)展开这条主轴，本页讲的是它下面的那层平面。
+
+由此有两个结论。第一，**工具只是能力的一种，不是唯一一种**：`CapabilityKind` 还覆盖 `Terminal`、`Ui`、`Skill`、`Agent`、`Task`、`EventSource`、`Subscription`、`Plugin` 与 `Hook`（`src/capability/descriptor.rs`）。第二，契约正是实现可替换的原因 —— 描述符、它的所有者、可见性与租约保持稳定，背后的东西则可以换掉。
+
+| 层 | 如何触达自身之外 |
+|---|---|
+| Prompt | 通过文本。它向模型描述能力，本身不调用能力。 |
+| Context | 通过上下文能力织面（`src/context/fabric.rs`）—— 一条声明过的线协议，只有一个准入口，而不是直接调用模块。 |
+| Harness | 通过能力：工具（`ToolService`）、终端会话（`CapabilityKind::Terminal`）、记忆后端。 |
+| Loop | 通过进程内存储与调度器，本身不拥有外部副作用。 |
+| Graph | 通过自己的存储（`src/loop_graph/store.rs`）。它回答拓扑问题；每个语义裁决仍是普通 LLM 轮次。 |
+
 ## 生产路径
 
 运行时门面可解析已挂载的 Tool、provider、特殊和记忆后端。作用域工具、终端与 Shell 操作，以及运行时拥有的 `aleph/ui` 表面各有执行入口。其余种类由契约命名，可执行适配器需等对应后端挂载。[能力模型](./capability-model)列出了已挂载路径与仍处于设计阶段的工作。

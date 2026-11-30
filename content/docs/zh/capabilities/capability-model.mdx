@@ -428,6 +428,12 @@ pub struct BackendLease {
 
 `src/capability/ui.rs` 与 `src/capability/ui_surface.rs` 是**运行时拥有**的 `aleph/ui` 表面能力（`UI_NAMESPACE = "aleph/ui"`），实时 UI 路径由 `src/capability/ui_surface.rs` 与 `src/gateway/capability_ui.rs` 组成（负责渲染与输入传输）。它与插件 UI **无关**：插件 UI 走 `src/extension/panel_publication/`。
 
+### 终端作为能力实例
+
+终端是这条原则最清楚的例子，因为描述符与实现可以分离。每个终端会话各自注册为一项能力：kind 为 `CapabilityKind::Terminal`，id 位于 `aleph/terminal` 命名空间，生命周期为 `LifetimeScope::Session`，所有者为 `OwnerRef::Runtime`，可见性范围携带创建者主体（`src/capability/tool_adapters.rs`）。注册经由 special capability 注册表完成，并附带 provider 句柄；所有权树把 id 绑定到所有者，租约因而绑定在某个代上（`src/capability/zahir_facade.rs`）。
+
+描述符背后是一个**可替换的实现**：终端 provider 进程（`crates/aleph-terminal-provider/`），从规范的服务端安装中选取，其清单带有修订号、平台、协议版本，以及必须在启动前与可执行文件匹配的 SHA-256 摘要（`src/gateway/pty/provider_install.rs`）。Core 自身不持有任何伪终端。与能力对话的消费者不需要知道会话跑在伴随进程里；换掉 provider 修订号改的是实现，不是契约。
+
 ## 从插件声明到运行时描述符
 
 清单适配器将插件组件解析为 `CapabilityDeclaration`（`src/extension/capability.rs`、`src/extension/manifest/adapter.rs`）。扩展宿主校验声明并将组件交给对应的注册表。可调用工具进入 `ToolHandlerRegistry` 后，`ToolBackendAdapter` 可以把注册项投影为运行时描述符（`src/capability/backend.rs`）。运行时的所有者绑定和租约另由 Zahir 管理。技能、代理等声明继续通过各自的注册表提供功能。参见[扩展](../concepts/extensions)与[能力概览](./overview)。
