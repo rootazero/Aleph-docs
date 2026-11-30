@@ -16,6 +16,11 @@ const nextConfig: NextConfig = {
         destination: `${locale}/concepts/extensions`,
         permanent: true,
       },
+      {
+        source: `${locale}/philosophy/five-layers`,
+        destination: `${locale}/architecture/runtime-layers`,
+        permanent: true,
+      },
     ]);
   },
 };
