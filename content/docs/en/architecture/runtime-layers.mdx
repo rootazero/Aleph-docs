@@ -1,0 +1,96 @@
+---
+title: "Runtime Layers"
+description: "How Aleph's runtime is actually built: the Prompt, Context, Harness, Loop, and Graph layers, the capability plane that cuts across all of them, and the red lines that keep each layer honest."
+---
+
+Aleph's runtime is assembled along one axis: **Prompt → Context → Harness → Loop → Graph**. Each layer owns one kind of decision, each layer has its own directory in the tree, and each layer refuses to take over work that belongs to another. This page is the map of that axis.
+
+This axis is not the same thing as the request path. The request path (Interface → Gateway → Orchestrator → Harness → Storage) answers "which component handles this message"; the runtime axis answers "where does this decision live". [Architecture Overview](./overview) describes the request path. Both views are correct; they cut the same code differently.
+
+---
+
+## Prompt
+
+**Responsibility.** The prompt layer assembles what the model reads: the stable facts about the session, the identity and soul of the agent, the standing goal, the current tool runtime state, the memory window, the graph topology, and the dynamic tail that depends on this turn. It also carries the wisdom the system has accumulated — R9 puts intelligence in the prompt, so a rule the system has learned belongs in a prompt layer, not in a loop of `if` statements.
+
+**Code anchors.** `src/thinker/prompt_pipeline.rs` runs the pipeline; `src/thinker/layers/` holds the individual layer modules (one `PromptLayer` implementation each, ordered by declared priority); `src/thinker/prompt_layer.rs` defines the `PromptLayer` trait, the `LayerStability` classification, and the `AssemblyPath` (basic build versus cached build); `src/thinker/prompt_contract.rs` holds the contract tests that keep the layer set honest; `src/thinker/prompt_builder/` implements the prompt cache; `src/harness/agent/prompt.rs` assembles the per-turn message set; `src/agents/prompts/` holds the role prompts for team leader and team worker.
+
+**Boundary.** The prompt layer states facts; it never decides. A layer that starts judging ("the user is annoyed, so refuse", "this is the third retry, so give up") has crossed into the model's job and breaks R7. The layer count and the scaffold size are ratcheted, not grown: `src/thinker/prompt_contract.rs` fails the build if a layer becomes unreachable, if the scaffold bytes grow past their budget, if the dynamic tail grows past its budget, if the same sentence appears twice, if the same environment fact appears twice, or if the stable prefix is no longer byte-identical between two builds. The graph topology layer (`src/thinker/layers/graph_topology.rs`) is a good illustration of the rule: it renders graph rows into a `<loop_graph_context>` block and emits nothing when the graph has not changed, so an unchanged graph leaves the prompt bytes untouched.
+
+---
+
+## Context
+
+**Responsibility.** The context layer decides what the model can see and how much of it fits: it measures pressure against the budget, compacts history when the pressure demands it, retrieves slices of results that were evicted to disk, and defines the wire contract by which an external context capability is reached.
+
+**Code anchors.** `src/context/budget/` holds the budget types (`ContextBudget`, `ContextBudgetConfig`, `ContextPressure`) and the `LoopDirective` the budget issues to the loop; `src/context/compact/` holds the compaction machinery — session splitting, folding, rescue, and the carry rules for files, images, and plans; `src/context/retrieval/` holds the `ContentIndex` that lets the model pull back only the relevant slices of results that were evicted to disk; `src/context/fabric.rs` is the context capability fabric wire contract; `src/context/file_ops.rs` holds file operations on the context side.
+
+**Boundary.** The context layer decides what to keep and how to carry it, not what is true. It compacts; it does not judge whether the work is good. External context capabilities reach the system through exactly one funnel: `ContextCapabilityRequest::admit` takes a host-authenticated `AuthenticatedCaller` and returns an `AdmittedContextCall`, whose fields cannot be built directly by a caller. Native Rust execution stays on the in-process preflight stage; everything that runs outside the process — WASM, MCP, Node or HTTP, any out-of-process worker — speaks the serde JSON contract in `src/context/fabric.rs`.
+
+---
+
+## Harness
+
+**Responsibility.** The harness drives one turn: think, act, resolve, finalize. It owns resource claims for parallel tool calls, guardrails, trace emission, and the exit conditions of the loop.
+
+**Code anchors.** `src/harness/` is the whole layer — twelve production files, with `src/harness/agent/` holding the think, act, guardrail, and prompt stages; `src/harness/trait_def.rs` defines the harness trait and the `TurnState` it returns; `src/harness/deps.rs` defines `HarnessDeps`, the dependency set injected at construction; `src/harness/CLAUDE.md` states the layer's rules in prose; `src/harness/tests/budget.rs` holds the line-count ratchet.
+
+**Boundary.** R10 asks for a thin harness and a dumb loop, and the layer enforces it on itself. The five things the loop must not do are written down in `src/harness/CLAUDE.md`: do not classify intent, do not filter or score tools for relevance, do not judge completion (except where the model explicitly stops), do not review content for safety, do not choose an error-recovery strategy. Each of those has a home elsewhere — nudges and guardrail wording belong in `src/thinker/nudges.rs`, compaction directives in `src/context/compact/directive.rs`, rescue in `src/context/compact/rescue.rs`, trace protocol types in the gateway. The layer is measured by a ratchet rather than a target: the ceiling in `src/harness/tests/budget.rs` is the single authority, and it only ever moves down. Before new code lands here, three questions have to be answered: is it scaffolding or is it cognition (cognition moves to the prompt), would the next model revision make it unnecessary, and how many real consumers does it have.
+
+---
+
+## Loop
+
+**Responsibility.** The loop layer covers the work that outlives a single turn: recurring loops on a clock, standing goals pursued across sessions, and strategy that a run inherits. These are three separate subsystems with separate storage, not one feature with three modes.
+
+**Code anchors.** `src/looping/` holds the clock-driven loop — the `LoopRegistry` is process memory only and never written to the task database, so a daemon restart clears every loop and the "dies with the session" semantics are physically enforced; `src/goal/` holds the standing goal (`Goal`, `GoalStatus`, `GateOutcome`) with a persistent `GoalStore`; `src/strategy/` holds the strategy store keyed by composite keys; `src/gateway/execution_engine/goal_continuation.rs` is the continuation hook that actually drives a goal after a turn ends; the model reaches all three through the `loop`, `goal`, and `strategy` tools.
+
+**Boundary.** The loop layer decides *when* to run again, never *what* the answer is. Goal completion is a claim by the model, confirmed by the objective gate — maker and checker are separated, and the gate is the only thing that can end a pursuit. The pursuit decisions themselves are pure functions over the goal plus the live token count and clock, and the driver acts on them; the goal pursuit deliberately does not ride on the cron executor, because cron runs under a different session key than the goal's own session.
+
+---
+
+## Graph
+
+**Responsibility.** The graph layer governs the topology between loops, goals, teams, and workflows. It exists to answer the failures that a single loop cannot: two loops that should watch each other (pairing), an ownership reference that must be checked (hierarchy), two contenders for the same resource (arbitration), and an audit trail over the whole set (audit).
+
+**Code anchors.** `src/loop_graph/types.rs` defines the vocabulary — `NodeKind`, `EdgeKind`, `Origin`, `GraphNode`, `GraphEdge`; `src/loop_graph/store.rs` holds the `LoopGraphStore` and its own database, separate from the memory notes store; `src/loop_graph/service.rs` is the service entry point, `src/loop_graph/templates.rs` the templates that steer turns, `src/loop_graph/events.rs` the topology events, and `src/loop_graph/inspector.rs` the inspection surface; `src/thinker/layers/graph_topology.rs` renders the graph into the prompt.
+
+**Boundary.** The graph layer is scaffolding. It stores topology, lints structure, and renders facts; every semantic question — is this win cheap, is this reference wrong, who yields in a conflict — is an ordinary model turn steered by the templates. It lives outside `src/harness/`, so an empty graph costs nothing per turn, and the dreaming optimizer and other optimizers have no write path into it. Anchor, frozen, and root nodes are registered, not inferred: an anchor declares how it was measured, a frozen node points at the rule enforced elsewhere, a root node is human-supplied and marked as such.
+
+---
+
+## The capability plane
+
+Everything externally composable is a capability. The capability plane is not a sixth layer — it is the substrate that every layer above sits on, and it is why the layers can stay small: a layer does not implement the things it uses, it describes them, and the description is what gets mounted, scoped, leased, and revoked.
+
+A capability is described by `CapabilityDescriptor`, classified by `CapabilityKind` (tool, ambient, terminal, UI, skill, agent, task, resource, event source, subscription, plugin, hook), and given behavior through `CapabilityFacet` (callable, event source, subscription, provider lifecycle, external effect). Ownership is a tree: `LifetimeScope`, `OwnerRef`, `VisibilityScope`, and `EffectClaim` in `src/capability/ownership.rs` decide who owns a capability, for how long, and which side effects it may claim. The registry in `src/capability/provider_registry.rs` activates providers and their generations; `src/capability/projection_host.rs` projects a capability onto a surface such as the panel; `src/capability/tool_adapters.rs` adapts capabilities into tools, which is where the terminal capability is mounted; `src/capability/facade.rs` resolves a capability into a lease.
+
+Because the plane is orthogonal to the layers, the same capability can be consumed from different layers without the layers knowing about each other: the terminal is a capability whether it is reached from the gateway, from a tool call, or from the panel.
+
+See [Capability Overview](../capabilities/overview) for the principle and the consumption paths, and [Capability Model](../capabilities/capability-model) for descriptors, ownership, leases, and revocation.
+
+---
+
+## Red lines
+
+The axis only holds if the red lines hold. The ones that matter here:
+
+- **R1, brain and limbs.** The core decides; the limbs reach. A capability is a limb, and the layers describe limbs instead of growing them.
+- **R3, core minimalism.** Each layer is small on purpose: the harness has twelve files under a ratchet, the prompt layer is bounded by byte budgets, the context layer compacts instead of accumulating.
+- **R7, LLM sovereignty.** Judgment belongs to the model. The prompt states, the context compresses, the harness drives, the graph stores topology — none of them decides.
+- **R9, intelligence in the prompt.** A learned rule is a prompt layer.
+- **R10, thin harness and dumb loop.** The harness must not acquire a second brain.
+
+The full statements are in [Red Lines](../philosophy/redlines).
+
+---
+
+## See also
+
+- [Architecture Overview](./overview) — the request path through the same code
+- [Thinker](./thinker) — the prompt layer in detail
+- [Harness](./harness) — the turn driver in detail
+- [Loop, Goal and Strategy](../concepts/looping-goal-strategy) — the three loop-layer subsystems
+- [Capability Overview](../capabilities/overview) — the capability principle
+- [Capability Model](../capabilities/capability-model) — descriptors, ownership, leases
+- [Red Lines](../philosophy/redlines) — R1 through R10

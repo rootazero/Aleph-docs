@@ -1,0 +1,96 @@
+---
+title: "运行分层"
+description: "Aleph 运行时真正的构建主轴：Prompt、Context、Harness、Loop、Graph 五层，横切所有层的Capability 平面，以及让每层各守其位的红线。"
+---
+
+Aleph 的运行时沿着一条主轴构建：**Prompt → Context → Harness → Loop → Graph**。每一层只负责一类决策，各有各的代码目录，也各自拒绝接手属于别人的工作。本页就是这条主轴的地图。
+
+这条主轴与请求路径不是一回事。请求路径（Interface → Gateway → Orchestrator → Harness → Storage）回答的是「这条消息由哪个组件处理」；运行分层回答的是「这个决策住在哪一层」。[架构总览](./overview)讲的是请求路径。两种视角都成立，只是切法不同。
+
+---
+
+## Prompt
+
+**职责。** Prompt 层负责组装模型读到的东西：会话的稳定事实、Agent 的身份与灵魂、长期目标、当前工具运行时状态、记忆窗口、图拓扑，以及随本轮变化的动态尾部。它同时承载系统积累下来的智慧——R9 把智能放在 Prompt 里，所以系统学到的一条规则应当属于某个 Prompt 层，而不是某段 `if` 判断的循环。
+
+**代码锚点。** `src/thinker/prompt_pipeline.rs` 运行组装流水线；`src/thinker/layers/` 存放各个层模块（每个文件一个 `PromptLayer` 实现，按声明的优先级排序）；`src/thinker/prompt_layer.rs` 定义 `PromptLayer` trait、`LayerStability` 分类与 `AssemblyPath`（基础构建与缓存构建）；`src/thinker/prompt_contract.rs` 是守住层集合的契约测试；`src/thinker/prompt_builder/` 实现 Prompt 缓存；`src/harness/agent/prompt.rs` 组装每轮的 message 集合；`src/agents/prompts/` 存放团队 leader 与 worker 的角色 Prompt。
+
+**边界。** Prompt 层陈述事实，不做判断。某个层开始判断（「用户已经不耐烦了，所以拒绝」「这是第三次重试，所以放弃」）就跨进了模型的职责，违反 R7。层数与脚手架体积是棘轮，不是增长目标：`src/thinker/prompt_contract.rs` 会在某个层不可达、脚手架字节超预算、动态尾部超预算、同一句话出现两次、同一条环境事实出现两次、或两次构建的稳定前缀不再逐字节一致时让构建失败。图拓扑层（`src/thinker/layers/graph_topology.rs`）是这条规则的样板：它把图的行渲染成 `<loop_graph_context>` 块，图没变化时什么都不输出，于是未变的图不会改动 Prompt 字节。
+
+---
+
+## Context
+
+**职责。** Context 层决定模型能看到什么、装得下多少：测量相对预算的压力、在压力要求时压缩历史、取回已被落盘结果中相关的那几片，以及定义外部上下文能力被触达时的线上契约。
+
+**代码锚点。** `src/context/budget/` 存放预算类型（`ContextBudget`、`ContextBudgetConfig`、`ContextPressure`）以及预算发给循环的 `LoopDirective`；`src/context/compact/` 存放压缩机制——会话切分、折叠、救援，以及文件、图片、计划各自的搬运规则；`src/context/retrieval/` 存放 `ContentIndex`，让模型只取回已落盘结果中相关的切片；`src/context/fabric.rs` 是上下文能力 fabric 的线上契约；`src/context/file_ops.rs` 存放上下文侧的文件操作。
+
+**边界。** Context 层决定保留什么、如何搬运，不判断事情的对错。它负责压缩，不负责评判工作质量。外部上下文能力只经由一条通道进入系统：`ContextCapabilityRequest::admit` 接受经宿主认证的 `AuthenticatedCaller`，返回 `AdmittedContextCall`，其字段无法由调用方直接构造。原生 Rust 执行留在进程内的预检阶段；凡是跑在进程之外的东西——WASM、MCP、Node 或 HTTP、任何进程外工作者——都走 `src/context/fabric.rs` 里的 serde JSON 契约。
+
+---
+
+## Harness
+
+**职责。** Harness 驱动一轮：思考、行动、解析、收尾。它拥有并行工具调用的资源声明、护栏、trace 输出，以及循环的退出条件。
+
+**代码锚点。** `src/harness/` 就是整层——十二个生产文件，其中 `src/harness/agent/` 存放思考、行动、护栏与 Prompt 四个阶段；`src/harness/trait_def.rs` 定义 harness trait 与它返回的 `TurnState`；`src/harness/deps.rs` 定义构造时注入的依赖集 `HarnessDeps`；`src/harness/CLAUDE.md` 用文字写明这一层的规则；`src/harness/tests/budget.rs` 存放行数棘轮。
+
+**边界。** R10 要求薄 Harness 与笨循环，这一层对自己执行。循环里不许做的五件事写在 `src/harness/CLAUDE.md`：不判断意图分类，不做工具过滤或相关性打分，不做完成度判断（除模型显式停止外），不做内容审查与安全打分，不选择错误恢复策略。这五件事各有归宿——提示与护栏文案属于 `src/thinker/nudges.rs`，压缩指令属于 `src/context/compact/directive.rs`，救援属于 `src/context/compact/rescue.rs`，trace 协议类型属于网关。这一层用棘轮而不是目标来度量：`src/harness/tests/budget.rs` 里的上限是唯一权威，且只向下走。新代码进来之前必须回答三个问题：这是脚手架还是认知（认知搬去 Prompt）、下一个模型版本是否让它变得多余、它现在有几个真实消费者。
+
+---
+
+## Loop
+
+**职责。** Loop 层覆盖活过单轮的工作：按钟表走的循环、跨会话推进的长期目标，以及一次运行继承下来的策略。这是三个各自独立存储的子系统，不是一个功能的三种模式。
+
+**代码锚点。** `src/looping/` 是钟表驱动的循环——`LoopRegistry` 只存在于进程内存里，从不写进任务库，因此守护进程重启会清空所有循环，「与会话同生共死」的语义由此被物理保证；`src/goal/` 是长期目标（`Goal`、`GoalStatus`、`GateOutcome`）与持久化的 `GoalStore`；`src/strategy/` 是按复合键索引的策略存储；`src/gateway/execution_engine/goal_continuation.rs` 是真正在一轮结束后推动目标的续跑钩子；模型通过 `loop`、`goal`、`strategy` 三个工具触达这三者。
+
+**边界。** Loop 层决定**何时**再跑一次，绝不决定**答案**是什么。目标完成是模型的声明，由目标门确认——声明者与确认者分离，只有门能结束一次推进。推进决策本身是目标加上实时 token 计数与时钟上的纯函数，驱动者据此行动；目标推进刻意不走 cron 执行器，因为 cron 跑在不同于目标自身会话键的会话下。
+
+---
+
+## Graph
+
+**职责。** Graph 层治理循环、目标、团队与工作流之间的拓扑。它存在的理由是回答单个循环回答不了的问题：两个本应互相监视的循环（配对）、一条必须核对的归属引用（层级）、两个争夺同一资源的主体（仲裁），以及覆盖整个集合的审计轨迹（审计）。
+
+**代码锚点。** `src/loop_graph/types.rs` 定义词汇表——`NodeKind`、`EdgeKind`、`Origin`、`GraphNode`、`GraphEdge`；`src/loop_graph/store.rs` 持有 `LoopGraphStore` 与它自己的数据库，与记忆笔记库分开；`src/loop_graph/service.rs` 是服务入口，`src/loop_graph/templates.rs` 是引导各轮的模板，`src/loop_graph/events.rs` 是拓扑事件，`src/loop_graph/inspector.rs` 是检视面；`src/thinker/layers/graph_topology.rs` 把图渲染进 Prompt。
+
+**边界。** Graph 层是脚手架。它存拓扑、查结构、渲染事实；每一个语义问题——这次胜利是否廉价、这条引用是否错了、冲突时谁让步——都是一次普通的模型轮次，由模板引导。它住在 `src/harness/` 之外，所以图为空时不产生每轮成本；dreaming 优化器与其他优化器都没有写它的路径。锚点、冻结与根节点是被登记的，不是被推断的：锚点声明自己如何被度量，冻结节点指向别处执行的那条规则，根节点由人给出并被标记为如此。
+
+---
+
+## Capability 平面
+
+一切外部可组合之物都是能力。Capability 平面不是第六层，而是上面每一层共同坐落的底座，也正是各层能保持轻量的原因：一层不去实现它所使用的东西，只描述它，而被描述的东西才谈得上被挂载、被限定范围、被租用与被撤销。
+
+能力由 `CapabilityDescriptor` 描述，由 `CapabilityKind` 分类（tool、ambient、terminal、UI、skill、agent、task、resource、event source、subscription、plugin、hook），由 `CapabilityFacet` 给出行为面（callable、event source、subscription、provider lifecycle、external effect）。归属是一棵树：`src/capability/ownership.rs` 里的 `LifetimeScope`、`OwnerRef`、`VisibilityScope` 与 `EffectClaim` 决定谁拥有这个能力、拥有多久、可以宣称哪些副作用。`src/capability/provider_registry.rs` 的注册表激活 provider 及其代次；`src/capability/projection_host.rs` 把能力投影到面板之类的表面；`src/capability/tool_adapters.rs` 把能力适配成工具，终端能力就在这里被挂载；`src/capability/facade.rs` 把能力解析成租约。
+
+因为平面与各层正交，同一个能力可以被不同层消费，而各层彼此并不知情：终端是能力，无论它是从网关触达、从工具调用触达，还是从面板触达。
+
+原则与消费路径见 [Capability 总览](../capabilities/overview)，描述符、归属、租约与撤销见[能力模型](../capabilities/capability-model)。
+
+---
+
+## 红线
+
+主轴成立的前提是红线成立。与本页直接相关的几条：
+
+- **R1，大脑与四肢。** 核心做决定，四肢去触达。能力就是四肢，各层描述四肢而不是自己长出四肢。
+- **R3，核心轻量化。** 每层的小是有意为之：Harness 十二个文件且受棘轮约束，Prompt 层受字节预算约束，Context 层做压缩而不是无限堆积。
+- **R7，LLM 主权。** 判断属于模型。Prompt 陈述，Context 压缩，Harness 驱动，Graph 存拓扑——谁都不决定。
+- **R9，智慧在 Prompt 中。** 学到的规则就是某个 Prompt 层。
+- **R10，薄 Harness 笨循环。** Harness 不许长出第二颗大脑。
+
+完整表述见[架构红线](../philosophy/redlines)。
+
+---
+
+## 相关页面
+
+- [架构总览](./overview) — 同一份代码的请求路径
+- [Thinker](./thinker) — Prompt 层详解
+- [Harness](./harness) — 回合驱动详解
+- [Loop、Goal 与 Strategy](../concepts/looping-goal-strategy) — Loop 层的三个子系统
+- [Capability 总览](../capabilities/overview) — Capability 原则
+- [能力模型](../capabilities/capability-model) — 描述符、归属、租约
+- [架构红线](../philosophy/redlines) — R1 到 R10
