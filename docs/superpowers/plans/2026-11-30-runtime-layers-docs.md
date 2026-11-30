@@ -3,6 +3,11 @@
 > 对应设计：`docs/superpowers/specs/2026-11-30-runtime-layers-docs-design.md`
 > 真值基线：Aleph `main` = `ec32aeb0c`
 > 方法沿用前几轮：spec → 逐阶段过门 → 终验报告 → 本地提交（不推送）
+> 完成：2026-12-01，S0–S6 全部完成，九门（含构建门）全绿，基线十二段全 0；
+> 终验报告 `docs/VERIFICATION-2026-11-pass5.md`，台账 `docs/ROADMAP-2026-11-pass5.md`。
+> 实施偏差两处（已在上文对应位置标注）：S0.2 的 `just shell-build` 判为**门禁假阳性**而非失效目标，
+> 处置改为修 `scripts/symbol_check.py` 的 just 目标正则；S0.3 的 `artifacts.read_image` 落在
+> `gateway/methods/session.mdx`（而非 chat.mdx）。
 
 ## 阶段总览
 
@@ -43,11 +48,11 @@
 2. 把失效锚点 `src/gateway/pty/session.rs` → `crates/aleph-terminal-provider/src/session.rs`；`src/gateway/pty/screen/history.rs` → `crates/aleph-terminal-provider/src/screen/history.rs`。
 3. 顺带把「PTY 由 Gateway 内嵌实现」的旧叙述改成「provider 进程内实现、Gateway 经能力面调用」。
 
-- [ ] **Step 1**: 用 `grep -rn 'portable_pty\|PtySession\|SpawnOptions' ../Aleph/src ../Aleph/crates` 确认新结构与旧符号归属。
-- [ ] **Step 2**: 改 en/zh 两份 `supervisor-verification.mdx` 的 PTY 代码位置小节。
-- [ ] **Step 3**: 改 en/zh 两份 `gateway/methods/pty.mdx` 的 history 实现位置。
-- [ ] **Step 4**: 改 en/zh 两份 `terminology.mdx` 的 Bounded Scrollback 行。
-- [ ] **Step 5**: 跑 `python3 scripts/run_gates.py --repo ../Aleph --files content/docs/en/concepts/supervisor-verification.mdx content/docs/zh/concepts/supervisor-verification.mdx content/docs/en/gateway/methods/pty.mdx content/docs/zh/gateway/methods/pty.mdx content/docs/en/terminology.mdx content/docs/zh/terminology.mdx`，确认这几个文件的锚点/符号发现清零。
+- [x] **Step 1**: 用 `grep -rn 'portable_pty\|PtySession\|SpawnOptions' ../Aleph/src ../Aleph/crates` 确认新结构与旧符号归属。
+- [x] **Step 2**: 改 en/zh 两份 `supervisor-verification.mdx` 的 PTY 代码位置小节。
+- [x] **Step 3**: 改 en/zh 两份 `gateway/methods/pty.mdx` 的 history 实现位置。
+- [x] **Step 4**: 改 en/zh 两份 `terminology.mdx` 的 Bounded Scrollback 行。
+- [x] **Step 5**: 跑 `python3 scripts/run_gates.py --repo ../Aleph --files content/docs/en/concepts/supervisor-verification.mdx content/docs/zh/concepts/supervisor-verification.mdx content/docs/en/gateway/methods/pty.mdx content/docs/zh/gateway/methods/pty.mdx content/docs/en/terminology.mdx content/docs/zh/terminology.mdx`，确认这几个文件的锚点/符号发现清零。
 
 ### Task S0.2 其余锚点与符号漂移
 
@@ -60,16 +65,18 @@
 
 **做什么：**
 1. `ProviderRegistry` 现位于 `src/capability/provider_registry.rs`（`struct ProviderRegistryState` / `pub struct ProviderRegistry`），changelog 里那条历史记录改指新路径。
-2. `just shell-build` 已不存在（现行目标：`shell-dev` / `shell-nsh` 一类，以 `justfile` 为准），改写为现行目标名。
+2. `just shell-build` **仍然存在**（`justfile` 里带参数：`shell-build server="" provider="" out="target/nsh-out":`），
+   失效的是门禁的正则而不是目标——G1c 的 just 目标正则只认无参 recipe，把合法目标判成幽灵。
+   处置方式改为**修门禁**（放宽正则），不改文档里的 `just shell-build`。
 3. `portable_pty` 依赖已从 Core 移除（PTY 改由 provider 进程原生实现），voice-streaming 的相关引用按现状改写。
 4. `native_tls_router`、`register_pty_handlers`、`require_owned_session` 在当前代码中不存在：按现行等价实现改写或删除该句，**不得**保留失效符号。
 5. 逐条以代码为准：改之前先 `grep -rn '<symbol>' ../Aleph/src` 确认新的落点。
 
-- [ ] **Step 1**: 对四个符号与一个路径逐个 grep 现行落点并记录。
-- [ ] **Step 2**: 改 `changelog.mdx`（en/zh）。
-- [ ] **Step 3**: 改 `development/building.mdx`（en/zh）与 `concepts/voice-streaming.mdx`（en/zh）。
-- [ ] **Step 4**: 改 `gateway/protocol-v1.mdx`（en/zh）与 `gateway/methods/pty.mdx`（en/zh）的剩余符号。
-- [ ] **Step 5**: 跑全量 `python3 scripts/run_gates.py --repo ../Aleph`，G1 与 G1c 转绿。
+- [x] **Step 1**: 对四个符号与一个路径逐个 grep 现行落点并记录。
+- [x] **Step 2**: 改 `changelog.mdx`（en/zh）。
+- [x] **Step 3**: 改 `development/building.mdx`（en/zh）与 `concepts/voice-streaming.mdx`（en/zh）。
+- [x] **Step 4**: 改 `gateway/protocol-v1.mdx`（en/zh）与 `gateway/methods/pty.mdx`（en/zh）的剩余符号。
+- [x] **Step 5**: 跑全量 `python3 scripts/run_gates.py --repo ../Aleph`，G1 与 G1c 转绿。
 
 ### Task S0.3 方法册补两条
 
@@ -81,10 +88,10 @@
 1. 从 `../Aleph/src/gateway/method_census.rs` 取 `artifacts.read_image` 与 `teams.task.get` 的分类与参数，再对照实现写方法条目。
 2. 参数与返回以 `shared/protocol` / handler 的实际结构为准。
 
-- [ ] **Step 1**: grep census 里这两条方法的分类与邻近方法。
-- [ ] **Step 2**: 读 handler 与 protocol 里对应参数结构。
-- [ ] **Step 3**: 写 en/zh 两条方法条目（含参数、返回、错误）。
-- [ ] **Step 4**: 跑全量门禁，G1b 转绿。
+- [x] **Step 1**: grep census 里这两条方法的分类与邻近方法。
+- [x] **Step 2**: 读 handler 与 protocol 里对应参数结构。
+- [x] **Step 3**: 写 en/zh 两条方法条目（含参数、返回、错误）。
+- [x] **Step 4**: 跑全量门禁，G1b 转绿。
 
 **提交（S0）：** `docs: realign terminal capability and gateway method references`
 
@@ -112,12 +119,12 @@
 
 **边界：** 每层写「这一层不做什么」；Graph 层必须写明零每轮成本、只管拓扑、语义裁决仍归 LLM 轮次。
 
-- [ ] **Step 1**: 读 `../Aleph/docs/reference/FEATURE_LOCATOR.md` 首段与 §1–§7，抄准各层归属与混称对照。
-- [ ] **Step 2**: 读 `../Aleph/docs/reference/GRAPH_LAYER.md` §3 代码地图与 §7 NOT-build，抄准 Graph 层边界。
-- [ ] **Step 3**: 读 `../Aleph/src/capability/descriptor.rs` 与 `src/capability/mod.rs`，抄准 kind / facet 名称。
-- [ ] **Step 4**: 写英文页；跑锚点门确认新页零失效。
-- [ ] **Step 5**: 写中文页，逐节对齐标题结构。
-- [ ] **Step 6**: 跑 `python3 scripts/run_gates.py --repo ../Aleph --files content/docs/en/architecture/runtime-layers.mdx content/docs/zh/architecture/runtime-layers.mdx`。
+- [x] **Step 1**: 读 `../Aleph/docs/reference/FEATURE_LOCATOR.md` 首段与 §1–§7，抄准各层归属与混称对照。
+- [x] **Step 2**: 读 `../Aleph/docs/reference/GRAPH_LAYER.md` §3 代码地图与 §7 NOT-build，抄准 Graph 层边界。
+- [x] **Step 3**: 读 `../Aleph/src/capability/descriptor.rs` 与 `src/capability/mod.rs`，抄准 kind / facet 名称。
+- [x] **Step 4**: 写英文页；跑锚点门确认新页零失效。
+- [x] **Step 5**: 写中文页，逐节对齐标题结构。
+- [x] **Step 6**: 跑 `python3 scripts/run_gates.py --repo ../Aleph --files content/docs/en/architecture/runtime-layers.mdx content/docs/zh/architecture/runtime-layers.mdx`。
 
 ### Task S1.2 导航挂载与入口
 
@@ -127,8 +134,8 @@
 
 **做什么：** 在 `overview` 之后插入 `runtime-layers`，两语言位置相同。
 
-- [ ] **Step 1**: 改两份 meta.json。
-- [ ] **Step 2**: 跑 G3 结构门与 G4 双语门。
+- [x] **Step 1**: 改两份 meta.json。
+- [x] **Step 2**: 跑 G3 结构门与 G4 双语门。
 
 **提交（S1）：** `docs: add the runtime layers architecture page`
 
@@ -152,11 +159,11 @@
 3. 全站盘点「五层 / five layers / 五层涌现架构 / 五层请求流」的出现位置，按语境改写：描述 agent 构建的改为「运行分层（Prompt → Context → Harness → Loop → Graph）」，描述请求经过路径的改为「请求路径」。
 4. `philosophy/overview.mdx` 与 `index.mdx` 的首页导航块同步改成主轴措辞。
 
-- [ ] **Step 1**: `grep -rn '五层\|five-layers\|five layers\|Five Layers' content/docs` 列全清单。
-- [ ] **Step 2**: 删页 + 改两份 meta.json。
-- [ ] **Step 3**: 改 `next.config.ts` 重定向。
-- [ ] **Step 4**: 逐条改引用点（en/zh 成对）。
-- [ ] **Step 5**: 跑 G1（链接锚点）与 G3、G4 门禁。
+- [x] **Step 1**: `grep -rn '五层\|five-layers\|five layers\|Five Layers' content/docs` 列全清单。
+- [x] **Step 2**: 删页 + 改两份 meta.json。
+- [x] **Step 3**: 改 `next.config.ts` 重定向。
+- [x] **Step 4**: 逐条改引用点（en/zh 成对）。
+- [x] **Step 5**: 跑 G1（链接锚点）与 G3、G4 门禁。
 
 **提交（S2）：** `docs: retire the five layers model in favor of the runtime axis`
 
@@ -174,9 +181,9 @@
 1. `overview.mdx`：frontmatter title/description 与首段从「五层系统架构」改为「请求路径」；保留管线图；新增一节「请求路径不是构建主轴」并链到 `/architecture/runtime-layers`。
 2. `1-2-3-4-model.mdx`：写明 1/2/3/4（Core / Faces / Limbs / Nerves）是**代码归属骨架**，与运行分层正交；把「loop_graph Layered on Top of 1」改写为 Graph 是横切治理层，不是「第五层」；链到主轴页。
 
-- [ ] **Step 1**: 改 en 两页。
-- [ ] **Step 2**: 改 zh 两页。
-- [ ] **Step 3**: 跑 G1 / G2 / G3 / G4。
+- [x] **Step 1**: 改 en 两页。
+- [x] **Step 2**: 改 zh 两页。
+- [x] **Step 3**: 跑 G1 / G2 / G3 / G4。
 
 **提交（S3）：** `docs: reframe the architecture overview as the request path`
 
@@ -196,12 +203,12 @@
 2. `capabilities/capability-model.mdx` 补终端能力实例（终端是能力，provider 进程是可替换实现）。
 3. 盘点把「工具 / 插件」当成唯一可组合单元的旧口径段落，改写为能力口径。
 
-- [ ] **Step 1**: 读 `../Aleph/docs/research/Everything-externally-composable-is-a-Capability.md` 与 `../Aleph/CLAUDE.md:34` 附近原则原文。
-- [ ] **Step 2**: grep 旧口径关键词列清单（tool/plugin + compose/replace/extend 组合类表述）。
-- [ ] **Step 3**: 改 en 两页。
-- [ ] **Step 4**: 改 zh 两页。
-- [ ] **Step 5**: 按清单改旧口径段落（en/zh 成对）。
-- [ ] **Step 6**: 跑 G1 / G2 / G3 / G4。
+- [x] **Step 1**: 读 `../Aleph/docs/research/Everything-externally-composable-is-a-Capability.md` 与 `../Aleph/CLAUDE.md:34` 附近原则原文。
+- [x] **Step 2**: grep 旧口径关键词列清单（tool/plugin + compose/replace/extend 组合类表述）。
+- [x] **Step 3**: 改 en 两页。
+- [x] **Step 4**: 改 zh 两页。
+- [x] **Step 5**: 按清单改旧口径段落（en/zh 成对）。
+- [x] **Step 6**: 跑 G1 / G2 / G3 / G4。
 
 **提交（S4）：** `docs: align the capability principle across the site`
 
@@ -223,10 +230,10 @@
 3. 「Planned」小节保持 G1e 认可的规划措辞，不把未发生的切换写成现状。
 4. 其余三页同步措辞。
 
-- [ ] **Step 1**: 读三份上游文档，抄准入口状态与措辞。
-- [ ] **Step 2**: 改 en 四页。
-- [ ] **Step 3**: 改 zh 四页。
-- [ ] **Step 4**: 跑 G1 / G1e / G2 / G3 / G4。
+- [x] **Step 1**: 读三份上游文档，抄准入口状态与措辞。
+- [x] **Step 2**: 改 en 四页。
+- [x] **Step 3**: 改 zh 四页。
+- [x] **Step 4**: 跑 G1 / G1e / G2 / G3 / G4。
 
 **提交（S5）：** `docs: describe the NSH panel staged migration status`
 
@@ -247,11 +254,11 @@
 4. 写 `docs/VERIFICATION-2026-11-pass5.md`（机器部分由 `scripts/verification_report.py` 生成，结论部分自撰）与 `docs/ROADMAP-2026-11-pass5.md`。
 5. 本地提交（不推送）。
 
-- [ ] **Step 1**: 全量门禁 + build。
-- [ ] **Step 2**: 生产路由检查（两种语言）。
-- [ ] **Step 3**: `git diff --check`。
-- [ ] **Step 4**: 生成终验报告与 roadmap。
-- [ ] **Step 5**: 提交。
+- [x] **Step 1**: 全量门禁 + build。
+- [x] **Step 2**: 生产路由检查（两种语言）。
+- [x] **Step 3**: `git diff --check`。
+- [x] **Step 4**: 生成终验报告与 roadmap。
+- [x] **Step 5**: 提交。
 
 **提交（S6）：** `docs: verify the runtime layers documentation pass`
 
