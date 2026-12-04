@@ -300,16 +300,44 @@ and `close` (shut the host down).
 
 | Tool | Description |
 |------|-------------|
-| `desktop` | Bridge to the Aleph macOS desktop companion (mouse, keyboard, clipboard, screen capture). |
+| `desktop` | Drive the screen, keyboard, clipboard, windows and accessibility tree of the machine Aleph runs on. Accepts one action or an ordered batch. |
 | `desktop_check_permissions` | Query TCC permission status. |
 | `desktop_gui_locate` | Resolve windows via AX + geometric matching (CGWindowID → AX). |
 | `desktop_ax_query_focused` / `desktop_ax_query_tree` / `desktop_ax_query_by_role` / `desktop_ax_snapshot` | Accessibility queries. |
 | `desktop_som` | Set-of-Marks overlay (visual interaction regions). |
 
-Desktop tools require the Aleph macOS companion to be running. When it is
-not, calls return a friendly message instead of an error and the agent
-degrades gracefully. All native API calls go through the `AlephBridge`
-stdio helper — the Rust core stays sandbox-friendly.
+### Batch actions and receipts
+
+`action: "batch"` runs an ordered list of `actions` in one call. Each admitted
+step goes through the same target validation, approval checks and platform
+dispatch as a standalone call, and a step inherits `app`, `pid`, `window_id`,
+`coord_space`, `coord_factors` and `observe` from the batch unless the step
+overrides them. A batch may not contain another batch.
+
+`data.results` holds one row per input step, in order, and every row keeps its
+own observation and action-effect evidence:
+
+| Status | Meaning |
+|---|---|
+| `completed` | The step succeeded. |
+| `failed` | The step reported a failure. |
+| `delivery_unknown` | The native action was sent, but the platform could not confirm the delivery. |
+| `aborted` | Escape stopped the dispatch between two steps. |
+| `not_started` | The step never ran, because an earlier step aborted the batch. |
+
+`data.delivered_count` counts the writes that were delivered. The batch-level
+effect is graded only when at least one write was delivered: `Confirmed` when
+every delivered write was confirmed, `Partial` when the batch stopped after a
+delivery, and `Unverifiable` when writes were delivered but not all of them
+could be confirmed. A delivery whose outcome stays unknown reports its error
+code in `data.code`.
+
+Desktop tools reach the machine through the desktop capability layer. macOS
+delegates the heavy capture and recognition work to the `AlephBridge` stdio
+helper, so the Rust core stays sandbox-friendly; Linux and Windows implement
+the same capabilities in-process (AT-SPI2 and UI Automation). When a platform
+capability is missing, calls return a friendly message instead of an error and
+the agent degrades gracefully.
 
 ---
 

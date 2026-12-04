@@ -43,6 +43,11 @@ All traits are defined in `desktop/shared/src/traits/`. The implementation colum
 | System: launch/quit apps, open paths, notifications, clipboard, system info, idle time | `SystemCapability` (`system.rs`) | `desktop/macos/src/system/mod.rs` | `desktop/linux/src/system.rs` | `desktop/windows/src/system.rs` |
 | Power: inhibit sleep | `PowerCapability` (`power.rs`) | `desktop/macos/src/sleep_inhibitor.rs` | `desktop/linux/src/sleep_inhibitor.rs` | `desktop/windows/src/sleep_inhibitor.rs` |
 
+On Linux the AT-SPI role query walks the same bounded tree as the cached tree walk: the
+same traversal depth, the same node budget and the same document order. It filters the
+cached roles before it fetches the matching nodes' attributes, and the result still
+reports `node_count` and `truncated` for the traversal itself.
+
 ## Two implementation paths
 
 ### In-process Rust implementations
@@ -102,6 +107,31 @@ Methods fall into seven namespaces (`shared/protocol/src/desktop_bridge/methods/
 | `screen.*` | `screen.capture`, `screen.ocr`, `screen.list_displays` | 10 s | `ocr` 20 s, `list_displays` 5 s |
 
 `input.*` supports two delivery modes, `DELIVERY_TARGETED = "targeted"` and `DELIVERY_GLOBAL = "global"` (`shared/protocol/src/desktop_bridge/methods/input.rs`). Window and clipboard operations do not use the helper protocol; they run in-process.
+
+## Agent desktop batches
+
+The agent's `desktop` tool accepts `action: "batch"` with an ordered list of `actions`.
+Each admitted step runs the same target validation, approval checks and platform dispatch
+as a standalone call, and a step inherits `app`, `pid`, `window_id`, `coord_space`,
+`coord_factors` and `observe` from the batch unless the step overrides them. A batch may
+not contain another batch.
+
+`data.results` holds one row per input step, in order, and every row keeps its own
+observation and action-effect evidence:
+
+| Status | Meaning |
+|---|---|
+| `completed` | The step succeeded. |
+| `failed` | The step reported a failure. |
+| `delivery_unknown` | The native action was sent, but the platform could not confirm the delivery. |
+| `aborted` | Escape stopped the dispatch between two steps. |
+| `not_started` | The step never ran, because an earlier step aborted the batch. |
+
+`data.delivered_count` counts the writes that were delivered. The batch-level effect is
+graded only when at least one write was delivered: `Confirmed` when every delivered write
+was confirmed, `Partial` when the batch stopped after a delivery, and `Unverifiable` when
+writes were delivered but not all of them could be confirmed. A delivery whose outcome
+stays unknown reports its error code in `data.code`.
 
 ## Helper lifecycle and failure handling
 

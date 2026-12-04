@@ -41,7 +41,11 @@ trait 均定义在 `desktop/shared/src/traits/`。表中「实现」列只说明
 | PIM：备忘录、日历、提醒、联系人、邮件 | `PimCapability`（`pim.rs`） | `desktop/macos/src/pim.rs`（经 Swift 助手） | `desktop/linux/src/pim.rs` | `desktop/windows/src/pim.rs` |
 | 自动化：脚本、快捷指令 | `AutomationCapability`（`automation.rs`） | `desktop/macos/src/automation.rs` | `desktop/linux/src/automation.rs` | `desktop/windows/src/automation.rs` |
 | 系统：应用启停、打开路径、通知、剪贴板、系统信息、空闲时长 | `SystemCapability`（`system.rs`） | `desktop/macos/src/system/mod.rs` | `desktop/linux/src/system.rs` | `desktop/windows/src/system.rs` |
-| 电源：阻止休眠 | `PowerCapability`（`power.rs`） | `desktop/macos/src/sleep_inhibitor.rs` | `desktop/linux/src/sleep_inhibitor.rs` | `desktop/windows/src/sleep_inhibitor.rs` |
+| Power: inhibit sleep | `PowerCapability` (`power.rs`) | `desktop/macos/src/sleep_inhibitor.rs` | `desktop/linux/src/sleep_inhibitor.rs` | `desktop/windows/src/sleep_inhibitor.rs` |
+
+在 Linux 上，AT-SPI 角色查询遍历的是与缓存树遍历相同的有界树：相同的遍历深度、相同的
+节点预算、相同的文档顺序。它先按角色过滤缓存节点，再读取命中节点的原生属性；结果里的
+`node_count` 与 `truncated` 仍然描述遍历过程本身。
 
 ## 两条实现路径
 
@@ -102,6 +106,28 @@ Notification  { jsonrpc, method, params }
 | `screen.*` | `screen.capture`、`screen.ocr`、`screen.list_displays` | 10 s | `ocr` 20 s，`list_displays` 5 s |
 
 `input.*` 的投递方式有 `DELIVERY_TARGETED = "targeted"` 与 `DELIVERY_GLOBAL = "global"` 两种（`shared/protocol/src/desktop_bridge/methods/input.rs`）。窗口与剪贴板操作不走助手协议，在进程内完成。
+
+## Agent 桌面批处理
+
+agent 的 `desktop` 工具接受 `action: "batch"`，其中 `actions` 是一个有序列表。每一步
+通过与单独调用相同的目标校验、审批检查和平台调度执行，并从批次继承 `app`、`pid`、
+`window_id`、`coord_space`、`coord_factors` 与 `observe`，除非该步骤自己覆盖。批次中
+不允许再嵌套批次。
+
+`data.results` 与输入逐项对应并保持输入顺序，每一行保留自己的观察与效果证据：
+
+| 状态 | 含义 |
+|---|---|
+| `completed` | 该步成功。 |
+| `failed` | 该步报告失败。 |
+| `delivery_unknown` | 原生动作已经发出，但平台无法确认交付。 |
+| `aborted` | Escape 在两步之间中断了派发。 |
+| `not_started` | 该步未执行，因为前面某一步中止了批次。 |
+
+`data.delivered_count` 统计已交付的写操作。批次级 effect 只有在至少有一次写操作交付时
+才给出：`Confirmed` 表示所有已交付的写操作都被确认，`Partial` 表示批次在交付之后中止，
+`Unverifiable` 表示写操作已交付但并非全部都能确认。交付结果仍不确定的那一步会在
+`data.code` 里给出错误码。
 
 ## 助手生命周期与故障处理
 

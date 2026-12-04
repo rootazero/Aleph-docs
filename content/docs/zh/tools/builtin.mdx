@@ -268,15 +268,38 @@ cron 与 heartbeat 是 headless 生产者 —— 当 cron 的审批无法被路�
 
 | 工具 | 描述 |
 |------|------|
-| `desktop` | 桥接到 Aleph macOS 桌面配套应用（鼠标、键盘、剪贴板、屏幕捕获）。 |
+| `desktop` | 操作 Aleph 所在机器的屏幕、键盘、剪贴板、窗口与可访问性树。支持单个动作，也支持有序批量动作。 |
 | `desktop_check_permissions` | 查询 TCC 权限状态。 |
 | `desktop_gui_locate` | 通过 AX 解析 + 几何匹配定位窗口（CGWindowID → AX）。 |
 | `desktop_ax_query_focused` / `desktop_ax_query_tree` / `desktop_ax_query_by_role` / `desktop_ax_snapshot` | 可访问性查询。 |
 | `desktop_som` | Set-of-Marks 标注（视觉交互区域）。 |
 
-桌面工具要求 Aleph macOS 配套应用在运行。当应用未运行时，所有调用返回
-友好消息而不是错误，允许 agent 优雅降级。所有原生 API 调用通过
-`AlephBridge` stdio 代理 —— Rust core 保持沙箱友好。
+### 批量动作与回执
+
+`action: "batch"` 一次调用按顺序执行一组 `actions`。每一步通过与单独调用相同的目标
+校验、审批检查和平台调度；步骤默认从批次继承 `app`、`pid`、`window_id`、
+`coord_space`、`coord_factors` 与 `observe`，除非该步骤自己覆盖。批次中不允许再嵌套
+批次。
+
+`data.results` 与输入逐项对应并保持输入顺序，每一行保留自己的观察与效果证据：
+
+| 状态 | 含义 |
+|---|---|
+| `completed` | 该步成功。 |
+| `failed` | 该步报告失败。 |
+| `delivery_unknown` | 原生动作已经发出，但平台无法确认交付。 |
+| `aborted` | Escape 在两步之间中断了派发。 |
+| `not_started` | 该步未执行，因为前面某一步中止了批次。 |
+
+`data.delivered_count` 统计已交付的写操作。批次级 effect 只有在至少有一次写操作交付时
+才给出：`Confirmed` 表示所有已交付的写操作都被确认，`Partial` 表示批次在交付之后中止，
+`Unverifiable` 表示写操作已交付但并非全部都能确认。交付结果仍不确定的那一步会在
+`data.code` 里给出错误码。
+
+桌面工具通过桌面能力层触达机器。macOS 把重量级的捕获与识别工作委托给 `AlephBridge`
+stdio 代理，因此 Rust core 保持沙箱友好；Linux 与 Windows 在进程内实现同一批能力
+（AT-SPI2 与 UI Automation）。当平台能力缺失时，所有调用返回友好消息而不是错误，允许
+agent 优雅降级。
 
 ---
 
