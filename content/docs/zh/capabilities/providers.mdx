@@ -1,0 +1,115 @@
+---
+title: "能力 Provider"
+description: "运行时子系统如何变成 provider crate、Core 仍然持有什么，以及 provider 如何被托管"
+---
+
+# 能力 Provider
+
+2026 年 12 月，运行时子系统不再住在 Core 里。浏览器执行、沙箱、语音、MCP、技能、子代理、终端、Webhook、飞书、A2A 和记忆图谱各自搬进了 `crates/` 下的独立 crate，其中大多数跑在自己的进程里，通过 IPC 契约对外服务。
+
+Core 并没有失去这些能力，它仍然持有契约。搬走的是实现。
+
+## Core 仍然持有什么
+
+- 能力描述符与投影宿主（`src/capability/descriptor.rs`、`src/capability/projection_host.rs`）。
+- 归属树（`src/capability/ownership.rs`）与策略引擎（`src/capability/policy.rs`）。
+- provider 注册表（`src/capability/provider_registry.rs`）：它保存描述符、生命周期句柄与 owner 侧钩子，但自身从不执行激活副作用。
+- 特殊能力分发与工具适配层（`src/capability/tool_adapters.rs`），它们把 provider 的工作暴露成工具。
+
+## provider 是什么
+
+一个 provider 拥有一个运行时子系统并回应它的请求。工作区里有三种形态。
+
+**provider 进程。** 由 Core 按需拉起并托管的二进制：`aleph-browser-provider`、`aleph-sandbox-provider`、`aleph-voice-provider`、`aleph-mcp-provider`、`aleph-skills-provider`、`aleph-subagents-provider`、`aleph-terminal-provider`、`aleph-webhook-provider`、`aleph-feishu-provider`、`aleph-graph-provider`、`aleph-a2a-provider`、`aleph-computer-use-provider`。
+
+**IPC 契约 crate。** Core 与该进程之间的线上格式：`aleph-browser-provider-ipc`、`aleph-sandbox-provider-ipc`、`aleph-voice-provider-ipc`、`aleph-mcp-provider-ipc`、`aleph-skills-provider-ipc`、`aleph-subagents-provider-ipc`、`aleph-terminal-provider-ipc`、`aleph-webhook-provider-ipc`、`aleph-feishu-provider-ipc`、`aleph-graph-provider-ipc`。
+
+**共享库 crate。** 两侧都会链接的代码：`aleph-slot-api`、`aleph-ssrf-connect`、`aleph-cdp`、`aleph-generation-api`、`aleph-a2a-wire`、`aleph-a2a-outbound`、`aleph-skills-parser`、`aleph-harness-runtime`。
+
+## 生命周期
+
+各个 provider 的启动方式并不相同。
+
+| 风格 | Provider | 何时启动 |
+|------|----------|----------|
+| 按需启动 | `aleph-sandbox-provider` | 第一次需要隔离执行时（`705422210`） |
+| 惰性启动 | `aleph-voice-provider` | 一轮语音开始时（`68219faa2`） |
+| 受管运行 | `aleph-browser-provider` | 浏览器能力被激活时（`48dcd7994`） |
+
+进程树归属规则放在 `src/gateway/provider_process/`。在 Linux 上，监督方接管子进程树，崩溃后不会留下孤儿进程（`ownership_linux.rs`）；浏览器与 MCP provider 还会拿到一个 owner token，由 guardian 校验（`guardian_linux.rs`）。
+
+## IPC 契约
+
+每个 IPC crate 自带自己的帧格式，而且彼此并不相同。
+
+| Provider | 帧格式 |
+|----------|--------|
+| `aleph-mcp-provider-ipc` | 私有 stdio 上的有界小端长度前缀 JSON（`framing.rs`） |
+| `aleph-terminal-provider-ipc` | 共享协议帧（`shared/protocol/src/framing.rs`），每条消息外套一层 JSON 信封，屏幕负载用 base64 |
+
+两种帧格式都在**分配**缓冲区之前先校验长度前缀，并且都限制帧大小，因此对端无法让读端分配任意大小的缓冲区。
+
+## 共享契约 crate
+
+- **`aleph-slot-api`** —— slot API 的纯契约权威：错误、文本、工具、搜索、嵌入、频道、审批、取消、Webhook 以及 AI provider 契约。它没有 I/O、没有运行时，也不依赖 Core；依赖方向是单向的（`alephcore → aleph-slot-api`）。
+- **`aleph-ssrf-connect`** —— 出站 URL 策略引擎。它拦截私有网段、回环地址与云元数据端点，识别旧式 IP 编码，并通过解析并校验每一个返回地址来防御 DNS 重绑定。
+- **`aleph-cdp`** —— 浏览器 provider 驱动的 Chrome DevTools Protocol 客户端。
+- **`aleph-harness-runtime`** —— harness 的 ports：harness 运行时依赖的纯接口。
+- **`aleph-skills-parser`** —— 技能文件解析器（frontmatter、manifest、guard、工具别名），由技能 provider 共享。
+- **`aleph-generation-api`** —— 生成类 HTTP 接口（fal、replicate）、语音目录与生成类型。
+
+## provider crate 一览
+
+| Crate | 负责什么 | IPC 兄弟 crate |
+|-------|----------|----------------|
+| `aleph-a2a-outbound` | 出站 A2A 的 HTTP 客户端与 SSE 流 | — |
+| `aleph-a2a-provider` | A2A provider 进程与它的出站分发 | — |
+| `aleph-a2a-wire` | A2A 线上格式：投递、领域类型、协议、流折叠 | — |
+| `aleph-browser-provider` | 浏览器执行：分发、传输、渲染、MCP 桥接、查看器 | `aleph-browser-provider-ipc` |
+| `aleph-browser-provider-ipc` | 浏览器 IPC 帧、请求、网络配置与查看器契约 | — |
+| `aleph-cdp` | Chrome DevTools Protocol 客户端 | — |
+| `aleph-computer-use-provider` | 计算机使用：provider 进程、操作与被按住输入的状态 | — |
+| `aleph-feishu-provider` | 飞书频道：REST、WebSocket 网关与卡片流 | `aleph-feishu-provider-ipc` |
+| `aleph-feishu-provider-ipc` | 飞书 IPC 双工通道 | — |
+| `aleph-generation-api` | 生成类 HTTP 接口、语音目录与生成类型 | — |
+| `aleph-graph-provider` | 记忆图谱 provider | `aleph-graph-provider-ipc` |
+| `aleph-graph-provider-ipc` | 图谱 IPC 契约 | — |
+| `aleph-harness-runtime` | harness 的 ports | — |
+| `aleph-mcp-provider` | 出站 MCP：各传输（进程、远程、stdio）、现代客户端、采样与工具清洗 | `aleph-mcp-provider-ipc` |
+| `aleph-mcp-provider-ipc` | MCP IPC 帧、JSON-RPC 面、prompts 与 resources | — |
+| `aleph-sandbox-provider` | 沙箱 provider 进程及其会话 | `aleph-sandbox-provider-ipc` |
+| `aleph-sandbox-provider-ipc` | 沙箱策略、deny glob、受保护路径、代理、平台预检与命令契约 | — |
+| `aleph-skills-parser` | 技能解析器 | — |
+| `aleph-skills-provider` | 技能 provider：目录与文件系统来源 | `aleph-skills-provider-ipc` |
+| `aleph-skills-provider-ipc` | 技能 IPC 领域类型 | — |
+| `aleph-slot-api` | 纯 slot API 契约 | — |
+| `aleph-ssrf-connect` | SSRF 策略引擎 | — |
+| `aleph-subagents-provider` | 子代理 runner 与它拥有的子进程 | `aleph-subagents-provider-ipc` |
+| `aleph-subagents-provider-ipc` | 子代理 IPC 双工通道与待处理请求表 | — |
+| `aleph-terminal-provider` | 终端 provider：进程、运行时、屏幕解析与会话 | `aleph-terminal-provider-ipc` |
+| `aleph-terminal-provider-ipc` | 终端 IPC 帧、输出与请求 | — |
+| `aleph-voice-provider` | 语音 provider：流式适配器与语音后端 | `aleph-voice-provider-ipc` |
+| `aleph-voice-provider-ipc` | 语音 IPC 流 | — |
+| `aleph-webhook-provider` | 出站 Webhook provider 与它的消息操作 | `aleph-webhook-provider-ipc` |
+| `aleph-webhook-provider-ipc` | Webhook IPC 契约 | — |
+
+## 没有搬走的东西
+
+这次拆分是刻意不彻底的。有三样东西留在 Core：
+
+- **能力契约。** 描述符、facet、修订号、归属树与策略引擎仍然属于 Core，因此 provider 无法给自己扩权。
+- **Gateway。** provider 进程通过 Gateway 触达；Panel 与 CLI 面对的是 Gateway，不是某个 provider。
+- **投影。** 工具与 UI 投影仍在 Core 里构建（`src/capability/projection_host.rs`），所以 provider 的工作进入一轮对话时，走的仍是与其他工具一样的、被审过的路径。
+
+## 历史：住在 Core 里的子系统
+
+在 2026-12-02 之前，每个子系统都住在 Core 自己的目录里：浏览器执行在 `src/browser/`，沙箱在 `src/sandbox/`，语音在 `src/gateway/voice/`，MCP 客户端在 `src/mcp/`，记忆图谱在 `src/memory/notes/graph/`。把它们搬走的提交是 `48dcd7994`（浏览器）、`705422210`（沙箱）、`68219faa2`（语音）、`423da83a3` 与 `1a16a41f9`（MCP）以及 `425639cb8`（沙箱能力与子代理能力合并）。
+
+## 延伸阅读
+
+- [能力模型](./capability-model) —— Core 仍然持有的契约。
+- [信任与后端](./trust-and-backends) —— provider 的后端选择由谁决定。
+- [浏览器自动化](../concepts/browser-automation) —— 浏览器 provider 的实际用法。
+- [语音流式](../concepts/voice-streaming) —— 语音 provider 与它的流式适配器。
+- [MCP 集成](../concepts/mcp-integration) —— 出站 MCP provider。
+- [沙箱](../security/sandboxing) —— 沙箱 provider 与它的策略。

@@ -24,7 +24,7 @@ MCP 是三种扩展类型（`Skill`、`Plugin`、`Mcp`）之一。本页介绍�
 
 集成有三个层：
 
-1. **`McpClient`**（`src/mcp/client.rs`）—— 管理到外部 MCP 服务器的连接、
+1. **`McpClient`**（`src/gateway/mcp_provider/client.rs`）—— 管理到外部 MCP 服务器的连接、
    工具发现、`tools/call` 调用。
 2. **`McpManager`**（`src/mcp/manager/`）—— actor，通过健康监控和熔断器
    编排服务器生命周期。
@@ -228,13 +228,15 @@ MCP 服务器通过 `tools/list` 的 `annotations` 字段声明工具元数据�
 被隔离的工具会跳过注册并 log 一条 warning，不会让整轮请求因为一个 schema
 而被拒。
 
-## McpManager actor
+## MCP manager 句柄
 
-McpManager 用 actor 模式进行安全的并发服务器管理：
+出站 MCP provider 把状态放在 provider 进程里，通过一个可克隆的句柄对外暴露。
+`McpManagerHandle::new_provider` 会加载持久化配置、拉起 provider worker，
+并把句柄和这个 worker 任务一起返回：
 
 ```rust
-let (actor, handle) = McpManagerActor::new(None).await?;
-tokio::spawn(actor.run());
+let (handle, worker) =
+    McpManagerHandle::new_provider(runtime, config_path, ownership).await?;
 handle.add_server(config).await?;
 handle.list_servers().await?;
 handle.shutdown().await?;
@@ -244,20 +246,21 @@ handle.shutdown().await?;
 
 | 命令 | 描述 |
 |------|------|
-| `AddServer` | 注册新服务器配置 |
-| `RemoveServer` | 按 ID 移除服务器 |
-| `AddTransientServer` / `RemoveTransientServer` | 注册 / 移除**临时**服务器（只活在本次进程里，不写盘） |
-| `StartServer` / `StopServer` / `RestartServer` | 生命周期控制 |
-| `ListServers` / `ListServerConfigs` | 列出服务器与服务器配置 |
-| `GetStatus` | 获取服务器详细状态 |
-| `GetClient` | 取某个服务器的客户端句柄 |
-| `AggregateInstructions` | 跨服务器聚合 instructions |
-| `SetSamplingCallback` | 设置采样回调 |
-| `ServerListChanged` | 服务器列表变化通知 |
-| `Shutdown` | 优雅关闭所有服务器 |
+| `add_server` | 注册持久化的服务器配置；provider 在满足条件时才连接 |
+| `remove_server` | 按 ID 移除服务器 |
+| `add_scoped_server` | 注册一个按插件作用域划分的**临时**服务器（只活在本次进程里，不写盘） |
+| `start_server` / `stop_server` / `restart_server` | 生命周期控制 |
+| `list_servers` / `list_server_configs` | 列出服务器与服务器配置 |
+| `get_status` | 获取服务器详细状态 |
+| `get_binding` | 取某个服务器的能力绑定 |
+| `aggregate_instructions` | 跨服务器聚合 instructions |
+| `set_sampling_callback` | 设置采样回调 |
+| `subscribe` | 订阅 manager 的广播通道 |
+| `shutdown` | 优雅关闭所有服务器 |
 
 临时服务器服务于插件自带的 MCP 服务器：生命周期由插件系统掌管，
-不写进用户的 MCP 配置，也不会动盘上的配置。
+不写进用户的 MCP 配置，也不会动盘上的配置。插件桥接层持有返回的
+`PluginMcpServer`，并调用它的 `remove` 来再次清掉这条临时定义。
 
 ### 事件
 
@@ -313,7 +316,7 @@ Healthy → Degraded (2+ failures) → Unhealthy (5+ failures)
 transport 不是 stdio 时出现）走浏览器 OAuth 流程并把 token 持久化到
 `mcp/auth/`。
 
-远程服务器的 URL 必须通过 SSRF 校验（`src/mcp/transport/http.rs` 用
+远程服务器的 URL 必须通过 SSRF 校验（`src/gateway/mcp_face/http.rs` 用
 `safe_fetch` + `SsrfPolicy`）—— 私网 / 链接本地 / DNS rebinding 都会拒。
 SSE 与 OAuth 预检走的是同一条策略的另一个入口
 （`src/security/ssrf` 的 `validate_url_with_pinned`）。

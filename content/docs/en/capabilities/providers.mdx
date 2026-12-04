@@ -1,0 +1,115 @@
+---
+title: "Capability Providers"
+description: "How the runtime subsystems became provider crates, what Core still owns, and how the providers are supervised"
+---
+
+# Capability Providers
+
+In December 2026 the runtime subsystems stopped living inside Core. Browser execution, sandboxing, voice, MCP, skills, subagents, terminals, webhooks, Feishu, A2A and the memory graph each moved into their own crate under `crates/`, and most of them run in their own process behind an IPC contract.
+
+Core did not lose the capabilities. It still owns the contract. What moved is the implementation.
+
+## What Core still owns
+
+- The capability descriptor and the projection host (`src/capability/descriptor.rs`, `src/capability/projection_host.rs`).
+- The ownership tree (`src/capability/ownership.rs`) and the policy engine (`src/capability/policy.rs`).
+- The provider registry (`src/capability/provider_registry.rs`), which stores descriptors, lifecycle handles and owner-side hooks without ever performing an activation effect itself.
+- The special dispatch and the tool adapters (`src/capability/tool_adapters.rs`) that expose provider work as tools.
+
+## What a provider is
+
+A provider owns one runtime subsystem and answers requests for it. Three shapes exist in the workspace.
+
+**A provider process.** A binary that Core starts on demand and supervises: `aleph-browser-provider`, `aleph-sandbox-provider`, `aleph-voice-provider`, `aleph-mcp-provider`, `aleph-skills-provider`, `aleph-subagents-provider`, `aleph-terminal-provider`, `aleph-webhook-provider`, `aleph-feishu-provider`, `aleph-graph-provider`, `aleph-a2a-provider`, `aleph-computer-use-provider`.
+
+**An IPC contract crate.** The wire format between Core and that process: `aleph-browser-provider-ipc`, `aleph-sandbox-provider-ipc`, `aleph-voice-provider-ipc`, `aleph-mcp-provider-ipc`, `aleph-skills-provider-ipc`, `aleph-subagents-provider-ipc`, `aleph-terminal-provider-ipc`, `aleph-webhook-provider-ipc`, `aleph-feishu-provider-ipc`, `aleph-graph-provider-ipc`.
+
+**A shared library crate.** Code both sides link: `aleph-slot-api`, `aleph-ssrf-connect`, `aleph-cdp`, `aleph-generation-api`, `aleph-a2a-wire`, `aleph-a2a-outbound`, `aleph-skills-parser`, `aleph-harness-runtime`.
+
+## Lifecycle
+
+The providers do not all start the same way.
+
+| Style | Provider | When it starts |
+|-------|----------|----------------|
+| Demand-started | `aleph-sandbox-provider` | On the first request that needs an isolated execution (`705422210`) |
+| Lazy | `aleph-voice-provider` | When a voice turn begins (`68219faa2`) |
+| Supervised | `aleph-browser-provider` | When the browser capability is activated (`48dcd7994`) |
+
+The process-tree ownership rules live in `src/gateway/provider_process/`. On Linux the supervisor takes ownership of the child process tree so that a crash cannot leave orphans behind (`ownership_linux.rs`), and the browser and MCP providers receive an owner token that the guardian checks (`guardian_linux.rs`).
+
+## The IPC contract
+
+Each IPC crate defines its own framing, and the framings are not all the same.
+
+| Provider | Framing |
+|----------|---------|
+| `aleph-mcp-provider-ipc` | Bounded little-endian length-prefixed JSON over private stdio (`framing.rs`) |
+| `aleph-terminal-provider-ipc` | The shared protocol framing (`shared/protocol/src/framing.rs`) with a JSON envelope around each message, base64 for the screen payload |
+
+Both framings validate the length prefix **before** allocating a frame buffer, and both cap the frame size, so a hostile or confused peer cannot make the reader allocate an arbitrary buffer.
+
+## The shared contract crates
+
+- **`aleph-slot-api`** — the pure contract authority for the slot API: errors, text, tool, search, embedding, channel, approval, cancellation, webhook and the AI provider contract. It has no I/O, no runtime and no dependency on Core; the dependency direction is one-way (`alephcore → aleph-slot-api`).
+- **`aleph-ssrf-connect`** — the outbound URL policy engine. It blocks private networks, loopback addresses and cloud metadata endpoints, detects legacy IP encodings, and defends against DNS rebinding by resolving and validating every returned address.
+- **`aleph-cdp`** — the Chrome DevTools Protocol client the browser provider drives.
+- **`aleph-harness-runtime`** — the harness ports: the pure interfaces the harness runtime depends on.
+- **`aleph-skills-parser`** — the skill file parser (frontmatter, manifest, guard, tool aliases) shared by the skills provider.
+- **`aleph-generation-api`** — the generation HTTP surface (fal, replicate), the voice catalogue and the generation types.
+
+## The provider crates
+
+| Crate | What it owns | IPC sibling |
+|-------|---------------|-------------|
+| `aleph-a2a-outbound` | The outbound A2A HTTP client and its SSE stream | — |
+| `aleph-a2a-provider` | The A2A provider process and its outbound dispatch | — |
+| `aleph-a2a-wire` | The A2A wire format: delivery, domain types, protocol, stream folding | — |
+| `aleph-browser-provider` | Browser execution: dispatch, transport, rendering, the MCP bridge, viewers | `aleph-browser-provider-ipc` |
+| `aleph-browser-provider-ipc` | The browser IPC frames, requests, network config and viewer contract | — |
+| `aleph-cdp` | The Chrome DevTools Protocol client | — |
+| `aleph-computer-use-provider` | Computer use: the provider process, its operations and the held-input state | — |
+| `aleph-feishu-provider` | The Feishu channel: REST, the WebSocket gateway and the card stream | `aleph-feishu-provider-ipc` |
+| `aleph-feishu-provider-ipc` | The Feishu IPC duplex | — |
+| `aleph-generation-api` | The generation HTTP surface, the voice catalogue and the generation types | — |
+| `aleph-graph-provider` | The memory graph provider | `aleph-graph-provider-ipc` |
+| `aleph-graph-provider-ipc` | The graph IPC contract | — |
+| `aleph-harness-runtime` | The harness ports | — |
+| `aleph-mcp-provider` | Outbound MCP: the transports (process, remote, stdio), the modern client, sampling and tool sanitisation | `aleph-mcp-provider-ipc` |
+| `aleph-mcp-provider-ipc` | The MCP IPC framing, the JSON-RPC surface, prompts and resources | — |
+| `aleph-sandbox-provider` | The sandbox provider process and its sessions | `aleph-sandbox-provider-ipc` |
+| `aleph-sandbox-provider-ipc` | The sandbox policy, deny globs, protected paths, the proxy, the platform preflight and the command contract | — |
+| `aleph-skills-parser` | The skill parser | — |
+| `aleph-skills-provider` | The skills provider: the catalogue and the filesystem source | `aleph-skills-provider-ipc` |
+| `aleph-skills-provider-ipc` | The skills IPC domain types | — |
+| `aleph-slot-api` | The pure slot API contract | — |
+| `aleph-ssrf-connect` | The SSRF policy engine | — |
+| `aleph-subagents-provider` | The subagent runner and the child processes it owns | `aleph-subagents-provider-ipc` |
+| `aleph-subagents-provider-ipc` | The subagent IPC duplex and its pending-request table | — |
+| `aleph-terminal-provider` | The terminal provider: processes, the runtime, the screen parser and sessions | `aleph-terminal-provider-ipc` |
+| `aleph-terminal-provider-ipc` | The terminal IPC framing, output and requests | — |
+| `aleph-voice-provider` | The voice provider: the streaming adapters and the voice backends | `aleph-voice-provider-ipc` |
+| `aleph-voice-provider-ipc` | The voice IPC stream | — |
+| `aleph-webhook-provider` | The outbound webhook provider and its message operations | `aleph-webhook-provider-ipc` |
+| `aleph-webhook-provider-ipc` | The webhook IPC contract | — |
+
+## What did not move
+
+The split was deliberately partial. Three things stayed in Core on purpose:
+
+- **The capability contract.** The descriptor, the facets, the revision, the ownership tree and the policy engine are still Core's, so a provider cannot widen its own permissions.
+- **The Gateway.** The provider processes are reached through the Gateway; the Panel and the CLI talk to the Gateway, not to a provider.
+- **The projection.** The tool and UI projections are still built in Core (`src/capability/projection_host.rs`), so a provider's work enters a turn through the same reviewed path as any other tool.
+
+## History: the subsystems inside Core
+
+Until 2026-12-02 each subsystem lived in Core's own tree: browser execution under `src/browser/`, the sandbox under `src/sandbox/`, voice under `src/gateway/voice/`, the MCP client under `src/mcp/`, and the memory graph under `src/memory/notes/graph/`. The commits that moved them are `48dcd7994` (browser), `705422210` (sandbox), `68219faa2` (voice), `423da83a3` and `1a16a41f9` (MCP), and `425639cb8` (the sandbox capability merged with the subagents capability).
+
+## Further reading
+
+- [Capability Model](./capability-model) — the contract Core still owns.
+- [Trust and Backends](./trust-and-backends) — where a provider's backend choice is decided.
+- [Browser Automation](../concepts/browser-automation) — the browser provider at work.
+- [Voice Streaming](../concepts/voice-streaming) — the voice provider and its streaming adapters.
+- [MCP Integration](../concepts/mcp-integration) — the outbound MCP provider.
+- [Sandboxing](../security/sandboxing) — the sandbox provider and its policy.
