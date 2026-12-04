@@ -17,7 +17,7 @@ Aleph's architecture is built on four principles that govern every design decisi
 
 1. **Single-Core Multi-Terminal** — One `aleph-server` process powers every interface. Whether you chat via the desktop app, CLI, Telegram, or Discord, the same core handles all reasoning, tool execution, and state management.
 
-2. **Shell-Core Separation** — The desktop app is a *thin native host* (NSH, `desktop/nsh-shell`). It owns the window, tray, notifications, and OS integrations — but **zero business logic and zero business UI**. All product UI lives in the Leptos Panel (`interfaces/panel`) served by the core. All reasoning, tools, and state live in `aleph-server`. The host connects to an existing local or remote core (HTTPS for remote) and does not own its lifetime.
+2. **Shell-Core Separation** — The desktop app is a *thin native host* (NSH, `desktop/nsh-shell`). It owns the window, tray, notifications, and OS integrations — but **zero business logic and zero business UI**. All product UI lives in the Panel (`interfaces/panel`), a TypeScript application the desktop host mounts natively and the Gateway serves over the web. All reasoning, tools, and state live in `aleph-server`. The host connects to an existing local or remote core (HTTPS for remote) and does not own its lifetime.
 
 3. **Gateway Interoperability** — Every terminal speaks the same authenticated WebSocket protocol (`JSON-RPC 2.0` over `ws://`). A CLI tool, a Telegram bot, and the Panel hosted by the desktop host all call identical methods on the same Gateway.
 
@@ -110,8 +110,8 @@ The five stages below are the request path. They describe where a message goes, 
 
 The topmost layer contains all client applications. Every client — the Panel hosted by the desktop host, the terminal CLI / TUI, or a Telegram/Discord bot — connects to the same Gateway and speaks the same JSON-RPC 2.0 protocol. The established entry point is the authenticated WebSocket endpoint `ws://127.0.0.1:18790/ws` (route registered in `src/gateway/server/mod.rs`).
 
-**Desktop host (NSH).** The native desktop host is the "last-mile native shell": `desktop/nsh-shell`, crate `aleph-nsh-shell`, built on nsh 0.7.2 (`desktop/nsh-shell/Cargo.toml`). It provides:
-- A native window + WebView hosting the Gateway-served Leptos Panel (`http://127.0.0.1:18790` for the local target, see `shared/client/src/connection_target.rs`)
+**Desktop host (NSH).** The native desktop host is the "last-mile native shell": `desktop/nsh-shell`, crate `aleph-nsh-shell`, built on NSH 0.8.0 (`desktop/nsh-shell/Cargo.toml`). It provides:
+- A native window hosting the Panel (`http://127.0.0.1:18790` for the local target, see `shared/client/src/connection_target.rs`)
 - A system tray (`set_tray` in `desktop/nsh-shell/src/app.rs`)
 - OS notifications forwarded through the Panel bridge (`desktop/nsh-shell/src/panel_bridge.rs`, protocol types in `shared/protocol/src/panel_shell.rs`)
 - A global summon hotkey (default `mod+shift+a`; `ALEPH_SHELL_HOTKEY=disabled` turns it off)
@@ -484,14 +484,15 @@ aleph/
 │   ├── memory/             # SQLite+sqlite-vec storage
 │   ├── builtin_tools/      # Built-in tool implementations
 │   ├── extension/          # Plugin system (WASM, Node.js)
-│   ├── mcp/                # MCP client
+│   ├── capability/         # Capability contract, projection host, ownership tree
+│   ├── mcp/                # MCP client core: manager, auth, presets (engine in crates/aleph-mcp-provider)
 │   ├── providers/          # AI provider adapters
-│   ├── sandbox/            # WorkspaceSandbox, OsSandboxDriver
+│   ├── sandbox/            # Sandbox policy, command policy, provider client (drivers in crates/aleph-sandbox-provider)
 │   ├── session/            # SessionService, append-only event log
 │   ├── workflow/           # Declarative workflow templates, compilation, .workflow.js interop
 │   └── ...                 # Remaining modules: see the Core Modules table above
 ├── desktop/
-│   ├── nsh-shell/          # Desktop host aleph-nsh-shell (NSH 0.7.2, thin shell)
+│   ├── nsh-shell/          # Desktop host aleph-nsh-shell (NSH 0.8.0, thin shell)
 │   ├── host/               # aleph-desktop-host: local Gateway admission probe
 │   ├── shared/             # aleph-desktop: DesktopPlatform + *Capability traits, Swift helper client
 │   ├── macos/              # macOS platform implementation (bridge/ is the Swift helper)
@@ -505,7 +506,8 @@ aleph/
 ├── interfaces/
 │   ├── cli/                # Terminal client
 │   ├── tui/                # TUI client
-│   └── webchat/            # Panel (Leptos/WASM), embedded into aleph-server via rust_embed
+│   └── panel/              # Panel (TypeScript + Rust binding, crate aleph-panel-ui)
+├── crates/                 # Provider crates: browser, sandbox, voice, MCP, skills, subagents, terminal, …
 ├── docs/                   # Architecture docs and design specs
 └── plugins/                # Plugin examples and SDK
 ```
