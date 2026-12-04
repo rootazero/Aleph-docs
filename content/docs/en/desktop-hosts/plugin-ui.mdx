@@ -1,6 +1,6 @@
 ---
 title: "Plugin UI"
-description: "Whether a plugin can ship UI, what kind of UI, and who renders and authorizes it: one SDK surface with two host adapters, the Leptos-side plugin tabs, the capability UI surface, and the planned restricted TSX plugin views and dynamic UI distribution"
+description: "Whether a plugin can ship UI, what kind of UI, and who renders and authorizes it: one SDK surface with two host adapters, community plugin tabs, the capability UI surface, and the planned dynamic UI distribution"
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
@@ -16,10 +16,10 @@ Three current-state channels in the code relate to plugin UI:
 | Channel | Purpose | Entry point |
 |---|---|---|
 | One SDK surface (TSX renderer) | One TSX source, powered on Desktop and Web by one host adapter each; today it renders only three built-in tabs | `interfaces/panel/nsh.json`, `interfaces/panel/src/lib.rs` |
-| Plugin Panel tab (Leptos side) | A plugin declares a tab; Core publishes its immutable assets; the Panel loads them on demand | `src/extension/panel_publication/mod.rs` |
+| Plugin Panel tab (community module) | A plugin declares a tab; Core publishes its immutable assets; the Panel loads them on demand into an isolated WebView | `src/extension/panel_publication/mod.rs` |
 | Capability UI surface | A display/input capability held by Core; the Panel renders it and acknowledges each frame | `src/capability/ui_surface.rs` |
 
-The first two are two distinct plugin-UI paths: the TSX renderer (NSH UI set `aleph/panel`) and the Leptos renderer's DOM module ABI. Both read one model implementation (`shared/ui_logic/src/panel/`), but a plugin's DOM module ABI currently runs only on the Leptos side; the TSX side shows it as unavailable (see "Planned: restricted TSX plugin views").
+All three read one model implementation (`shared/ui_logic/src/panel/`). A plugin tab reaches the TSX renderer as a **community module**: the Panel fetches its bytes through `panel.module.get`, verifies them against the published integrity, and mounts the module in an isolated WebView (see "Current state: plugin Panel tabs (community modules)").
 
 ## One SDK surface, two host adapters
 
@@ -61,13 +61,13 @@ The desktop Panel reaches only a local Gateway over Desktop IPC, never a WebSock
 
 Tests run with `node --test interfaces/panel/web/host.test.mjs`, which is part of `just panel-tsx-test`.
 
-## Current state: plugin Panel tabs (Leptos side)
+## Current state: plugin Panel tabs (community modules)
 
-This is the Leptos renderer's DOM module ABI channel. A declared plugin tab targets the DOM ABI: in the TSX renderer its `renderer` is `"dom"` (`interfaces/panel/src/lib.rs`), shown as unavailable; mounting a plugin's UI into the TSX side is not yet open (see "Planned: restricted TSX plugin views").
+A declared plugin tab reaches the TSX renderer as a **community module**. The Panel reads the declaration from `panel.capabilities.snapshot`, fetches the module bytes through `panel.module.get` in chunks bounded by `PanelModel.moduleLimits()`, verifies them against the published integrity, and mounts the module in an isolated WebView (`interfaces/panel/modules/CommunityModule.tsx`). The module talks back through a narrow message protocol — `describe`, `invoke`, `subscribe`, `unsubscribe`, `navigate` — and never touches the Panel's internal state.
 
-<Callout type="warn" title="Not compiled into the default Panel">
+<Callout type="info" title="No feature gate">
 
-All Panel-side code that loads plugin tabs or renders the capability UI surface lives in `interfaces/webchat/src/panel/`, and the whole module is compiled only under the opt-in feature `panel-modular` (`#[cfg(feature = "panel-modular")]` in `interfaces/webchat/src/lib.rs`; in `interfaces/webchat/Cargo.toml` the default feature is `legacy-terminal`, and `panel-modular` requires `--no-default-features`). A default Panel build does not load plugin tabs. The Gateway and Core sides — publication, the asset route, and the UI surface methods — are not feature-gated.
+The community-module path is part of the default Panel build. The whole `interfaces/panel/` crate (`aleph-panel-ui`) compiles unconditionally; nothing about plugin tabs sits behind an opt-in feature.
 
 </Callout>
 
@@ -101,11 +101,11 @@ manifest panel field
 - Admission (`src/extension/panel_publication/admission.rs`): the entry path is canonicalized, then rejected if it escapes the root (`panel.asset_outside_root`), is not a regular file, exceeds the limit (`panel.asset_entry_limit`), or fails integrity (`panel.asset_integrity_mismatch`). `ENTRY_LIMIT` is 4 MiB per entry; `GENERATION_LIMIT` is 64 MiB per generation.
 - Publication store (`src/extension/panel_publication/mod.rs`): an asset identity `PanelAssetIdentity` is `plugin_id`, `plugin_version`, `tab_id`, and `source_revision`. A replacement whose revision is not greater than the current one is rejected (`Stale`); a committed generation never changes. A declaration is published only if its origin is `Community`, its trust is `Trusted`, its status is enabled, its `public_base` is `./tabs/`, and its entry sits under `./tabs/<plugin_id>/<version>/`.
 - Asset route (`src/gateway/server/panel_asset_route.rs`): mounts `/tabs`, `/tabs/`, and `/tabs/{*entry}` as a separate authenticated HTTP ingress. It is mounted even before a Core manager exists; in that case requests are refused rather than falling back to the SPA page (`src/gateway/server/mod.rs`).
-- Panel side: the model layer (`shared/ui_logic/src/panel/`) has `discovery.rs` discovering the capability snapshot per connection and `source.rs` holding immutable snapshots only; the Leptos renderer (`interfaces/webchat/src/panel/`) has `loader.rs` loading modules in the browser and `sdk.rs` as the narrow SDK handed to modules.
+- Panel side: the model layer (`shared/ui_logic/src/panel/`) keeps immutable snapshots in `source.rs` (`discovery.rs` holds the per-connection discovery state but is not wired into production yet); the TSX renderer loads the module in `interfaces/panel/modules/CommunityModule.tsx` and hands it the narrow SDK from `interfaces/panel/shell/sdk.ts`.
 
 ### Trust boundary
 
-A plugin module receives only a narrow SDK ABI and never touches the Panel's internal `DashboardState` or Shell context. The header of `interfaces/webchat/src/panel/sdk.rs` states the limit of that guarantee: same-origin code is trusted, verified code and is **not** sandboxed by these permission checks.
+A plugin module receives only a narrow SDK ABI and never touches the Panel's internal `DashboardState` or Shell context. The header of `interfaces/panel/shell/sdk.ts` states the limit of that guarantee: same-origin code is trusted, verified code and is **not** sandboxed by these permission checks.
 
 <Callout type="info" title="Security implication">
 
@@ -142,7 +142,7 @@ Protocol constants live in `shared/protocol/src/capability.rs`: `MAX_UI_TEXT_BYT
 
 ### Gateway methods
 
-The Gateway owns only JSON-RPC and caller/session checks; the surface, pending acknowledgements, and the input queue stay in Core (`src/gateway/capability_ui.rs`). The methods are `capabilities.ui.attach`, `capabilities.ui.invoke`, `capabilities.ui.ack`, `capabilities.ui.submit_input`, and `capabilities.ui.detach` (`src/gateway/method_visibility.rs`); display frames are pushed on the topic `capabilities.ui.display`. The Panel renders them in `interfaces/webchat/src/panel/capability_surface.rs`, which is likewise gated by `panel-modular`.
+The Gateway owns only JSON-RPC and caller/session checks; the surface, pending acknowledgements, and the input queue stay in Core (`src/gateway/capability_ui.rs`). The methods are `capabilities.ui.attach`, `capabilities.ui.invoke`, `capabilities.ui.ack`, `capabilities.ui.submit_input`, and `capabilities.ui.detach` (`src/gateway/method_visibility.rs`); display frames are pushed on the topic `capabilities.ui.display`. The TSX Panel does not consume that surface yet: `interfaces/panel/modules/Capabilities.tsx` renders the declared tab list (label, status, renderer) instead.
 
 See [Capability Model](../capabilities/capability-model) for runtime descriptors and leases.
 
@@ -150,15 +150,15 @@ See [Capability Model](../capabilities/capability-model) for runtime descriptors
 
 The TSX shell uses the Gateway’s shared [Protocol v1 method list](../gateway/protocol-v1) through `aleph.rpc`. Both Desktop IPC and Web `/v1/ws` enforce `V1_METHODS` (`src/gateway/server/connection/mod.rs`). Unmounted calls such as `panel.project.select` are rejected before dispatch.
 
-The snapshot handler is `src/gateway/handlers/panel_capabilities.rs`: `handle` reads `manager.panel_ui_capability_snapshot()` and returns the canonical snapshot; `handle_select` currently always returns `denied`. In other words, a host adapter only delivers the call to the Gateway — method availability is the Gateway's single ruling.
+The snapshot handler is `src/gateway/handlers/panel_capabilities.rs`: `handle` reads `manager.panel_ui_capability_snapshot()` and returns the canonical snapshot; `handle_scoped` currently always returns `denied`. In other words, a host adapter only delivers the call to the Gateway — method availability is the Gateway's single ruling.
 
-## Planned: restricted TSX plugin views
+## The restricted community-module boundary
 
-> **Status: planned** — blueprint is ADR-005 in `docs/research/NSH_ADR-001~009.md` (2026-11 snapshot). The TSX renderer and the host contract have landed (see "One SDK surface, two host adapters"), but ADR-005's "plugin views run as restricted TSX inside an isolated container" is not yet implemented.
+> **Status: shipped** — blueprint is ADR-005 in `docs/research/NSH_ADR-001~009.md` (2026-11 snapshot). The restricted TSX container it describes is now the shipped community-module path: a plugin tab runs as restricted TSX inside an isolated WebView.
 
-The TSX renderer currently renders only three built-in tabs: `overview`, `sessions`, and `capabilities` (`SHELL_MODULES` in `interfaces/panel/src/lib.rs`). Mounting a plugin's UI into the TSX side is not yet open; a community plugin's tab targets the DOM ABI and is shown as unavailable on the TSX side rather than having its module executed.
+The TSX renderer renders four built-in modules — `overview`, `sessions`, `chat`, and `capabilities` (`SHELL_MODULES` in `interfaces/panel/src/lib.rs`) — plus every community tab the Gateway snapshot declares.
 
-The restricted boundary ADR-005 specifies (still planned):
+The restricted boundary ADR-005 specifies, now enforced at runtime:
 
 | Allowed | Forbidden |
 |---|---|
@@ -166,6 +166,8 @@ The restricted boundary ADR-005 specifies (still planned):
 | Using allowlisted native components | Registering arbitrary Rust native components |
 | Interacting through a limited UI Bridge | Touching global windows and layout, reading other views' state |
 | Reading task context | Self-granting capabilities, changing policy/approval/trust, injecting prompts, tool schemas, or event handlers |
+
+The runtime checks it: a module may only `invoke` methods listed in its tab's `permissions`, `subscribe` needs an `events.subscribe:<topic>` permission, at most 16 subscriptions and 32 pending requests are allowed, and a module that describes itself under a different key is rejected before it mounts.
 
 Why the restriction: trust has three tiers (Trusted UI, Generated UI, and Untrusted UI, which is prohibited), and every view carries an owner, scope, quota, and expiry and is cleaned up when destroyed. The ADR stresses that a TSX sandbox does not make native components safe by itself, and approvals are re-verified by the server.
 
@@ -181,8 +183,8 @@ ADR-009 requires UI to ship as immutable, verifiable artifacts. Artifact metadat
 |---|---|---|
 | Serving `aleph.rpc` and the other host functions to the TSX shell (desktop) | NSH host | `desktop/nsh-shell/src/panel_host.rs` |
 | Serving the host functions to the TSX shell (browser) | Browser host | `interfaces/panel/web/host.js` |
-| Rendering the TSX shell's three built-in tabs | TSX renderer | `interfaces/panel/src/lib.rs` |
-| Rendering plugin tabs and the capability UI surface (Leptos side) | Panel | `interfaces/webchat/src/panel/shell.rs` |
+| Rendering the TSX shell's four built-in modules | TSX renderer | `interfaces/panel/src/lib.rs` |
+| Rendering plugin tabs as community modules | Panel | `interfaces/panel/modules/CommunityModule.tsx` |
 | Publishing plugin assets, holding UI surface state | Core | `src/extension/panel_publication/mod.rs`, `src/capability/ui_surface.rs` |
 | Authenticated asset delivery, relaying UI methods | Gateway | `src/gateway/server/panel_asset_route.rs`, `src/gateway/capability_ui.rs` |
 | Authorizing side effects | Core | `docs/reference/REDLINES.md` (R2) |
@@ -198,4 +200,4 @@ A synchronous legacy UI handler and an in-memory display/input stub used to sit 
 
 The plugin Panel tab publication chain (`src/extension/panel_publication/`) is not a superseded legacy model; it coexists with the capability UI surface as a second channel.
 
-This page earlier marked "hybrid plugin UI" and "boundaries of restricted TSX" as planned wholesale. After the TSX renderer and host contract landed, the implemented part moved into "One SDK surface, two host adapters", and the still-planned restricted sandbox stays under "Planned: restricted TSX plugin views".
+This page earlier marked "hybrid plugin UI" and "boundaries of restricted TSX" as planned wholesale. After the TSX renderer and host contract landed, the implemented part moved into "One SDK surface, two host adapters", and the restricted sandbox became the shipped community-module boundary.

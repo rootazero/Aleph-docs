@@ -7,7 +7,7 @@ description: NSH 桌面发布、Gateway 连接、本机服务、Panel WebView �
 
 Aleph 桌面应用使用 NSH 0.7.2（`desktop/nsh-shell/Cargo.toml`）。NSH 管理窗口、托盘、快捷键、通知和设备凭据。推理、工具、状态与 Gateway 由独立的 `aleph-server` 进程提供。
 
-NSH 的 WebView 打开 Gateway 根地址。本机默认是 `http://127.0.0.1:18790/`，远程模式使用保存的 HTTPS Gateway 地址。Gateway 返回相同的 Leptos/WASM Panel，用户也可以直接在浏览器打开；该 Panel 编进发布版 `aleph-server`（`src/gateway/control_plane/assets.rs`），因此 WebView 与浏览器加载的是同一份产物。入口见 `desktop/nsh-shell/src/launch.rs`、`desktop/nsh-shell/src/app.rs` 与 `src/gateway/control_plane/server.rs`。构建、可选 TSX AppView 以及切换到共享 NSH Panel 的分阶段迁移进展见 [Panel 宿主](./panel)。
+NSH 的 WebView 打开 Gateway 根地址。本机默认是 `http://127.0.0.1:18790/`，远程模式使用保存的 HTTPS Gateway 地址。Gateway 返回相同的 Leptos/WASM Panel，用户也可以直接在浏览器打开；该 Panel 编进发布版 `aleph-server`（`src/gateway/server/panel_asset_route.rs`），因此 WebView 与浏览器加载的是同一份产物。入口见 `desktop/nsh-shell/src/launch.rs`、`desktop/nsh-shell/src/app.rs` 与 `src/gateway/server/mod.rs`。构建、可选 TSX AppView 以及切换到共享 NSH Panel 的分阶段迁移进展见 [Panel 宿主](./panel)。
 
 ## 本机与远程连接
 
@@ -90,7 +90,7 @@ Desktop IPC 是 Gateway 的**显式 opt-in 本地只读入口**。代码树里�
 
 - 参数定义在 `src/bin/aleph-server/cli.rs`：值名是 `ENDPOINT`（commit `5d89d7aff` 之前是 `SOCKET_PATH`，因为 Windows 上它不再是 socket 路径），帮助文本为「Opt in to read-only Desktop IPC at an explicit local endpoint」，并说明「Unix requires a fresh absolute socket path in a caller-owned 0700 directory. The server leaves the Unix socket entry after exit.」。
 - 入口校验在 `src/bin/aleph-server/main.rs`：带了这个参数时，先判客户端侧总闸 `aleph_client::local_ipc::AVAILABLE`，为假就返回 `Desktop IPC is unavailable on this platform`；再判命令必须是 `start`（或缺省），否则返回 `--desktop-ipc is only available when starting the Gateway`；Windows 分支随后才调 `aleph_client::local_ipc::windows::validate_endpoint` 做命名管道端点校验。
-- 挂载路径在 `src/gateway/server/mod.rs` 的 `run_with_desktop_ipc`：它同样以 `AVAILABLE` 为前提，为假时返回 `Desktop IPC is unavailable on this platform`；为真时走 `run_local_endpoint`，其中调用 `src/gateway/server/connection/local_ipc.rs` 的 `bind`——先过端点校验再绑定；注释写明绑定不会替换已占用的条目，目录由调用方提供，Gateway 绑定之后不再改动目录内容。
+- 挂载路径在 `src/gateway/server/mod.rs` 的 `run_with_desktop_ipc`：它同样以 `AVAILABLE` 为前提，为假时返回 `Desktop IPC is unavailable on this platform`；为真时走 `run_with_desktop_ipc_ready`，其中调用 `src/gateway/server/connection/local_ipc.rs` 的 `bind`——先过端点校验再绑定；注释写明绑定不会替换已占用的条目，目录由调用方提供，Gateway 绑定之后不再改动目录内容。
 
 ### 跨平台实现矩阵
 

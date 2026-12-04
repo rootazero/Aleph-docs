@@ -21,6 +21,11 @@ const nextConfig: NextConfig = {
         destination: `${locale}/architecture/runtime-layers`,
         permanent: true,
       },
+      {
+        source: `${locale}/interfaces/webchat`,
+        destination: `${locale}/interfaces/panel`,
+        permanent: true,
+      },
     ]);
   },
 };

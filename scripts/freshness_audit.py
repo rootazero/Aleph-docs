@@ -89,7 +89,7 @@ COMPARISON_WORDS = (
 # 页面 → 必须出现的语义标记。页面不存在时不报（由 structure 门负责）。
 REQUIRED_MARKERS = {
     "desktop-hosts/overview.mdx": ["desktop/nsh-shell", "system.hello"],
-    "desktop-hosts/panel.mdx": ["interfaces/webchat"],
+    "desktop-hosts/panel.mdx": ["interfaces/panel", "desktop/nsh-shell"],
     "gateway/protocol-v1.mdx": ["shared/protocol/src/framing.rs", "system.hello"],
     "capabilities/capability-model.mdx": ["src/capability/"],
     "capabilities/slots-and-replacement.mdx": ["crates/aleph-slot-api"],

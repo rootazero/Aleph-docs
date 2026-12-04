@@ -23,7 +23,7 @@ rustc --version   # must be >= 1.99
 cargo --version
 ```
 
-If you plan to build the **Control Plane UI** (the embedded web dashboard), you also need the WASM target:
+The Panel is an NSH application, not a WebAssembly build. Building it needs the NSH toolchain (`nsh`) and Node.js; the `panel-tsx-*` recipes in the `justfile` drive both. The web package target compiles the Rust binding crate to WebAssembly, so it needs the WASM target and `wasm-bindgen`:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -32,7 +32,7 @@ cargo install wasm-bindgen-cli
 
 ### System Dependencies
 
-See `Cargo.toml` for the core crate's `rusqlite` and `reqwest` features, and `justfile` and `interfaces/webchat/package.json` for the Panel CSS build.
+See `Cargo.toml` for the core crate's `rusqlite` and `reqwest` features. The Panel has its own build recipes in `justfile`, and they call the `nsh` toolchain.
 
 | Dependency | Purpose | Notes |
 |------------|---------|-------|
@@ -40,7 +40,7 @@ See `Cargo.toml` for the core crate's `rusqlite` and `reqwest` features, and `ju
 | **OpenSSL** | TLS for HTTP clients | The Linux CI build installs `libssl-dev` (`.github/workflows/aleph-core-ci.yml`). On Fedora, use `openssl-devel`. |
 | **pkg-config** | Locating system libraries | Linux only: `apt install pkg-config` or `dnf install pkgconf` |
 | **C compiler** | Native dependency compilation | Xcode Command Line Tools (macOS) or `build-essential` (Linux) |
-| **Node.js + npm** | Panel CSS build | `just wasm` runs `npm run build:css` |
+| **Node.js + npm** | Panel web host tests | `just panel-tsx-test` runs `node --test interfaces/panel/web/host.test.mjs` |
 
 On **macOS**, install the Xcode Command Line Tools for the native compiler. For the CI package list, see `.github/workflows/aleph-core-ci.yml`:
 
@@ -90,20 +90,20 @@ Aleph/
 └── interfaces/
     ├── cli/                    # Terminal client
     ├── tui/                    # TUI client
-    └── webchat/                # Web-based chat interface (WASM)
+    └── panel/                   # NSH Panel application (TypeScript + Rust binding)
 ```
 
 ### Package the NSH desktop app
 
-Install NSH 0.7.2 and run `just shell-build` on the target platform. It builds the shared WASM Panel and `aleph-server`, then runs `nsh package` through `scripts/nsh_package.sh` and adds the server to the app under `target/nsh-out/`. The macOS package also includes `AlephBridge`. `just shell-dev` starts the development host with `nsh run` (`justfile`).
+Install NSH 0.8.0 and run `just shell-build` on the target platform. It builds the Panel web package and `aleph-server`, then runs `nsh package` through `scripts/nsh_package.sh` and adds the server to the app under `target/nsh-out/`. The macOS package also includes `AlephBridge`. `just shell-dev` starts the development host with `nsh run` (`justfile`).
 
-Release CI checks the committed WebChat dist and WebView baseline before packaging for macOS arm64, Linux x64, and Windows x64 (`.github/workflows/aleph-app-release.yml`). [Panel Host](../desktop-hosts/panel) covers the optional TSX AppView.
+Release CI builds the NSH web package with `scripts/nsh_web_package.sh`, uploads it as an artifact, and only then packages for macOS arm64, Linux x64, and Windows x64 (`.github/workflows/aleph-app-release.yml`). [Panel Host](../desktop-hosts/panel) covers the optional TSX AppView.
 
 See `VERSION` for the workspace version and `Cargo.toml` for shared dependencies, the full member list, and release profiles.
 
 ## Feature Flags
 
-The core crate has an empty default feature list (`Cargo.toml`). For example, `loom` enables concurrency testing and `test-helpers` enables test utilities; neither is needed for a standard server build. Embedding Panel assets does not require the `control-plane` feature (`build.rs`, `src/gateway/control_plane/assets.rs`).
+The core crate has an empty default feature list (`Cargo.toml`). For example, `loom` enables concurrency testing and `test-helpers` enables test utilities; neither is needed for a standard server build. Embedding Panel assets does not require the `control-plane` feature (`build.rs`, `src/gateway/server/panel_asset_route.rs`).
 
 ### Building
 
@@ -159,34 +159,28 @@ strip = true
 ./target/release/aleph-server --help
 ```
 
-## Building the WebChat Panel UI
+## Building the Panel
 
-The WebChat Panel is a web-based chat interface compiled to WASM and served by the Gateway. The `just` build pipeline handles this automatically via the `wasm` recipe.
+The Panel is an NSH application: a TypeScript and React UI plus a thin Rust binding crate (`aleph-panel-ui`, `interfaces/panel/`). It is not compiled to WebAssembly, and the `justfile` drives the whole build.
 
-### Manual WASM Build
+### Panel recipes
 
-If you need to build the WASM panel separately:
+| Recipe | What it does |
+|---------|--------------|
+| `just panel-tsx-test` | Runs the Panel's Rust tests, the TypeScript check, and the web host's Node tests |
+| `just panel-tsx-web` | Packages the web build the Gateway serves at `/v1/panel/` |
+| `just panel-tsx-stage` | Builds the web package and stages it for the assets the Gateway embeds |
+| `just panel-tsx-bundle` | Builds the JavaScript bundle that the desktop host compiles in |
+| `just shell-tsx-dev` | Builds the bundle, then starts the desktop host against a local Gateway socket |
 
-```bash
-# The justfile handles the full WASM build pipeline:
-just wasm
-```
-
-This will:
-1. Compile Tailwind CSS (`interfaces/webchat`)
-2. Build the Rust code to WASM (`cargo build -p aleph-panel --target wasm32-unknown-unknown`)
-3. Generate JavaScript bindings with `wasm-bindgen`
-4. Create the runtime `index.html`
-
-Next, rebuild the server and replace the running service with the new binary. Updating `interfaces/webchat/dist/` alone does not update a running release build: `rust_embed` embeds assets in `aleph-server` at compile time, and the release binary does not read the on-disk `dist/` at runtime (`src/gateway/control_plane/assets.rs`, `build.rs`).
+The desktop host embeds the Panel bundle at compile time, so a Panel change needs a host rebuild:
 
 ```bash
-just wasm
-just check-dist
-cargo build --release -p alephcore --bin aleph-server
+just panel-tsx-bundle
+cargo build --release -p aleph-nsh-shell --features tsx-panel
 ```
 
-`just check-dist` calls `scripts/check_panel_dist.mjs` to check that the JavaScript and WASM artifacts match (`justfile`).
+A desktop build with the `tsx-panel` feature but no bundle fails in `desktop/nsh-shell/build.rs` and names the recipe to run.
 
 ## Using Just (Recommended)
 
@@ -202,17 +196,17 @@ Available recipes:
 # Show all available recipes
 just --list
 
-# Development: build WASM panel + run server in debug mode
+# Development: build the Panel and run the server in debug mode
 just dev
 
-# Full release build (WASM + Swift bridge + server)
+# Full release build (Panel + Swift bridge + server)
 just build
 
 # Build server only (debug)
 just build-debug
 
-# Build WASM Panel UI only
-just wasm
+# Build and test the Panel only
+just panel-tsx-test
 
 # Quick compilation check
 cargo check -p alephcore
@@ -240,7 +234,7 @@ Aleph is primarily developed and tested on **macOS (ARM64)**. Cross-compilation 
 | `x86_64-apple-darwin` | Supported | Intel Mac builds |
 | `x86_64-unknown-linux-gnu` | Supported | Linux server deployment |
 | `aarch64-unknown-linux-gnu` | Supported | Linux ARM (Raspberry Pi, etc.) |
-| `wasm32-unknown-unknown` | Required | Control Plane UI only |
+| `wasm32-unknown-unknown` | Required | NSH web package only |
 
 For Linux cross-compilation from macOS, consider using [cross](https://github.com/cross-rs/cross):
 
@@ -269,16 +263,11 @@ sudo apt install libssl-dev pkg-config
 
 On macOS, this should not occur because `native-tls` uses the system Security framework.
 
-### WASM Build Fails
+### The Panel Bundle Is Missing
 
-If the Control Plane WASM build fails, ensure the target is installed:
+A desktop build with the `tsx-panel` feature needs the Panel's JavaScript bundle, which `just panel-tsx-bundle` produces. The build fails in `desktop/nsh-shell/build.rs` when the bundle is absent, and the error names the recipe to run.
 
-```bash
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli
-```
-
-For a usable embedded Panel, generate the complete asset set with `just wasm` before compiling the server. A successful server compile does not prove that Panel artifacts were generated (`justfile`, `build.rs`).
+The Gateway serves the web Panel from the directory named by `panel_web_dir` in `src/gateway/config.rs`; `just panel-tsx-stage` prepares the assets the release binary embeds.
 
 ### Port Already in Use
 

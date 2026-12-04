@@ -1,0 +1,204 @@
+---
+title: "Panel"
+description: "Aleph's product UI: one TSX application that runs in two hosts — the NSH desktop app and the Gateway-served web app"
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { Steps, Step } from "fumadocs-ui/components/steps";
+
+The Panel is Aleph's product surface: the chat, the session list, the agents, the teams, the projects, the memory graph, the terminal, the voice console, and the settings. It is a **single TSX application** (`interfaces/panel/`) that runs unchanged in two hosts:
+
+- the **NSH desktop app**, `aleph-nsh-shell` (`desktop/nsh-shell/`), which embeds the Panel in a native surface;
+- the **web app**, served by the Gateway itself on the same origin as the Web v1 WebSocket.
+
+There is no second renderer. The desktop app and a browser tab load the same Panel sources, talk to the same Gateway methods, and read the same model.
+
+## What the Panel does
+
+| Surface | What it gives you |
+|---|---|
+| Chat | A conversation with a session: streaming responses, tool cards, attachments, and the reasoning and thought blocks a run produced. |
+| Sessions | The session list, its search, the archive, and the scheduled wakeups. |
+| Agents | Browse and configure agents, their files, their links, their skills and their trace. |
+| Teams | Multi-agent teams and the conversations they hold. |
+| Projects | Projects with their members, their channels, their workspace settings and their memory. |
+| Memory Nebula | The memory graph, with the provenance and the write ledger behind each note. |
+| Terminal | An operator terminal attached to a Gateway PTY. |
+| Voice | Voice conversations, with the live transcript and the captured audio. |
+| Extensions | The extension store, and the community tabs extensions publish. |
+| Settings | Every Gateway setting, grouped into one screen per area. |
+
+The screen for each surface lives in `interfaces/panel/modules/`. Which surfaces exist is decided by the Gateway, not by the Panel — see [The tab set comes from the Gateway](#the-tab-set-comes-from-the-gateway).
+
+## Three layers
+
+The Panel is deliberately split so that the rules live in one place and the rendering lives in another.
+
+| Layer | Where it lives | What it owns |
+|---|---|---|
+| Model | `shared/ui_logic/src/panel/` | The tab registry, the snapshot projection, the layout restore and repair. Depends only on `aleph-protocol`. |
+| Renderer | `interfaces/panel/modules/`, `interfaces/panel/shell/` | The TSX screens, the shell chrome, the settings pages, the SDK. |
+| Binding | `interfaces/panel/src/` | A thin NSH native module, `aleph/panel` (crate `aleph-panel-ui`, `interfaces/panel/Cargo.toml`), that exposes the model to TSX. |
+
+The binding is deliberately thin: `interfaces/panel/src/lib.rs` re-exports and adapts, it does not implement policy. The registry lives in `shared/ui_logic/src/panel/registry.rs`, the projection in `shared/ui_logic/src/panel/projection.rs`, and the layout in `shared/ui_logic/src/panel/layout.rs`.
+
+The binding registers these NSH classes:
+
+| Class | Purpose |
+|---|---|
+| `PanelModel` | The tab set and the layout. `PanelModel.view(snapshot, stored_layout)` returns `{revision, tabs, slots, layout, stored, repair, projectionError}`. |
+| `CanvasModel` | The Canvas document model (`interfaces/panel/src/canvas.rs`). |
+| `TerminalModel` | The terminal session, keymap and recovery model (`interfaces/panel/src/terminal.rs`). |
+| `ViewerModel` | The read-only Browser Viewer session (`interfaces/panel/src/viewer.rs`). |
+| `ChatModel` | The transcript and chat state (`shared/ui_logic/src/transcript/chat_panel.rs`). |
+| `AlertModel` | The connection-local alert projection. |
+
+<Callout type="info" title="Two renderers, one tab">
+`PanelModel` marks each tab with a renderer. Built-in tabs render as `tsx`; a community tab renders as `dom`, because a plugin tab ships its own DOM instead of a TSX screen. The same shell draws both (`interfaces/panel/src/lib.rs`, `interfaces/panel/modules/CommunityModule.tsx`).
+</Callout>
+
+## The two hosts
+
+Both hosts answer the same `aleph.*` host functions with the same shapes. The allowlist in `interfaces/panel/nsh.json` is the security boundary: a new host function must be added there **and** implemented on both sides.
+
+| | NSH desktop host | Web host |
+|---|---|---|
+| Implementation | `desktop/nsh-shell/src/panel_host.rs` | `interfaces/panel/web/host.js` |
+| Transport to the Gateway | Desktop IPC over a Unix socket, or a Gateway WebSocket for a remote target | Same-origin `wss://…/v1/ws` with the `aleph.protocol.v1` subprotocol |
+| Framing | The shared RPC loop | Binary frames: a four-byte big-endian length followed by UTF-8 JSON (`shared/protocol/src/framing.rs`); the first frame is `system.hello` |
+| Authentication | The operating system authenticates the same user; the socket's parent directory must be owned by that user with mode `0700` (`shared/client/src/local_ipc.rs`) | `POST /v1/session` issues a short-lived, host-only cookie that references an existing device credential (`src/gateway/server/connection/web_v1.rs`) |
+| Packaging | `nsh build` writes the `out-bundle/` directory next to `interfaces/panel/`, and the shell compiles that bundle into its own binary with `include_str!` (`desktop/nsh-shell/src/panel_surface.rs`) | `nsh package --target web` writes the `out-web/` directory next to `interfaces/panel/`, which the Gateway serves from `panel_web_dir` |
+
+The desktop host is the only desktop host. `desktop/host/` (`aleph-desktop-host`) holds the shared host I/O, `desktop/shared/` (`aleph-desktop`) holds the cross-platform capability contracts, and `desktop/linux/`, `desktop/macos/`, `desktop/windows/` hold the platform arms.
+
+## Host functions
+
+`interfaces/panel/nsh.json` grants the Panel exactly these host functions:
+
+| Function | What it does |
+|---|---|
+| `aleph.rpc` | The Gateway call channel. Takes `{method, params, voice_binding?}` and returns `{result}` or `{error: {code, message}}`. |
+| `aleph.pair` | Exchanges a bootstrap ticket or a device token for a credential. |
+| `aleph.connect` | Opens a connection, or reopens one after a drop. |
+| `aleph.connection` | Reads the current connection state. The host event of the same name carries `state`, `endpoint`, `subject`, `pairing` and `voice_binding`. |
+| `aleph.initialRoute` | Reads the current navigation intent, so a deep link survives the reload. |
+| `aleph.navigate` | Navigates the host to a section. |
+| `aleph.fontScale` | Sets the Panel's text size: a number is a multiple of the system size, `null` follows the system. The accepted range is 0.5 to 3. |
+| `aleph.legacyBrowserPrefs` | Reads the browser preferences a legacy page stored, for continuity. |
+| `aleph.appSurface` | Reports the surface the Panel is mounted in. |
+| `aleph.canvasFrameOrigin` | Reports the origin the Canvas frame is served from. |
+| `aleph.artifactSaveBinding` | The binding the Panel uses to save an artifact. |
+| `aleph.downloadArtifact` | Downloads an artifact through the host. |
+| `aleph.viewer.begin`, `aleph.viewer.request`, `aleph.viewer.stream`, `aleph.viewer.authenticated`, `aleph.viewer.stop` | The Browser Viewer session. |
+| `aleph.voice.availability`, `aleph.voice.capture`, `aleph.voice.finish`, `aleph.voice.cancel`, `aleph.voice.vadReply`, `aleph.voice.play`, `aleph.voice.stop` | The voice conversation. |
+
+The hosts also push events to the Panel: `aleph.connection`, `aleph.route.changed`, `aleph.voice.visibility`, and `aleph.event`, which carries `{topic, data}`. These are host notifications rather than Panel-initiated calls, so they are not part of the host-function allowlist declared in `interfaces/panel/nsh.json`.
+
+The Panel wraps `aleph.rpc` in `createPanelRpc` (`interfaces/panel/shell/panelRpc.ts`), which turns an error envelope into an `RpcError`. The shared SDK lives in `interfaces/panel/shell/sdk.ts`.
+
+## The tab set comes from the Gateway
+
+The Panel does not decide which tabs exist. It asks the Gateway:
+
+```json
+{ "method": "panel.capabilities.snapshot", "params": {} }
+```
+
+The Gateway answers with a `PanelUiCapabilitySnapshot` (`shared/protocol/src/panel.rs`) that declares every tab, its label, icon, order, entry point, `api_major`, trust level, the Gateway methods it may call, and its status. The shell then renders `PanelModel.view(snapshot, storedLayout)`.
+
+Built-in tabs are projected **server-side** by `with_builtin_shell_tab` in `src/gateway/handlers/panel_capabilities.rs`: `agents`, `teams`, `projects`, `voice`, `terminal`, and the memory nebula. Chat and sessions are the shell's own modules and are added by `with_shell_modules` in `interfaces/panel/src/lib.rs`, so they pass the same projection validation as a Core-declared tab.
+
+Community tabs come from extension manifests through `src/extension/panel.rs`. The `aleph` namespace is reserved, and a declaration is rejected with a specific code — `panel.owner_trust_rejected`, `panel.invalid_plugin_id`, `panel.reserved_namespace`, `panel.missing_version` — when it does not satisfy the rules.
+
+Two methods shape the tab set:
+
+| Method | What it does |
+|---|---|
+| `panel.capabilities.snapshot` | The full snapshot of declared tabs. |
+| `panel.project.select` | The snapshot scoped to one project. The generation travels in the `x-aleph-panel-project-generation` header. |
+
+The Panel's API major is `PANEL_UI_API_MAJOR = 1`. A host that speaks a different major is refused with `panel.incompatible_api`.
+
+## Routing
+
+The web host maps URL fragments to Panel sections. The dashboard routes cover `/dashboard/overview`, `/dashboard/runtimes`, `/dashboard/cron`, `/dashboard/tasks`, `/dashboard/subagents`, `/dashboard/heartbeat`, `/dashboard/trace`, `/dashboard/logs`, `/dashboard/usage`, and `/extensions`. The settings routes cover `/settings` plus one section per settings screen. Module routes map `/agents`, `/chat`, `/chat/history`, `/memory` and `/dashboard/memory` onto their modules (`interfaces/panel/web/host.js`).
+
+The desktop host answers the same intent through `aleph.initialRoute` and `aleph.navigate`, so a deep link and a click produce the same navigation on both hosts.
+
+## The web Panel on the Gateway
+
+The Gateway serves the Panel package when `panel_web_dir` points at one:
+
+```toml
+[gateway]
+panel_web_dir = "interfaces/panel/out-web/"
+```
+
+`panel_web_dir` points at the packaged web app — the directory `just panel-tsx-web` writes next to `interfaces/panel/`.
+
+The routes live in `src/gateway/server/connection/web_v1.rs`:
+
+| Route | What it serves |
+|---|---|
+| `/v1/panel/` | The Panel single-page application. |
+| `/v1/panel/viewer.html` | The Browser Viewer page, served from the same package. |
+| `/viewer/browser` | A temporary redirect to the viewer page. |
+| `/v1/panel-entry.js` | The entry script, when the Panel owns the site root. |
+
+Two switches control how much of the site the Panel takes over. `panel_web_root` lets the Gateway root redirect into `/v1/panel/`, and `panel_web_preview_bookmarks` keeps the old bookmarks alive: `/chat`, `/dashboard/overview`, `/terminal`, `/memory`, `/extensions`, `/more/alerts`, `/settings/general` and the other settings sections all redirect into their Panel equivalent. `panel_web_preview_bookmarks` also routes `/panel/{plugin}/{tab}` and `/settings/channels/{platform}` into the Panel.
+
+Both switches default to the `bundled-web-panel` Cargo feature. When that feature is on, the web package is embedded in the binary and the Gateway serves it without a directory on disk (`src/gateway/config.rs`, `src/gateway/server/connection/web_v1.rs`).
+
+## Community tab assets
+
+A community tab's code is not part of the Panel package. The Gateway serves it over a **separate authenticated ingress**:
+
+| Route | What it serves |
+|---|---|
+| `/tabs`, `/tabs/`, `/tabs/{*entry}` | The community module assets (`src/gateway/server/panel_asset_route.rs`). |
+
+The ingress checks the device token, the bearer token or the shared token, applies the origin policy, the trusted-proxy configuration, the rate limiter and the project scoping, and verifies the declared `asset_integrity` digest. A missing asset is a plain `404 "Panel asset unavailable"` — never the SPA's HTML, which would let a missing module render as a broken application.
+
+The Panel fetches those bytes through `panel.module.get`, in chunks of `PANEL_MODULE_CHUNK_BYTES` (48 KiB), up to `PANEL_MODULE_MAX_BYTES` (4 MiB) per module (`shared/protocol/src/panel.rs`, `interfaces/panel/modules/CommunityModule.tsx`).
+
+## Build and run
+
+The Panel is built with `nsh`, not with a Rust/WASM toolchain. The recipes live in the root `justfile`:
+
+| Command | What it does |
+|---|---|
+| `just panel-tsx-test` | Runs `nsh test`, `nsh check` and the Node tests for the web host. |
+| `just panel-tsx-web` | Writes the web package to the `out-web/` directory next to `interfaces/panel/`. |
+| `just panel-tsx-stage` | Stages the web package for the Core embedder. |
+| `just panel-tsx-bundle` | Writes the `out-bundle/` directory next to `interfaces/panel/` for the desktop shell. |
+| `just nsh-package` | Packages the desktop app for the current platform. |
+| `just shell-build` | Packages the desktop app together with `aleph-server` and the provider binaries. |
+| `just nsh-dev` | Runs the desktop app from source. |
+| `just shell-tsx-dev` | Runs the shell with the embedded Panel against a Gateway socket. |
+
+The `.nsh/` directory inside `interfaces/panel/` is generated by `nsh` and must not be edited.
+
+<Callout type="info" title="Rebuild the shell after a TSX change">
+The desktop shell compiles the Panel bundle into its own binary with `include_str!` (`desktop/nsh-shell/src/panel_surface.rs`). A TSX change is not visible until `just panel-tsx-bundle` runs and the shell is rebuilt.
+</Callout>
+
+## Known limits
+
+- The desktop host reaches local Desktop IPC only. A WebSocket target set with `--connect` reports `unavailable` instead of falling back to a WebSocket (`desktop/nsh-shell/src/panel_host.rs`).
+- Desktop IPC is Unix-only today: the availability gate is `cfg!(unix)`, so a Windows bundle keeps the WebView transport for its bundled local Gateway (`shared/client/src/local_ipc.rs`).
+- The Windows named-pipe implementation is complete, but its production entry point stays closed until the independent-account authorization evidence is in place.
+- The layout storage key always uses `desktop-ipc` as the endpoint segment, even when the socket path differs (`shared/ui_logic/src/panel/layout.rs`).
+- `shared/ui_logic/src/panel/discovery.rs` holds a `PanelDiscoveryState`, but nothing in the production tree imports it. It is not the live discovery path.
+- The Panel has no session or task recovery: it fetches a capability snapshot, and the Gateway does not advertise snapshot or replay features in `system.hello`.
+
+## History: the Leptos Panel
+
+Until 2026-12-02 the Panel was a Rust and Leptos application compiled to WebAssembly and served by the Gateway. Commit `f9b5b0ce5` removed that tree and the delivery chain around it, including the `src/gateway/control_plane/` module that served the assets. The TSX Panel above is what replaced it, and the `wasm`, `wasm-modular` and `check-dist` recipes were removed in the same commit.
+
+## Further reading
+
+- [Panel Host](../desktop-hosts/panel) — how the NSH desktop app embeds the Panel.
+- [Panel Runtime](../desktop-hosts/panel-runtime) — the shared model layer and the Protocol v1 panel methods.
+- [Plugin UI](../desktop-hosts/plugin-ui) — community tabs and the capability UI surface.
+- [Desktop Hosts](../desktop-hosts/overview) — the desktop app itself.
+- [Protocol v1](../gateway/protocol-v1) — the Gateway's method list and framing.

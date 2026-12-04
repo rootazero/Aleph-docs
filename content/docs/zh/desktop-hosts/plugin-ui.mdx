@@ -1,6 +1,6 @@
 ---
 title: "插件 UI"
-description: "插件能否带 UI、能带什么样的 UI、由谁渲染与授权：一个 SDK 面与两个宿主适配器、Leptos 侧插件标签页、能力 UI 表面，以及规划中的受限 TSX 插件视图与动态 UI 分发"
+description: "插件能否带 UI、能带什么样的 UI、由谁渲染与授权：一个 SDK 面与两个宿主适配器、社区插件标签页、能力 UI 表面，以及规划中的动态 UI 分发"
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
@@ -16,10 +16,10 @@ import { Callout } from "fumadocs-ui/components/callout";
 | 通道 | 作用 | 入口 |
 |---|---|---|
 | 一个 SDK 面（TSX 渲染器） | 同一份 TSX 源码在 Desktop 与 Web 两端各由一个宿主适配器供能；当前只渲染三个内置 tab | `interfaces/panel/nsh.json`、`interfaces/panel/src/lib.rs` |
-| 插件 Panel 标签页（Leptos 侧） | 插件声明一个标签页，Core 发布其不可变资源，Panel 按需加载 | `src/extension/panel_publication/mod.rs` |
+| 插件 Panel 标签页（社区模块） | 插件声明一个标签页，Core 发布其不可变资源，Panel 按需加载进隔离的 WebView | `src/extension/panel_publication/mod.rs` |
 | 能力 UI 表面（UI surface） | 一个由 Core 持有的显示/输入能力，Panel 负责渲染并回执 | `src/capability/ui_surface.rs` |
 
-前两条对应两种插件 UI 通路：TSX 渲染器（NSH UI set `aleph/panel`）与 Leptos 渲染器的 DOM 模块 ABI。两者读同一份模型实现（`shared/ui_logic/src/panel/`），但插件的 DOM 模块 ABI 目前只在 Leptos 侧真正执行；TSX 侧把它显示为不可用（见「规划中：受限 TSX 插件视图」）。
+三条通路读的是同一份模型实现（`shared/ui_logic/src/panel/`）。插件标签页以**社区模块**的形式进入 TSX 渲染器：Panel 通过 `panel.module.get` 取回模块字节，按已发布的完整性校验，然后挂进隔离的 WebView（见「现状：插件 Panel 标签页（社区模块）」）。
 
 ## 一个 SDK 面，两个宿主适配器
 
@@ -61,13 +61,13 @@ TSX 渲染器（`interfaces/panel/`，crate `aleph-panel-ui`，NSH UI set `aleph
 
 测试用 `node --test interfaces/panel/web/host.test.mjs`，它属于 `just panel-tsx-test` 的一环。
 
-## 现状：插件 Panel 标签页（Leptos 侧）
+## 现状：插件 Panel 标签页（社区模块）
 
-这是 Leptos 渲染器的 DOM 模块 ABI 通道。插件声明的标签页目标 ABI 是 DOM：在 TSX 渲染器里，这些 tab 的 `renderer` 是 `"dom"`（`interfaces/panel/src/lib.rs`），被显示为不可用；插件把自己的 UI 挂进 TSX 侧尚未开放（见「规划中：受限 TSX 插件视图」）。
+插件声明的标签页以**社区模块**的形式进入 TSX 渲染器。Panel 从 `panel.capabilities.snapshot` 读取声明，通过 `panel.module.get` 按 `PanelModel.moduleLimits()` 给定的块大小取回模块字节，按已发布的完整性校验，再挂进隔离的 WebView（`interfaces/panel/modules/CommunityModule.tsx`）。模块只通过一套窄消息协议回话——`describe`、`invoke`、`subscribe`、`unsubscribe`、`navigate`——接触不到 Panel 的内部状态。
 
-<Callout type="warn" title="Panel 侧默认未编译">
+<Callout type="info" title="没有 feature 门控">
 
-Panel 侧加载插件标签页和渲染能力 UI 表面的代码全部位于 `interfaces/webchat/src/panel/`，整个模块只在 opt-in feature `panel-modular` 下编译（`interfaces/webchat/src/lib.rs` 的 `#[cfg(feature = "panel-modular")]`；`interfaces/webchat/Cargo.toml` 中默认 feature 是 `legacy-terminal`，且 `panel-modular` 要求 `--no-default-features`）。默认构建的 Panel 不会加载插件标签页。Gateway 与 Core 侧的发布、资源路由和 UI 表面方法没有 feature 门控。
+社区模块这条路径是默认 Panel 构建的一部分。整个 `interfaces/panel/` crate（`aleph-panel-ui`）无条件编译，插件标签页相关的一切都不在任何 opt-in feature 之后。
 
 </Callout>
 
@@ -101,11 +101,11 @@ Panel 侧加载插件标签页和渲染能力 UI 表面的代码全部位于 `in
 - 准入（`src/extension/panel_publication/admission.rs`）：入口文件先规范化路径，再拒绝根目录之外的路径（`panel.asset_outside_root`）、非普通文件、超出上限的文件（`panel.asset_entry_limit`）和完整性不匹配（`panel.asset_integrity_mismatch`）。单个入口上限 `ENTRY_LIMIT` 为 4 MiB，一代资源总量上限 `GENERATION_LIMIT` 为 64 MiB。
 - 发布仓库（`src/extension/panel_publication/mod.rs`）：资源身份 `PanelAssetIdentity` 由 `plugin_id`、`plugin_version`、`tab_id`、`source_revision` 组成。替换时修订号不大于当前值即拒绝（`Stale`），每一代资源一经提交不再修改。只有满足以下条件的声明会被发布：来源为社区（`Community`）、信任级别为 `Trusted`、状态为已启用、`public_base` 为 `./tabs/`、入口位于 `./tabs/<plugin_id>/<version>/` 之下。
 - 资源路由（`src/gateway/server/panel_asset_route.rs`）：挂载 `/tabs`、`/tabs/`、`/tabs/{*entry}`，是单独的鉴权 HTTP 入口。即使 Core 管理器尚未就绪也会挂载，此时直接拒绝请求，而不是回落到 SPA 页面（`src/gateway/server/mod.rs`）。
-- Panel 侧：模型层（`shared/ui_logic/src/panel/`）的 `discovery.rs` 按连接发现能力快照，`source.rs` 只持有不可变快照；Leptos 渲染器（`interfaces/webchat/src/panel/`）的 `loader.rs` 在浏览器内加载模块，`sdk.rs` 是给模块的窄 SDK。
+- Panel 侧：模型层（`shared/ui_logic/src/panel/`）在 `source.rs` 持有不可变快照（`discovery.rs` 保存按连接的发现状态，但尚未接入生产链路）；TSX 渲染器在 `interfaces/panel/modules/CommunityModule.tsx` 加载模块，并把 `interfaces/panel/shell/sdk.ts` 的窄 SDK 交给它。
 
 ### 信任边界
 
-插件模块拿到的只是一组窄 SDK ABI，接触不到 Panel 内部的 `DashboardState` 或 Shell 上下文。但 `interfaces/webchat/src/panel/sdk.rs` 的文件头明确写了这一点的边界：同源代码是受信任、已校验的代码，**并没有**被这些权限检查沙箱化。
+插件模块拿到的只是一组窄 SDK ABI，接触不到 Panel 内部的 `DashboardState` 或 Shell 上下文。但 `interfaces/panel/shell/sdk.ts` 的文件头明确写了这一点的边界：同源代码是受信任、已校验的代码，**并没有**被这些权限检查沙箱化。
 
 <Callout type="info" title="安全含义">
 
@@ -142,7 +142,7 @@ Panel 侧加载插件标签页和渲染能力 UI 表面的代码全部位于 `in
 
 ### Gateway 方法
 
-Gateway 只负责 JSON-RPC 与调用方/会话校验，表面、待确认回执和输入队列都留在 Core（`src/gateway/capability_ui.rs`）。方法为 `capabilities.ui.attach`、`capabilities.ui.invoke`、`capabilities.ui.ack`、`capabilities.ui.submit_input`、`capabilities.ui.detach`（`src/gateway/method_visibility.rs`），显示帧通过主题 `capabilities.ui.display` 推送。Panel 侧渲染在 `interfaces/webchat/src/panel/capability_surface.rs`，同样受 `panel-modular` 门控。
+Gateway 只负责 JSON-RPC 与调用方/会话校验，表面、待确认回执和输入队列都留在 Core（`src/gateway/capability_ui.rs`）。方法为 `capabilities.ui.attach`、`capabilities.ui.invoke`、`capabilities.ui.ack`、`capabilities.ui.submit_input`、`capabilities.ui.detach`（`src/gateway/method_visibility.rs`），显示帧通过主题 `capabilities.ui.display` 推送。TSX Panel 尚未消费这个表面：`interfaces/panel/modules/Capabilities.tsx` 渲染的是声明出来的标签页列表（label、status、renderer）。
 
 运行时的描述符与租约见[能力模型](../capabilities/capability-model)。
 
@@ -150,15 +150,15 @@ Gateway 只负责 JSON-RPC 与调用方/会话校验，表面、待确认回执�
 
 TSX 壳通过 `aleph.rpc` 调用 Gateway 的共享[协议 v1 方法清单](../gateway/protocol-v1)。Desktop IPC 与 Web `/v1/ws` 都执行 `V1_METHODS`（`src/gateway/server/connection/mod.rs`）。`panel.project.select` 等未挂载的方法在分发前被拒绝。
 
-快照处理在 `src/gateway/handlers/panel_capabilities.rs`：`handle` 读 `manager.panel_ui_capability_snapshot()` 返回标准快照；`handle_select` 目前恒返回 `denied`。也就是说，宿主适配器只负责把调用送到 Gateway，方法是否可用是 Gateway 的单一裁决。
+快照处理在 `src/gateway/handlers/panel_capabilities.rs`：`handle` 读 `manager.panel_ui_capability_snapshot()` 返回标准快照；`handle_scoped` 目前恒返回 `denied`。也就是说，宿主适配器只负责把调用送到 Gateway，方法是否可用是 Gateway 的单一裁决。
 
-## 规划中：受限 TSX 插件视图
+## 受限社区模块边界
 
-> **状态：规划中** — 蓝图为 `docs/research/NSH_ADR-001~009.md` 的 ADR-005（2026-11 快照）。TSX 渲染器与宿主契约已经落地（见「一个 SDK 面，两个宿主适配器」），但 ADR-005 描述的「插件视图以受限 TSX 跑在隔离容器里」尚未实现。
+> **状态：已落地** — 蓝图为 `docs/research/NSH_ADR-001~009.md` 的 ADR-005（2026-11 快照）。它描述的受限 TSX 容器现在就是已交付的社区模块路径：插件标签页以受限 TSX 跑在隔离的 WebView 里。
 
-当前 TSX 渲染器只渲染三个内置 tab：`overview`、`sessions`、`capabilities`（`interfaces/panel/src/lib.rs` 的 `SHELL_MODULES`）。插件把自己的 UI 挂进 TSX 侧尚未开放；社区插件的标签页目标 ABI 是 DOM，在 TSX 侧显示为 unavailable，而不是执行其模块。
+TSX 渲染器渲染四个内置模块——`overview`、`sessions`、`chat`、`capabilities`（`interfaces/panel/src/lib.rs` 的 `SHELL_MODULES`）——以及 Gateway 快照里声明的每个社区标签页。
 
-ADR-005 规划的受限边界（仍为规划中）：
+ADR-005 规划的受限边界，现在由运行时强制执行：
 
 | 允许 | 禁止 |
 |---|---|
@@ -166,6 +166,8 @@ ADR-005 规划的受限边界（仍为规划中）：
 | 使用白名单内的原生组件 | 注册任意 Rust 原生组件 |
 | 通过受限的 UI Bridge 交互 | 操作全局窗口与布局、读取其他视图的状态 |
 | 读取任务上下文 | 自行授予能力、修改策略/审批/信任、注入 prompt、工具 schema 或事件处理器 |
+
+运行时逐条校验：模块只能 `invoke` 其标签页 `permissions` 里列出的方法，`subscribe` 需要 `events.subscribe:<topic>` 权限，最多 16 个订阅、32 个在途请求；用别的 key 自我介绍的模块在挂载前就会被拒绝。
 
 为什么要限制：信任分三级（Trusted UI、Generated UI、Untrusted UI，最后一级禁止运行），每个视图带属主、范围、配额和过期时间，销毁时清理。ADR 特别指出 TSX 沙箱并不会让原生组件自动变安全，审批仍由服务器重新校验。
 
@@ -181,8 +183,8 @@ ADR-009 要求 UI 以不可变、可校验的制品分发。制品元数据包�
 |---|---|---|
 | 为 TSX 壳提供 `aleph.rpc` 等 host 函数（桌面） | NSH 宿主 | `desktop/nsh-shell/src/panel_host.rs` |
 | 为 TSX 壳提供 host 函数（浏览器） | 浏览器宿主 | `interfaces/panel/web/host.js` |
-| 渲染 TSX 壳的三个内置 tab | TSX 渲染器 | `interfaces/panel/src/lib.rs` |
-| 渲染插件标签页与能力 UI 表面（Leptos 侧） | Panel | `interfaces/webchat/src/panel/shell.rs` |
+| 渲染 TSX 壳的四个内置模块 | TSX 渲染器 | `interfaces/panel/src/lib.rs` |
+| 以社区模块形式渲染插件标签页 | Panel | `interfaces/panel/modules/CommunityModule.tsx` |
 | 发布插件资源、保存 UI 表面状态 | Core | `src/extension/panel_publication/mod.rs`、`src/capability/ui_surface.rs` |
 | 鉴权交付资源、转发 UI 方法 | Gateway | `src/gateway/server/panel_asset_route.rs`、`src/gateway/capability_ui.rs` |
 | 授权副作用 | Core | `docs/reference/REDLINES.md`（R2） |
@@ -198,4 +200,4 @@ ADR-009 要求 UI 以不可变、可校验的制品分发。制品元数据包�
 
 插件 Panel 标签页的发布链（`src/extension/panel_publication/`）不是被替代的旧模型，它与能力 UI 表面是并存的两条通道。
 
-本页早先把「混合插件 UI」与「受限 TSX 的边界」整体标为规划中。TSX 渲染器与宿主契约落地后，已实现部分迁入「一个 SDK 面，两个宿主适配器」，仍为规划的受限沙箱保留在「规划中：受限 TSX 插件视图」。
+本页早先把「混合插件 UI」与「受限 TSX 的边界」整体标为规划中。TSX 渲染器与宿主契约落地后，已实现部分迁入「一个 SDK 面，两个宿主适配器」，受限沙箱则成为已交付的社区模块边界。

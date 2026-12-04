@@ -23,7 +23,7 @@ rustc --version   # 必须 >= 1.99
 cargo --version
 ```
 
-如果你计划构建 **Control Plane UI**（嵌入式 Web 仪表板），还需要 WASM 目标：
+Panel 是 NSH 应用，不是 WebAssembly 构建。要构建它需要 NSH 工具链（`nsh`）与 Node.js；`justfile` 里的 `panel-tsx-*` 配方会驱动两者。web 包目标会把 Rust 绑定 crate 编译为 WebAssembly，因此需要 WASM 目标与 `wasm-bindgen`：
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -32,7 +32,7 @@ cargo install wasm-bindgen-cli
 
 ### 系统依赖
 
-核心库的 `rusqlite` 和 `reqwest` 特性见 `Cargo.toml`；Panel CSS 构建见 `justfile` 和 `interfaces/webchat/package.json`。
+核心库的 `rusqlite` 和 `reqwest` 特性见 `Cargo.toml`。Panel 有自己的构建配方，位于 `justfile`，由它们调用 NSH（`nsh`）工具链。
 
 | 依赖 | 用途 | 说明 |
 |------|------|------|
@@ -40,7 +40,7 @@ cargo install wasm-bindgen-cli
 | **OpenSSL** | HTTP 客户端的 TLS | Linux CI 安装 `libssl-dev`（`.github/workflows/aleph-core-ci.yml`）。Fedora 对应 `openssl-devel`。 |
 | **pkg-config** | 定位系统库 | 仅 Linux：`apt install pkg-config` 或 `dnf install pkgconf` |
 | **C 编译器** | 原生依赖编译 | Xcode Command Line Tools（macOS）或 `build-essential`（Linux） |
-| **Node.js + npm** | Panel CSS 构建 | `just wasm` 调用 `npm run build:css` |
+| **Node.js + npm** | Panel web host 测试 | `just panel-tsx-test` 会运行 `node --test interfaces/panel/web/host.test.mjs` |
 
 在 **macOS** 上，用 Xcode Command Line Tools 安装原生编译器。CI 安装的其他软件包见 `.github/workflows/aleph-core-ci.yml`：
 
@@ -90,20 +90,20 @@ Aleph/
 └── interfaces/
     ├── cli/                    # 终端客户端
     ├── tui/                    # TUI 客户端
-    └── webchat/                # 基于 Web 的聊天界面（WASM）
+    └── panel/                   # NSH Panel 应用（TypeScript + Rust 绑定）
 ```
 
 ### 打包 NSH 桌面应用
 
-安装 NSH 0.7.2 后在目标平台运行 `just shell-build`。它先构建共享 WASM Panel 与 `aleph-server`，再通过 `scripts/nsh_package.sh` 执行 `nsh package`，将服务加入 `target/nsh-out/` 下的桌面应用。macOS 包还包含 `AlephBridge`。开发模式用 `just shell-dev` 调用 `nsh run`（`justfile`）。
+安装 NSH 0.8.0 后在目标平台运行 `just shell-build`。它先构建 Panel 的 web 包与 `aleph-server`，再通过 `scripts/nsh_package.sh` 执行 `nsh package`，将服务加入 `target/nsh-out/` 下的桌面应用。macOS 包还包含 `AlephBridge`。开发模式用 `just shell-dev` 调用 `nsh run`（`justfile`）。
 
-发布 CI 先检查已提交的 WebChat dist 与 WebView 基线，再为 macOS arm64、Linux x64、Windows x64 打包（`.github/workflows/aleph-app-release.yml`）。可选 TSX AppView 见 [Panel 宿主](../desktop-hosts/panel)。
+发布 CI 先用 `scripts/nsh_web_package.sh` 构建 NSH web 包并上传为构件，再为 macOS arm64、Linux x64、Windows x64 打包（`.github/workflows/aleph-app-release.yml`）。可选 TSX AppView 见 [Panel 宿主](../desktop-hosts/panel)。
 
 工作区版本见 `VERSION`；共享依赖、成员全表和发布配置见 `Cargo.toml`。
 
 ## 特性标志
 
-核心 crate 的默认 feature 列表为空（`Cargo.toml`）。例如，`loom` 用于并发测试，`test-helpers` 用于测试工具；标准服务端构建不需要额外启用这些 feature。Panel 资源嵌入不依赖 `control-plane` feature（`build.rs`、`src/gateway/control_plane/assets.rs`）。
+核心 crate 的默认 feature 列表为空（`Cargo.toml`）。例如，`loom` 用于并发测试，`test-helpers` 用于测试工具；标准服务端构建不需要额外启用这些 feature。Panel 资源嵌入不依赖 `control-plane` feature（`build.rs`、`src/gateway/server/panel_asset_route.rs`）。
 
 ### 构建
 
@@ -159,34 +159,28 @@ strip = true
 ./target/release/aleph-server --help
 ```
 
-## 构建 WebChat Panel UI
+## 构建 Panel
 
-WebChat Panel 是一个基于 Web 的聊天界面，编译为 WASM 并由网关提供服务。`justfile` 的 `wasm` 配方生成面板资源。
+Panel 是 NSH 应用：TypeScript + React 的界面，加上一层很薄的 Rust 绑定 crate（`aleph-panel-ui`，`interfaces/panel/`）。它不编译为 WebAssembly，整个构建由 `justfile` 驱动。
 
-### 手动 WASM 构建
+### Panel 配方
 
-如果你需要单独构建 WASM 面板：
+| 配方 | 作用 |
+|------|------|
+| `just panel-tsx-test` | 运行 Panel 的 Rust 测试、TypeScript 类型检查与 web host 的 Node 测试 |
+| `just panel-tsx-web` | 打包 Gateway 在 `/v1/panel/` 提供的 Web 构建 |
+| `just panel-tsx-stage` | 构建 Web 包并为 Gateway 内嵌的资源做准备 |
+| `just panel-tsx-bundle` | 构建桌面宿主内嵌的 JavaScript bundle |
+| `just shell-tsx-dev` | 先构建 bundle，再让桌面宿主连上本地 Gateway socket 启动 |
 
-```bash
-# justfile 处理完整的 WASM 构建管道：
-just wasm
-```
-
-这将：
-1. 编译 Tailwind CSS（`interfaces/webchat`）
-2. 将 Rust 代码构建为 WASM（`cargo build -p aleph-panel --target wasm32-unknown-unknown`）
-3. 使用 `wasm-bindgen` 生成 JavaScript 绑定
-4. 创建运行时 `index.html`
-
-接着重新编译服务端，再用新二进制替换正在运行的服务。仅更新 `interfaces/webchat/dist/` 不会改变运行中的发布版：`rust_embed` 在编译时把资源嵌入 `aleph-server`，发布版运行时不读磁盘 `dist/`（`src/gateway/control_plane/assets.rs`、`build.rs`）。
+桌面宿主在编译期内嵌 Panel 的 bundle，因此改完 Panel 需要重新构建宿主：
 
 ```bash
-just wasm
-just check-dist
-cargo build --release -p alephcore --bin aleph-server
+just panel-tsx-bundle
+cargo build --release -p aleph-nsh-shell --features tsx-panel
 ```
 
-`just check-dist` 调用 `scripts/check_panel_dist.mjs` 检查 JavaScript 与 WASM 产物是否匹配（`justfile`）。
+启用 `tsx-panel` 特性但缺少 bundle 的桌面构建会在 `desktop/nsh-shell/build.rs` 失败，并指明该跑哪个配方。
 
 ## 使用 Just（推荐）
 
@@ -202,17 +196,17 @@ cargo install just
 # 显示所有可用配方
 just --list
 
-# 开发：构建 WASM 面板 + 以调试模式运行服务器
+# 开发：构建 Panel + 以调试模式运行服务器
 just dev
 
-# 完整发布构建（WASM + Swift 桥接 + 服务器）
+# 完整发布构建（Panel + Swift 桥接 + 服务器）
 just build
 
 # 仅构建服务器（调试）
 just build-debug
 
-# 仅构建 WASM Panel UI
-just wasm
+# 仅构建并测试 Panel
+just panel-tsx-test
 
 # 快速编译检查
 cargo check -p alephcore
@@ -240,7 +234,7 @@ Aleph 主要在 **macOS (ARM64)** 上开发和测试。需要注意的交叉编�
 | `x86_64-apple-darwin` | 支持 | Intel Mac 构建 |
 | `x86_64-unknown-linux-gnu` | 支持 | Linux 服务器部署 |
 | `aarch64-unknown-linux-gnu` | 支持 | Linux ARM（树莓派等） |
-| `wasm32-unknown-unknown` | 必需 | 仅 Control Plane UI |
+| `wasm32-unknown-unknown` | 必需 | 仅 NSH web 包 |
 
 对于从 macOS 到 Linux 的交叉编译，可以考虑使用 [cross](https://github.com/cross-rs/cross)：
 
@@ -269,16 +263,11 @@ sudo apt install libssl-dev pkg-config
 
 在 macOS 上，这不应该发生，因为 `native-tls` 使用系统 Security 框架。
 
-### WASM 构建失败
+### Panel bundle 缺失
 
-如果 Control Plane WASM 构建失败，请确保已安装目标：
+启用 `tsx-panel` 特性的桌面构建需要 Panel 的 JavaScript bundle，它由 `just panel-tsx-bundle` 产出。bundle 缺失时构建会在 `desktop/nsh-shell/build.rs` 失败，并指明该跑哪个配方。
 
-```bash
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli
-```
-
-若需要可用的嵌入式 Panel，先用 `just wasm` 生成完整资源，再编译服务端；不要把仅编译成功视为 Panel 产物已生成（`justfile`、`build.rs`）。
+Gateway 从 `src/gateway/config.rs` 中 `panel_web_dir` 指向的目录提供 Web Panel；`just panel-tsx-stage` 会准备好发布二进制内嵌的资源。
 
 ### 端口已被占用
 

@@ -1,144 +1,125 @@
 ---
 title: "Panel Host"
-description: "How the Leptos WASM and TSX Panels are built, loaded, and connected to the Gateway"
+description: "How the NSH desktop app embeds the Panel in a native surface, answers its host functions, and reaches the Gateway"
 ---
 
-The release app opens the Gateway’s Leptos/WASM Panel in an NSH WebView. Browsers can open the same address. The TSX AppView is the migration candidate: it stays opt-in (`tsx-panel` builds cover macOS, Linux and Windows), and the Leptos entry is still the production one.
+The desktop app is the NSH shell, `aleph-nsh-shell` (`desktop/nsh-shell/`). It embeds the Panel in a native surface, answers the `aleph.*` host functions on its behalf, and carries the Panel's calls to the Gateway over Desktop IPC.
 
-## What the Panel is
+This page covers the host side. What the Panel itself is, and the Web host that implements the same contract, are described in [Panel](../interfaces/panel).
 
-The Panel has two renderers. `interfaces/webchat/Cargo.toml` defines the Rust and Leptos `aleph-panel`, which compiles to WASM. `interfaces/panel/App.tsx` is the TSX Panel entry point, and `interfaces/panel/nsh.json` declares its host capabilities. Both use the runtime-neutral model in `shared/ui_logic/src/panel/mod.rs`. They share the model, not the frontend package.
+## The desktop app
 
-## Two build chains
+| Crate | Path | Role |
+|---|---|---|
+| `aleph-nsh-shell` | `desktop/nsh-shell/` | The app. NSH 0.8.0, app id `ai.aleph.desktop`, version `26.9.1`. |
+| `aleph-desktop-host` | `desktop/host/` | Host I/O with no UI framework and no Core dependency. |
+| `aleph-desktop` | `desktop/shared/` | The cross-platform capability contracts. |
+| `aleph-desktop-linux`, `aleph-desktop-macos`, `aleph-desktop-windows` | `desktop/linux/`, `desktop/macos/`, `desktop/windows/` | The platform arms. |
 
-| Build artifact | What loads it |
+The shell is the only desktop host. It builds the Panel into itself, mounts it, and keeps it connected.
+
+## The native surface
+
+`desktop/nsh-shell/src/panel_surface.rs` registers the NSH native surface `aleph/panel-surface`. The surface owns the `AppView` that runs the Panel, and each platform has its own implementation: GTK4 on Linux, AppKit on macOS, Win32 on Windows (`desktop/nsh-shell/src/panel_surface/linux.rs`, `desktop/nsh-shell/src/panel_surface/macos.rs`, `desktop/nsh-shell/src/panel_surface/windows.rs`).
+
+The Panel code itself is compiled into the shell binary with `include_str!`: the bundle and the capability manifest are read out of the `out-bundle/` directory next to `interfaces/panel/` at build time. **A TSX change is not visible until the bundle is rebuilt and the shell is recompiled.**
+
+Only one surface is live at a time. A second surface does not load the Panel.
+
+## Build features
+
+| Feature | Default | What it does |
+|---|---|---|
+| `embedded-core` | on | The shell can start and supervise its own `aleph-server`. |
+| `tsx-panel` | off | Pulls in the Panel crate and the platform bindings, and enables the `aleph/panel-surface` surface. |
+| `packaged-tsx-panel` | off | Adds the `aleph-packaged-panel` crate, which activates the packaged Panel instead of the WebView. |
+
+With `tsx-panel` enabled, the build fails when the bundle or the capability manifest is missing, and tells you to build the bundle first (`desktop/nsh-shell/build.rs`). `just panel-tsx-bundle` writes it; `just shell-build` packages the app together with `aleph-server` and the provider binaries.
+
+## Host functions
+
+The desktop host answers the host functions the Panel's manifest allows (`interfaces/panel/nsh.json`), plus the notifications the Panel expects. The Rust→TSX direction travels over NSH `HostCall` and `HostChannel`; the allowlist in the manifest is the security boundary.
+
+| Function | What the desktop host does |
 |---|---|
-| Leptos WASM: `interfaces/webchat/dist/` | Compiled into the release `aleph-server` and served from the binary at runtime (`src/gateway/control_plane/assets.rs`). |
-| TSX Web: interfaces/panel/out-web/ | The Gateway's native TLS router can serve this static package from disk at `/v1/panel/` (`src/gateway/server/mod.rs`, `src/gateway/server/connection/web_v1.rs`). |
-| TSX native bundle: interfaces/panel/out-bundle/ | Compiled into the NSH desktop shell when `tsx-panel` is enabled (`desktop/nsh-shell/src/panel_surface.rs`). |
+| `aleph.rpc` | The Gateway call channel. Takes `{method, params, voice_binding?}` and returns `{result}` or `{error: {code, message}}`. The voice binding is host-only: it names the authenticated link the call must travel on. |
+| `aleph.pair` | Exchanges a bootstrap ticket, a device token or a legacy shared token for a credential. The Panel keeps long-lived tokens in NSH Storage. |
+| `aleph.connect` | Opens the connection, and reopens it after a drop. |
+| `aleph.connection` | Reads the current connection state. |
+| `aleph.voice.availability` | Describes the native mount — whether a microphone is reachable — not the permission state and not the speech-to-text setup. |
+| `aleph.artifactSaveBinding` | The binding the Panel uses to save an artifact. |
 
-### Leptos WASM (default release artifact)
+The host also pushes events to the Panel:
 
-The release workflow checks and uses the committed Leptos WASM assets rather than rebuilding WASM in the release jobs (`.github/workflows/aleph-app-release.yml`). `src/gateway/control_plane/assets.rs` uses `rust_embed` to compile `interfaces/webchat/dist/` into the release `aleph-server`. At runtime, the release binary never reads that directory from disk.
-
-To refresh the embedded Panel, follow these three steps in order:
-
-1. Run `just wasm` to rebuild assets including `aleph_panel.js`, `aleph_panel_bg.wasm`, `tailwind.css`, and `index.html`. The recipe compiles the Rust library for `wasm32-unknown-unknown`, runs `wasm-bindgen` to generate the Web output, and runs the same JS/WASM pairing check as `just check-dist` (`justfile`, `scripts/check_panel_dist.mjs`).
-2. Run `cargo build --release -p alephcore --bin aleph-server` to embed the new `interfaces/webchat/dist/` in the binary (`Cargo.toml`, `src/gateway/control_plane/assets.rs`).
-3. Stop the old process and start the new binary. For a local release build, run `./target/release/aleph-server stop`, then `./target/release/aleph-server start` (`src/bin/aleph-server/cli.rs`). Running `just wasm` alone does not update a release server that is still running.
-
-### TSX Panel
-
-| Command | What it does (recipes in `justfile`) |
+| Event | What it carries |
 |---|---|
-| `just panel-tsx-test` | Runs `nsh test`, `nsh check`, and the Node tests in `interfaces/panel/web/host.test.mjs`. |
-| `just panel-tsx-web` | Runs `nsh check`, then uses `nsh package --target web` to write interfaces/panel/out-web/. |
-| `just panel-tsx-bundle` | Runs `nsh check`, then uses `nsh build` to write interfaces/panel/out-bundle/. |
+| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`. |
+| `aleph.voice.visibility` | `{visible}`. |
+| `aleph.event` | A live Gateway event under a negotiated topic, or the host's own `connection.stale` when the client dropped frames — the Panel then refetches instead of trusting its own view. |
 
-Packaging for the Web does not enable the static route. Set `panel_web_dir` under `[gateway]` to interfaces/panel/out-web/ to mount that directory at `/v1/panel/` on the native TLS router. The route is not mounted when the directory is unset (`src/gateway/config.rs`, `src/gateway/server/mod.rs`, `src/gateway/server/connection/web_v1.rs`).
+These are host→Panel notifications, not Panel→host calls, so they are not part of the manifest's allowlist.
 
-### Modular Panel (opt-in)
+An ordinary call times out after 30 seconds, and at most four ordinary calls run or wait at once. A capture control is the exception: it may reach Core while a long capture call is still in flight, and it is given 52 seconds, because the Core capture itself may run for 45 seconds plus a bounded teardown.
 
-`panel-modular` is an optional Leptos feature, not a TSX build path. It is off by default; enabling it makes `interfaces/webchat/src/app.rs` render `PanelShell` (feature definition in `interfaces/webchat/Cargo.toml`). `just wasm-modular` stages the modular build in interfaces/webchat/.panel-modular-dist/ and runs reporting and tests against that output. The default release still uses `interfaces/webchat/dist/` (`justfile`, `.github/workflows/aleph-app-release.yml`).
+## Where the calls go
 
-## How the NSH desktop host embeds the TSX Panel
+The desktop host resolves a target before it does anything (`desktop/nsh-shell/src/panel_host.rs`):
 
-### Build feature
-
-`tsx-panel` is disabled by default and integrates with the NSH JavaScript runtime on macOS, Linux and Windows (`desktop/nsh-shell/Cargo.toml`, `desktop/nsh-shell/src/app.rs`, `desktop/nsh-shell/src/panel_surface/`). With the feature enabled, the build fails if `bundle.js` or `capabilities.json` is missing and tells you to run `just panel-tsx-bundle` first (`desktop/nsh-shell/build.rs`).
-
-### Native component `aleph/panel-surface`
-
-`desktop/nsh-shell/src/panel_surface.rs` uses `include_str!` to compile the bundle and capability manifest into the shell and registers `aleph/panel-surface`. The component loads the JavaScript source in an NSH `AppView`. Only one surface can be active at a time; a second surface does not load the Panel.
-
-### Host functions
-
-`interfaces/panel/nsh.json` declares five host functions and asks for the `openUrl` permission (only the https and http schemes are allowed). `desktop/nsh-shell/src/panel_host.rs` implements them on desktop, and `interfaces/panel/web/host.js` implements them on the Web.
-
-| Function | Behavior on each host (see implementations above) |
+| Target | When |
 |---|---|
-| `aleph.rpc` | Takes `method` and `params`; returns `result` or an `error` with a `code` and `message`. |
-| `aleph.pair` | Always returns an error on desktop, where the operating system authenticates Desktop IPC. The Web host submits a device token or a one-time ticket to `/v1/session`. |
-| `aleph.connect` | Opens a connection and can reconnect after a drop. |
-| `aleph.connection` | Reads the current connection state. The event of the same name carries `state`, `endpoint`, `subject`, and `pairing` when the state changes. |
-| `aleph.fontScale` | Sets the Panel's text size: a number is a multiple of the system font size, `null` means follow the system. The accepted range is 0.5 to 3; out of range it reports `font scale must be a number from 0.5 to 3`. |
+| `Remote` | A remote Gateway was given. The Panel's token authorization is used over the Gateway WebSocket. |
+| `Local` | Desktop IPC is supported and an absolute socket path was supplied. |
+| `Bundled` | Desktop IPC is supported, no socket path was supplied, and the shell can run its own Core. |
+| `Unavailable` | Neither applies. The reason is carried with it. |
 
-The desktop side hangs `aleph.fontScale` off `aleph/panel-surface` (the surface owns the `AppView`); the web side changes the root element's `font-size` (16px is 100%).
+The socket path arrives in `ALEPH_SHELL_PANEL_IPC`. It must be an absolute path: a relative path, or one with no file name, is refused with `ALEPH_SHELL_PANEL_IPC must be an absolute socket path`. When the variable is not set at all, the shell either falls back to the bundled Core or reports `ALEPH_SHELL_PANEL_IPC is not set`.
 
-Besides `aleph.connection`, the host also delivers an `aleph.event` event shaped as `{ topic, data }`:
+The endpoint the Panel keys its saved layout by is not the socket path. The Gateway binds a fresh path on every start, so the layout is keyed by the fixed segment `desktop-ipc` and survives a restart.
 
-- The desktop side wraps the stream events the Gateway pushes into `stream.<type>` topics (`desktop/nsh-shell/src/panel_host.rs`).
-- The web side forwards notifications with a topic unchanged (`interfaces/panel/web/host.js`).
-- After dropped frames the desktop side first sends its own `connection.stale` event (the `data` carries the dropped count), telling the Panel to re-fetch instead of trusting its own view.
-- Live frames are never replayed: once the connection changes, events from the old connection are no longer delivered.
+## Probing and admission
 
-### Choosing a renderer
+The shell asks a candidate target whether an Aleph Gateway is answering by requesting `GET /ready`, not by opening a TCP connection: a CDN edge, a load balancer or a port-forward to nothing completes the handshake and then closes, which a connect-only probe reads as healthy. A remote HTTPS target must also present a certificate the system trusts; a self-signed certificate gets its own message rather than a generic "down".
 
-In a build that supports `tsx-panel`, set `ALEPH_SHELL_PANEL=tsx` for a non-QA launch to mount `aleph/panel-surface`. Leave it unset to mount `web_view`. The two do not run at the same time. An invalid or unsupported explicit selection makes the shell refuse to start rather than fall back to the WebView (`desktop/nsh-shell/src/cli.rs`).
+The local service contract is header-based. The host probes `/ready` and checks the `x-aleph-panel-shell: nsh-v1` header (`shared/protocol/src/gateway_probe.rs`). HTTP readiness is explicitly **not** binary identity and **not** permission to stop a service.
 
-On macOS and Linux, start the Gateway with `--desktop-ipc` set to the socket path (`src/bin/aleph-server/cli.rs`), then run:
+`desktop/host/src/local_server/admission.rs` classifies what it finds at the loopback port:
+
+| Admission | Meaning |
+|---|---|
+| `Free` | Nothing is listening. The host may launch the sibling server binary. |
+| `Ready` | A compatible Gateway is answering. |
+| `Booting` | A compatible Gateway is still starting; the host polls it. |
+| `UnsupportedPanel` | Something is listening, but it is not a Panel-capable host. |
+| `Incompatible` | The listener is not an Aleph Gateway this host can use. |
+
+A definite connection refusal is what permits the host to start the sibling server; a poll of a starting Gateway reports an error for an incompatible or unknown listener. The bundled daemon listens on `127.0.0.1:18790`, and the host waits up to 40 seconds for it to become ready (`desktop/host/src/local_server.rs`).
+
+## Choosing a renderer
+
+In a build that supports `tsx-panel`, set `ALEPH_SHELL_PANEL=tsx` for a non-QA launch to mount `aleph/panel-surface`. Leaving it unset mounts the WebView instead. The two never run at the same time. An invalid or unsupported explicit selection makes the shell refuse to start rather than silently fall back (`desktop/nsh-shell/src/cli.rs`).
+
+To run the shell against a local Gateway over Desktop IPC:
 
 ```sh
 just shell-tsx-dev /absolute/path/to/socket
 ```
 
-The recipe rebuilds the bundle, launches the shell with `tsx-panel`, and sets `ALEPH_SHELL_PANEL_IPC` to the supplied absolute path (`justfile`, `desktop/nsh-shell/src/panel_host.rs`).
-
-## Communication between the host and Panel
-
-Desktop and Web TSX use the host functions above. The messages, validation, and navigation below apply only to the NSH path that loads Leptos in a WebView. `desktop/nsh-shell/src/app.rs` starts the bridge when it mounts `web_view`, and the page sends messages to the host through `window.nsh.postMessage` (`desktop/nsh-shell/src/panel_bridge.js`). The WebView loads the root of the connection target without credentials or bootstrap material in the URL (`desktop/nsh-shell/src/shell_host.rs`, `shared/client/src/connection_target.rs`).
-
-### Message shape
-
-The WebView bridge uses JSON tagged by `kind`. `ShellRequest` and `PanelReply` in `shared/protocol/src/panel_shell.rs` use kebab-case tags and reject unknown fields.
-
-| Direction | `kind` (see `shared/protocol/src/panel_shell.rs`) |
-|---|---|
-| Host to Panel | `probe`, `credentials-ready`, `open-chat`, `credential-reply`, `autostart-reply` |
-| Panel to host | `ready`, `chat-opened`, `notify`, `credential-request`, `autostart-request` |
-
-`CredentialCall` distinguishes `load`, `save`, and `delete` by `operation`; `CredentialReply` carries the outcome under `outcome`, and `AutostartStatus` carries the login item state under `status` (`shared/protocol/src/panel_shell.rs`).
-
-### Validation and limits
-
-- The shell generates a random prefix of the form `aleph-shell-v1:<uuid>:` at startup. The host accepts only page messages with that prefix and limits the JSON payload to 16 KiB (`desktop/nsh-shell/src/app.rs`, `desktop/nsh-shell/src/panel_bridge.rs`).
-- The injected script installs only in the top-level window when `location.origin` matches the expected origin. Each load generates a 32-character lowercase hexadecimal `document`. Document-bound messages must match the current document. On navigation, the host clears document state and invalidates old credential leases (`desktop/nsh-shell/src/panel_bridge.js`, `desktop/nsh-shell/src/panel_bridge.rs`, `shared/protocol/src/panel_shell.rs`).
-- A notification title must be nonempty and at most 256 bytes; its body is limited to 2048 bytes (`shared/protocol/src/panel_shell.rs`, `desktop/nsh-shell/src/panel_bridge.rs`).
-
-### Navigation flow
-
-The host sends `probe` during a probe window of up to 15 seconds, waiting 350 ms per attempt. The Panel replies with `ready` and its `document`, and the host sends `credentials-ready`. On an exact `aleph://open` match or a click on a Chat notification, the host waits for the document to be ready, sends `open-chat`, and waits up to two seconds for `chat-opened`. On timeout, it drops the action without replaying it (`desktop/nsh-shell/src/panel_bridge.rs`).
-
-## Transport matrix
-
-| Renderer path | Transport to the Gateway | Authentication and admission |
-|---|---|---|
-| Leptos (browser or WebView) | WebSocket JSON-RPC on legacy `/ws` (`interfaces/webchat/src/context.rs`, `src/gateway/server/mod.rs`). | Uses the legacy ingress authentication. `system.hello` negotiates protocol details but does not establish the caller's identity (`src/gateway/server/connection/upgrade.rs`, `src/gateway/handlers/system_hello.rs`). |
-| TSX (NSH desktop) | `aleph.rpc` uses a local Desktop IPC connection opened by `AlephClient::connect_local`, over a Unix socket on macOS and Linux (`desktop/nsh-shell/src/panel_host.rs`, `shared/client/src/connection.rs`). | The operating system authenticates the same user. The Unix socket's parent directory must be owned by that user with mode `0700` (`shared/client/src/local_ipc.rs`, `src/gateway/server/connection/local_ipc.rs`). The Windows named-pipe endpoint exists in the tree, but its production entry is still closed (`shared/client/src/local_ipc/windows.rs`). |
-| TSX (Web) | Same-origin `wss://…/v1/ws` with the `aleph.protocol.v1` subprotocol. Binary messages contain a four-byte big-endian length followed by UTF-8 JSON; the first frame is `system.hello` (`interfaces/panel/web/host.js`, `shared/protocol/src/framing.rs`). | The native TLS router checks the origin. `POST /v1/session` issues a short-lived, host-only cookie that references an existing device credential (`src/gateway/server/connection/web_v1.rs`). |
-
-Desktop IPC and Web v1 share the Gateway’s [Protocol v1 method list](../gateway/protocol-v1) in `src/gateway/server/connection/mod.rs`.
+The recipe rebuilds the bundle, launches the shell with `tsx-panel`, and points `ALEPH_SHELL_PANEL_IPC` at the socket path you pass.
 
 ## Known limits
 
-- Desktop TSX reaches only local Desktop IPC. For example, a WebSocket target set with `--connect` reports `unavailable` rather than falling back to WebSocket. `ALEPH_SHELL_PANEL_IPC` is a socket path, but the endpoint portion of the layout storage key is always `desktop-ipc`, even if the socket path changes (`desktop/nsh-shell/src/panel_host.rs`, `interfaces/panel/shell/Shell.tsx`, `shared/ui_logic/src/panel/layout.rs`).
-- The release packages the default NSH build and `aleph-server` with its embedded Leptos assets. `tsx-panel` is disabled by default (`desktop/nsh-shell/Cargo.toml`, `.github/workflows/aleph-app-release.yml`).
-- TSX does not yet cover every classic Panel tab. Tabs that require the classic renderer show an unavailable message (`interfaces/panel/shell/Shell.tsx`).
-- The TSX `aleph:memory-nebula` tab is declared by the Gateway and depends on `graph.query`, `graph.search`, and `graph.node_detail` all being mounted; when they are not, the tab does not exist (`src/gateway/handlers/panel_capabilities.rs`, `src/gateway/handlers/mod.rs`).
-- Desktop IPC reaches only local Unix endpoints today: the client-side switch is `cfg!(unix)`, so a Windows bundle keeps the WebView transport for its bundled local Gateway (`shared/client/src/local_ipc.rs`, `desktop/nsh-shell/src/app.rs`).
+- The desktop host reaches local Desktop IPC only. A WebSocket target set with `--connect` reports `unavailable` instead of falling back to a WebSocket.
+- Desktop IPC is Unix-only today: the availability gate is `cfg!(unix)`, so a Windows bundle keeps the WebView transport for its bundled local Gateway (`shared/client/src/local_ipc.rs`).
+- The Windows named-pipe implementation is complete, but its production entry point stays closed until the independent-account authorization evidence is in place.
+- The layout storage key always uses `desktop-ipc` as the endpoint segment, even when the socket path differs (`shared/ui_logic/src/panel/layout.rs`).
 
-> **Status: Planned** — The S4 consistent snapshot and durable observation replay are described in `docs/superpowers/specs/2026-11-22-nsh-panel-modular-refactor-design.md`. The TSX Panel currently fetches a capability snapshot (`interfaces/panel/shell/Shell.tsx`), which is not session or task recovery. The Gateway does not advertise snapshot or replay features in `system.hello` (`src/gateway/handlers/system_hello.rs`).
+## History: the WebView bridge
 
-## Migration status
+Before the TSX Panel, the shell mounted a WebView and bridged it to the host with a JSON protocol: the host posted messages with `window.nsh.postMessage`, and the page answered over the same channel (`desktop/nsh-shell/src/panel_bridge.rs`, `desktop/nsh-shell/src/panel_bridge.js`). The typed contract for that bridge — `ShellRequest` and `PanelReply` — still lives in `shared/protocol/src/panel_shell.rs`, and the bridge is still in the tree for the WebView path. The NSH path does not use it: there, the Panel talks to the host through the `aleph.*` functions above.
 
-The production Panel is still the Leptos/WASM one: the release workflow embeds `interfaces/webchat/dist/` into `aleph-server` (`src/gateway/control_plane/assets.rs`), and the NSH WebView and a browser load the same artifact from the Gateway root.
+## Further reading
 
-The NSH Panel replaces it in stages rather than in one cutover. The migration design (`docs/superpowers/specs/2026-11-28-nsh-panel-full-migration-design.md`) keeps the Leptos production entry alive while the NSH candidate matures, and retires it only after the candidate proves itself: first an NSH 0.7.2 upgrade with a pinned TSX bundle and Web package, then a releasable candidate on the three desktop platforms and in the browser, then a default-entry switch, and only then the removal of the Leptos entry and its build chain.
-
-Where the work stands: the S5 continuity work is largely delivered (`docs/superpowers/plans/2026-11-29-nsh-panel-s5-continuation.md`), while the S6 cutover plan (`docs/superpowers/plans/2026-11-30-nsh-panel-s6-cutover.md`) has not started — every task in it is still open. Until that switch lands, the Leptos Panel remains the Panel that ships.
-
-## History: S1 transport verification
-
-The November 23, 2026 reports record staged verification of the existing RPC dispatch path, Desktop IPC, and Web v1 before the TSX integration. The read-only trials covered `health` and `sessions.list`; that is not the current method list above. See `docs/superpowers/runs/2026-11-23-nsh-panel-s1a-shared-dispatch-verification.md`, `docs/superpowers/runs/2026-11-23-nsh-panel-s1b-desktop-ipc-verification.md`, and `docs/superpowers/runs/2026-11-23-nsh-panel-s1c-web-v1-verification.md`. Follow-up platform reports in `docs/superpowers/runs/2026-11-23-nsh-panel-s1b-linux-native-retest.md` and `docs/superpowers/runs/2026-11-23-nsh-panel-s1b-windows-named-pipe-verification.md` verify IPC, not TSX surface support on those platforms.
-
-Further reading: [Desktop Hosts](./overview).
+- [Panel](../interfaces/panel) — the Panel itself, and the Web host.
+- [Panel Runtime](../desktop-hosts/panel-runtime) — the shared model layer.
+- [Desktop Hosts](./overview) — the desktop app and its local service.
+- [Protocol v1](../gateway/protocol-v1) — the Gateway's method list and framing.

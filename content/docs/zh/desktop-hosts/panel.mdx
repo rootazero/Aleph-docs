@@ -1,144 +1,125 @@
 ---
 title: "Panel 宿主"
-description: "Leptos WASM 与 TSX Panel 的构建产物、嵌入方式和 Gateway 传输"
+description: "NSH 桌面应用如何把 Panel 嵌进原生 surface、如何回应它的宿主函数、如何连到 Gateway"
 ---
 
-默认发布路径由 NSH WebView 加载 Gateway 提供的 Leptos/WASM Panel；浏览器也打开同一地址。TSX AppView 是迁移候选：保持 opt-in（`tsx-panel` 构建覆盖 macOS、Linux 与 Windows），生产入口仍是 Leptos。
+桌面应用是 NSH shell `aleph-nsh-shell`（`desktop/nsh-shell/`）。它把 Panel 嵌进一个原生 surface，代它回应 `aleph.*` 宿主函数，并通过 Desktop IPC 把 Panel 的调用送到 Gateway。
 
-## Panel 是什么
+本页讲宿主这一侧。Panel 本身是什么、实现同一份契约的 Web 宿主，见 [Panel](../interfaces/panel)。
 
-Panel 有两个渲染器：`interfaces/webchat/Cargo.toml` 定义 Rust + Leptos 的 `aleph-panel`，编译为 WASM；`interfaces/panel/App.tsx` 是 TSX Panel 入口，由 `interfaces/panel/nsh.json` 声明其宿主能力。两者共用 `shared/ui_logic/src/panel/mod.rs` 的运行时无关模型。共用的是模型，不是同一个前端包。
+## 桌面应用
 
-## 两条构建链
+| Crate | 路径 | 职责 |
+|---|---|---|
+| `aleph-nsh-shell` | `desktop/nsh-shell/` | 应用本体。NSH 0.8.0，应用 id `ai.aleph.desktop`，版本 `26.9.1`。 |
+| `aleph-desktop-host` | `desktop/host/` | 宿主 I/O，不依赖 UI 框架，也不依赖 Core。 |
+| `aleph-desktop` | `desktop/shared/` | 跨平台的 capability 契约。 |
+| `aleph-desktop-linux`、`aleph-desktop-macos`、`aleph-desktop-windows` | `desktop/linux/`、`desktop/macos/`、`desktop/windows/` | 各平台分支。 |
 
-| 构建产物 | 由谁加载 |
+shell 是唯一的桌面宿主。它把 Panel 编进自己、挂载它，并维持与 Gateway 的连接。
+
+## 原生 surface
+
+`desktop/nsh-shell/src/panel_surface.rs` 注册 NSH 原生 surface `aleph/panel-surface`。这个 surface 持有运行 Panel 的 `AppView`，每个平台各有实现：Linux 用 GTK4，macOS 用 AppKit，Windows 用 Win32（`desktop/nsh-shell/src/panel_surface/linux.rs`、`desktop/nsh-shell/src/panel_surface/macos.rs`、`desktop/nsh-shell/src/panel_surface/windows.rs`）。
+
+Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capability 清单在构建时从 `interfaces/panel/` 旁边的 `out-bundle/` 目录读入。**TSX 的改动在重新生成 bundle 并重编 shell 之前是看不见的。**
+
+同一时刻只有一个 surface 是活的。第二个 surface 不会加载 Panel。
+
+## 构建 feature
+
+| Feature | 默认 | 作用 |
+|---|---|---|
+| `embedded-core` | 开启 | shell 可以自己启动并看护一个 `aleph-server`。 |
+| `tsx-panel` | 关闭 | 引入 Panel crate 与各平台绑定，并启用 `aleph/panel-surface` surface。 |
+| `packaged-tsx-panel` | 关闭 | 引入 `aleph-packaged-panel` crate，用打包好的 Panel 取代 WebView。 |
+
+打开 `tsx-panel` 后，缺少 bundle 或 capability 清单会让构建失败，并提示先构建 bundle（`desktop/nsh-shell/build.rs`）。`just panel-tsx-bundle` 负责写出它；`just shell-build` 把应用连同 `aleph-server` 与各 provider 二进制一起打包。
+
+## 宿主函数
+
+桌面宿主回应 Panel 清单允许的宿主函数（`interfaces/panel/nsh.json`），以及 Panel 期待的宿主通知。Rust→TSX 方向走 NSH 的 `HostCall` 与 `HostChannel`；清单里的白名单就是安全边界。
+
+| 函数 | 桌面宿主做什么 |
 |---|---|
-| Leptos WASM：`interfaces/webchat/dist/` | 发布版 `aleph-server` 在编译时嵌入，运行时从二进制读取（`src/gateway/control_plane/assets.rs`）。 |
-| TSX Web：interfaces/panel/out-web/ | Gateway 的原生 TLS 路由可在 `/v1/panel/` 从磁盘提供静态包（`src/gateway/server/mod.rs`、`src/gateway/server/connection/web_v1.rs`）。 |
-| TSX 原生 bundle：interfaces/panel/out-bundle/ | NSH 桌面壳开启 `tsx-panel` 后在编译时嵌入（`desktop/nsh-shell/src/panel_surface.rs`）。 |
+| `aleph.rpc` | Gateway 调用通道。接收 `{method, params, voice_binding?}`，返回 `{result}` 或 `{error: {code, message}}`。voice binding 只在宿主可见：它指明这次调用必须走哪条已认证的链路。 |
+| `aleph.pair` | 用引导票据、设备令牌或旧版共享令牌换取凭据。Panel 把长期令牌存在 NSH Storage 里。 |
+| `aleph.connect` | 建立连接，断开后可重连。 |
+| `aleph.connection` | 读取当前连接状态。 |
+| `aleph.voice.availability` | 描述原生挂载是否存在（麦克风能不能接上），不是权限状态，也不是语音转文字的装配情况。 |
+| `aleph.artifactSaveBinding` | Panel 保存产物用的绑定。 |
 
-### Leptos WASM（默认发布产物）
+宿主还会向 Panel 推送事件：
 
-发布流程校验并使用已提交的 Leptos WASM 资源，不在发布任务中重建 WASM（`.github/workflows/aleph-app-release.yml`）。`src/gateway/control_plane/assets.rs` 的 `rust_embed` 将 `interfaces/webchat/dist/` 编入发布版 `aleph-server`。运行中的发布版不会从磁盘读取该目录。
-
-刷新时按顺序执行三步：
-
-1. 运行 `just wasm`，重建 `aleph_panel.js`、`aleph_panel_bg.wasm`、`tailwind.css` 和 `index.html` 等资源。配方将 Rust 库编译到 `wasm32-unknown-unknown`，经 `wasm-bindgen` 生成 Web 输出，并执行与 `just check-dist` 相同的 JS/WASM 配对检查（`justfile`、`scripts/check_panel_dist.mjs`）。
-2. 运行 `cargo build --release -p alephcore --bin aleph-server`，把新的 `interfaces/webchat/dist/` 编入二进制（`Cargo.toml`、`src/gateway/control_plane/assets.rs`）。
-3. 停止旧进程，再用新二进制启动。以本地 release 构建为例，运行 `./target/release/aleph-server stop`，再运行 `./target/release/aleph-server start`（`src/bin/aleph-server/cli.rs`）。只跑 `just wasm` 不会刷新仍在运行的发布版。
-
-### TSX Panel
-
-| 命令 | 用途（配方见 `justfile`） |
+| 事件 | 携带什么 |
 |---|---|
-| `just panel-tsx-test` | 运行 `nsh test`、`nsh check`，以及 `interfaces/panel/web/host.test.mjs` 的 Node 测试。 |
-| `just panel-tsx-web` | 先运行 `nsh check`，再用 `nsh package --target web` 生成 interfaces/panel/out-web/。 |
-| `just panel-tsx-bundle` | 先运行 `nsh check`，再用 `nsh build` 生成 interfaces/panel/out-bundle/。 |
+| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`。 |
+| `aleph.voice.visibility` | `{visible}`。 |
+| `aleph.event` | 协商出的 topic 下的实时 Gateway 事件；或者宿主自己的 `connection.stale`——客户端丢了帧，此时 Panel 应当重新取数，而不是相信自己的视图。 |
 
-Web 打包不会自动启用静态路由。将 Gateway 配置 `[gateway]` 下的 `panel_web_dir` 指向 interfaces/panel/out-web/，原生 TLS 路由才会在 `/v1/panel/` 挂载这个磁盘目录；未配置则不挂载（`src/gateway/config.rs`、`src/gateway/server/mod.rs`、`src/gateway/server/connection/web_v1.rs`）。
+这些是宿主发给 Panel 的通知，不是 Panel 发起的调用，因此不在清单的白名单里。
 
-### 模块化 Panel（可选）
+普通调用 30 秒超时，同时最多有四个普通调用在跑或排队。采集控制是例外：它可以在长时间采集调用还在飞的时候抵达 Core，超时给到 52 秒，因为 Core 侧的采集本身可能跑 45 秒，外加有界的收尾。
 
-`panel-modular` 是 Leptos 的可选 feature，不是 TSX 构建路径。它默认关闭；开启后由 `interfaces/webchat/src/app.rs` 渲染 `PanelShell`（feature 定义见 `interfaces/webchat/Cargo.toml`）。`just wasm-modular` 将模块化构建放入 interfaces/webchat/.panel-modular-dist/ 暂存，并在那里执行报告和测试；默认发布仍使用 `interfaces/webchat/dist/`（`justfile`、`.github/workflows/aleph-app-release.yml`）。
+## 调用去向
 
-## NSH 桌面宿主如何嵌入 TSX Panel
+桌面宿主在做任何事之前先解析目标（`desktop/nsh-shell/src/panel_host.rs`）：
 
-### 编译开关
-
-`tsx-panel` 默认关闭，接入的是 macOS、Linux 与 Windows 的 NSH JS 运行时（`desktop/nsh-shell/Cargo.toml`、`desktop/nsh-shell/src/app.rs`、`desktop/nsh-shell/src/panel_surface/`）。开启后，如果 `bundle.js` 或 `capabilities.json` 缺失，构建会失败并提示先运行 `just panel-tsx-bundle`（`desktop/nsh-shell/build.rs`）。
-
-### 原生组件 `aleph/panel-surface`
-
-`desktop/nsh-shell/src/panel_surface.rs` 用 `include_str!` 把 bundle 和能力清单编入壳二进制，并注册 `aleph/panel-surface`。组件在 NSH 的 `AppView` 中加载 JS 源码。同一时刻最多一个 surface；第二个不会加载 Panel。
-
-### 宿主函数
-
-`interfaces/panel/nsh.json` 声明五个宿主函数，并申请 `openUrl` 权限（只允许 https 与 http 两种 scheme）。桌面由 `desktop/nsh-shell/src/panel_host.rs` 实现，Web 由 `interfaces/panel/web/host.js` 实现。
-
-| 函数 | 两端的行为（见上述实现） |
+| 目标 | 何时 |
 |---|---|
-| `aleph.rpc` | 接收 `method` 和 `params`，返回 `result` 或含 `code`、`message` 的 `error`。 |
-| `aleph.pair` | 桌面恒返回错误，由操作系统认证 Desktop IPC；Web 将设备令牌或一次性票据提交给 `/v1/session`。 |
-| `aleph.connect` | 发起连接；断线后可用它重新连接。 |
-| `aleph.connection` | 读取连接状态；同名事件在状态变化时携带 `state`、`endpoint`、`subject`、`pairing`。 |
-| `aleph.fontScale` | 设置 Panel 的文字大小：数字是系统字号的倍数，`null` 表示跟随系统；可接受范围 0.5 到 3，越界时返回 `font scale must be a number from 0.5 to 3`。 |
+| `Remote` | 给了远端 Gateway。通过 Gateway WebSocket 使用 Panel 的令牌授权。 |
+| `Local` | 支持 Desktop IPC，且给了绝对 socket 路径。 |
+| `Bundled` | 支持 Desktop IPC，没给 socket 路径，且 shell 能跑自己的 Core。 |
+| `Unavailable` | 都不满足。附带具体原因。 |
 
-桌面侧把 `aleph.fontScale` 挂在 `aleph/panel-surface` 上（surface 拥有 `AppView`），Web 侧改根元素的 `font-size`（16px 为 100%）。
+socket 路径由 `ALEPH_SHELL_PANEL_IPC` 提供。它必须是绝对路径：相对路径、或者没有文件名的路径，会被 `ALEPH_SHELL_PANEL_IPC must be an absolute socket path` 拒绝。变量完全没设时，shell 要么退回自带的 Core，要么报 `ALEPH_SHELL_PANEL_IPC is not set`。
 
-除 `aleph.connection` 外，宿主还会下发 `aleph.event` 事件，形状是 `{ topic, data }`：
+Panel 存布局时用的 endpoint 不是 socket 路径。Gateway 每次启动都绑定一个新路径，所以布局按固定段 `desktop-ipc` 记账，重启后依然对得上。
 
-- 桌面把 Gateway 推来的流事件包成 `stream.<type>` 主题（`desktop/nsh-shell/src/panel_host.rs`）。
-- Web 把带 topic 的通知原样转发（`interfaces/panel/web/host.js`）。
-- 桌面在丢掉帧之后，先发一条自己的 `connection.stale` 事件（`data` 里是丢帧数），提醒 Panel 重新拉取而不是相信自己那份视图。
-- 实时帧不重放：换连接之后旧连接的事件不再投递。
+## 探测与准入
 
-### 选择渲染器
+shell 判断候选目标上有没有 Aleph Gateway 在应答，靠的是请求 `GET /ready`，而不是建立 TCP 连接：CDN 边缘节点、负载均衡器或指向空处的端口转发会完成握手再关闭，只探连接的探测会把它读成健康。远端 HTTPS 目标还必须出示系统信任的证书；自签证书会得到它自己的提示，而不是笼统的「没起来」。
 
-在支持 `tsx-panel` 的构建中，非 QA 启动设置 `ALEPH_SHELL_PANEL=tsx` 会挂载 `aleph/panel-surface`；未设置时挂载 `web_view`，不同时运行两者。无效或不受支持的显式选择会让壳拒绝启动，而不是回退到 WebView（`desktop/nsh-shell/src/cli.rs`）。
+本地服务的契约基于响应头。宿主探测 `/ready` 并检查 `x-aleph-panel-shell: nsh-v1` 头（`shared/protocol/src/gateway_probe.rs`）。HTTP 就绪**不等于**二进制身份，也**不等于**可以停掉某个服务的许可。
 
-在 macOS 与 Linux 上，先用 `--desktop-ipc` 指定 socket 路径并启动 Gateway（`src/bin/aleph-server/cli.rs`），再运行：
+`desktop/host/src/local_server/admission.rs` 给出在回环端口上发现的东西的分类：
+
+| 准入状态 | 含义 |
+|---|---|
+| `Free` | 没人监听。宿主可以启动同目录的 server 二进制。 |
+| `Ready` | 有兼容的 Gateway 在应答。 |
+| `Booting` | 有兼容的 Gateway 还在启动；宿主会轮询它。 |
+| `UnsupportedPanel` | 有人在监听，但它不是支持 Panel 的宿主。 |
+| `Incompatible` | 监听者不是这个宿主能用的 Aleph Gateway。 |
+
+明确的连接拒绝，才是允许宿主启动同目录 server 的前提；对仍在启动的 Gateway 的轮询，遇到不兼容或无法识别的监听者就报错。内置 daemon 监听 `127.0.0.1:18790`，宿主最多等它就绪 40 秒（`desktop/host/src/local_server.rs`）。
+
+## 选择渲染器
+
+在支持 `tsx-panel` 的构建里，非 QA 启动时设置 `ALEPH_SHELL_PANEL=tsx` 就挂载 `aleph/panel-surface`；不设则挂载 WebView。两者不会同时运行。显式选择非法或不受支持时，shell 拒绝启动，而不是悄悄回退（`desktop/nsh-shell/src/cli.rs`）。
+
+要让 shell 通过 Desktop IPC 连本地 Gateway：
 
 ```sh
 just shell-tsx-dev /absolute/path/to/socket
 ```
 
-配方先重建 bundle，再带 `tsx-panel` 启动壳，并把传入的绝对路径设为 `ALEPH_SHELL_PANEL_IPC`（`justfile`、`desktop/nsh-shell/src/panel_host.rs`）。
-
-## 宿主与 Panel 的通道
-
-TSX 桌面和 Web 使用上节的宿主函数。下述消息、校验和导航只适用于 NSH 的 Leptos WebView 路径：`desktop/nsh-shell/src/app.rs` 在挂载 `web_view` 时启动桥接，页面通过 `window.nsh.postMessage` 向宿主发消息（`desktop/nsh-shell/src/panel_bridge.js`）。WebView 加载连接目标的根路径，不在 URL 中携带凭据或启动材料（`desktop/nsh-shell/src/shell_host.rs`、`shared/client/src/connection_target.rs`）。
-
-### 消息形状
-
-WebView 桥接使用带 `kind` 标签的 JSON。`shared/protocol/src/panel_shell.rs` 的 `ShellRequest` 和 `PanelReply` 用 kebab-case 标签并拒绝未知字段。
-
-| 方向 | `kind`（见 `shared/protocol/src/panel_shell.rs`） |
-|---|---|
-| 宿主到 Panel | `probe`、`credentials-ready`、`open-chat`、`credential-reply`、`autostart-reply` |
-| Panel 到宿主 | `ready`、`chat-opened`、`notify`、`credential-request`、`autostart-request` |
-
-`CredentialCall` 用 `operation` 区分 `load`、`save` 和 `delete`；`CredentialReply` 用 `outcome` 表示结果，`AutostartStatus` 用 `status` 表示登录项状态（`shared/protocol/src/panel_shell.rs`）。
-
-### 校验与限制
-
-- 壳启动时生成形如 `aleph-shell-v1:<uuid>:` 的随机前缀，宿主只接收带该前缀的页内消息，JSON 负载上限为 16 KiB（`desktop/nsh-shell/src/app.rs`、`desktop/nsh-shell/src/panel_bridge.rs`）。
-- 页内脚本仅在顶层窗口、且 `location.origin` 匹配预期来源时安装。每次加载生成一个 32 字符的小写十六进制 `document`；绑定文档的消息必须匹配当前文档，导航时宿主清理文档状态并使旧凭据租约失效（`desktop/nsh-shell/src/panel_bridge.js`、`desktop/nsh-shell/src/panel_bridge.rs`、`shared/protocol/src/panel_shell.rs`）。
-- 通知标题须非空且不超过 256 字节，正文不超过 2048 字节（`shared/protocol/src/panel_shell.rs`、`desktop/nsh-shell/src/panel_bridge.rs`）。
-
-### 导航流程
-
-宿主在最多 15 秒的探测窗口内发送 `probe`，每次等待回复 350 毫秒。Panel 回 `ready` 并提供 `document`，宿主再发 `credentials-ready`。收到精确的 `aleph://open` 或点击 Chat 通知时，宿主待文档就绪后发送 `open-chat`，最多等 2 秒接收 `chat-opened`；超时则丢弃该次动作，不重放（`desktop/nsh-shell/src/panel_bridge.rs`）。
-
-## 传输矩阵
-
-| 渲染路径 | 到 Gateway 的传输 | 认证与准入 |
-|---|---|---|
-| Leptos（浏览器或 WebView） | 旧 `/ws` 上的 WebSocket JSON-RPC（`interfaces/webchat/src/context.rs`、`src/gateway/server/mod.rs`）。 | 沿用旧入口的认证；`system.hello` 只协商协议，不建立调用者身份（`src/gateway/server/connection/upgrade.rs`、`src/gateway/handlers/system_hello.rs`）。 |
-| TSX（NSH 桌面） | `aleph.rpc` 走 `AlephClient::connect_local` 建立的本地 Desktop IPC 连接，macOS 与 Linux 用 Unix socket（`desktop/nsh-shell/src/panel_host.rs`、`shared/client/src/connection.rs`）。 | 同账号由操作系统认证；Unix socket 的父目录须由该用户持有、权限为 `0700`（`shared/client/src/local_ipc.rs`、`src/gateway/server/connection/local_ipc.rs`）。Windows 命名管道端点已在代码树中，但生产入口仍然关闭（`shared/client/src/local_ipc/windows.rs`）。 |
-| TSX（Web） | 同源 `wss://…/v1/ws`，子协议 `aleph.protocol.v1`。二进制消息由 4 字节大端长度和 UTF-8 JSON 组成，首帧为 `system.hello`（`interfaces/panel/web/host.js`、`shared/protocol/src/framing.rs`）。 | 原生 TLS 路由校验来源，`POST /v1/session` 签发短期、仅限当前主机的 Cookie，引用现有的设备凭据（`src/gateway/server/connection/web_v1.rs`）。 |
-
-Desktop IPC 与 Web v1 共用 Gateway 的[协议 v1 方法清单](../gateway/protocol-v1)，实现见 `src/gateway/server/connection/mod.rs`。
+这个配方会重建 bundle、以 `tsx-panel` 启动 shell，并把 `ALEPH_SHELL_PANEL_IPC` 指向你传入的 socket 路径。
 
 ## 已知限制
 
-- 桌面 TSX 只连本地 Desktop IPC；例如以 `--connect` 指定的 WebSocket 目标会返回 `unavailable`，不会回退到 WebSocket。`ALEPH_SHELL_PANEL_IPC` 是 socket 路径，但布局存储键的 endpoint 部分固定为 `desktop-ipc`，不随 socket 路径变化（`desktop/nsh-shell/src/panel_host.rs`、`interfaces/panel/shell/Shell.tsx`、`shared/ui_logic/src/panel/layout.rs`）。
-- 桌面发布使用默认构建，打包 NSH、`aleph-server` 及其内嵌的 Leptos 资源。`tsx-panel` 默认关闭（`desktop/nsh-shell/Cargo.toml`、`.github/workflows/aleph-app-release.yml`）。
-- TSX 尚未覆盖全部经典 Panel 标签页；需要经典渲染器的标签页会显示不可用提示（`interfaces/panel/shell/Shell.tsx`）。
-- TSX 侧的 `aleph:memory-nebula` 标签页由 Gateway 注入声明，依赖 `graph.query`、`graph.search`、`graph.node_detail` 三个方法都已挂载；未挂载时该标签页不存在（`src/gateway/handlers/panel_capabilities.rs`、`src/gateway/handlers/mod.rs`）。
-- Desktop IPC 目前只覆盖本地 Unix 端点：客户端侧开关是 `cfg!(unix)`，所以 Windows 包在自带本地 Gateway 场景下仍走 WebView 传输（`shared/client/src/local_ipc.rs`、`desktop/nsh-shell/src/app.rs`）。
+- 桌面宿主只能连本地 Desktop IPC。用 `--connect` 设置的 WebSocket 目标会报 `unavailable`，不会回退到 WebSocket。
+- Desktop IPC 目前仅限 Unix：可用性判定是 `cfg!(unix)`，所以 Windows 包给它自带的本地 Gateway 保留 WebView 传输（`shared/client/src/local_ipc.rs`）。
+- Windows 命名管道实现已经完成，但它的生产入口要等独立账户授权的证据到位后才开放。
+- 布局存储键的 endpoint 段始终是 `desktop-ipc`，即使 socket 路径不同（`shared/ui_logic/src/panel/layout.rs`）。
 
-> **状态：规划中** — S4 的一致性快照与持久观察事件回放见 `docs/superpowers/specs/2026-11-22-nsh-panel-modular-refactor-design.md`。当前 TSX 获取的是能力快照（`interfaces/panel/shell/Shell.tsx`），这不等同于会话或任务状态的恢复；Gateway 的 `system.hello` 没有宣布快照或回放特性（`src/gateway/handlers/system_hello.rs`）。
+## 历史：WebView 桥接
 
-## 迁移现状
+在 TSX Panel 之前，shell 挂载的是 WebView，并用一套 JSON 协议把它与宿主连起来：宿主用 `window.nsh.postMessage` 发消息，页面在同一通道上回应（`desktop/nsh-shell/src/panel_bridge.rs`、`desktop/nsh-shell/src/panel_bridge.js`）。那套桥接的类型化契约——`ShellRequest` 与 `PanelReply`——至今还在 `shared/protocol/src/panel_shell.rs` 里，桥接本身也仍在树中，服务于 WebView 路径。NSH 路径不用它：那里 Panel 通过上面那批 `aleph.*` 函数与宿主对话。
 
-生产在用的 Panel 仍是 Leptos/WASM 那一个：发布流程把 `interfaces/webchat/dist/` 编进 `aleph-server`（`src/gateway/control_plane/assets.rs`），NSH WebView 与浏览器从 Gateway 根地址加载同一份产物。
+## 延伸阅读
 
-NSH Panel 分阶段替换它，而不是一次性切换。迁移设计（`docs/superpowers/specs/2026-11-28-nsh-panel-full-migration-design.md`）在候选成熟期间保留 Leptos 生产入口，只有候选自证可用后才退役：先升级 NSH 0.7.2 并固定 TSX bundle 与 Web 包，再在三个桌面平台与浏览器上形成可发布候选，然后切换默认入口，最后才移除 Leptos 入口及其构建链。
-
-进展：S5 的连续工作已大部分交付（`docs/superpowers/plans/2026-11-29-nsh-panel-s5-continuation.md`），而 S6 切换计划（`docs/superpowers/plans/2026-11-30-nsh-panel-s6-cutover.md`）尚未开始——其中每一项任务都还未勾选。切换落地之前，随包发布的仍是 Leptos Panel。
-
-## 历史：S1 传输验证
-
-2026-11-23 的回执记录了在 TSX 接入前对既有 RPC 分发、Desktop IPC 和 Web v1 的分阶段验证。当时的只读试验覆盖 `health` 和 `sessions.list`；这不是上方现行的方法列表。见 `docs/superpowers/runs/2026-11-23-nsh-panel-s1a-shared-dispatch-verification.md`、`docs/superpowers/runs/2026-11-23-nsh-panel-s1b-desktop-ipc-verification.md`、`docs/superpowers/runs/2026-11-23-nsh-panel-s1c-web-v1-verification.md`。后续平台验证另见 `docs/superpowers/runs/2026-11-23-nsh-panel-s1b-linux-native-retest.md`、`docs/superpowers/runs/2026-11-23-nsh-panel-s1b-windows-named-pipe-verification.md`；这两份回执验证的是 IPC，不是 TSX surface 的平台覆盖。
-
-延伸阅读：[桌面宿主](./overview)。
+- [Panel](../interfaces/panel)——Panel 本体与 Web 宿主。
+- [Panel 运行时](../desktop-hosts/panel-runtime)——共用模型层。
+- [桌面宿主](./overview)——桌面应用与它的本地服务。
+- [Protocol v1](../gateway/protocol-v1)——Gateway 的方法列表与帧格式。

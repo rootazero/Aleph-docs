@@ -168,9 +168,9 @@ WASM 侧的约束是：只能通过宿主 API 访问文件、网络、浏览器�
 
 ## 面板 UI 的同源信任
 
-插件自带的 UI 面板走的是**同源**路径，不是沙箱路径。`interfaces/webchat/src/panel/sdk.rs` 的文件头注释写明：「Same-origin code is trusted/verified code, not sandboxed by these permission checks.」
+插件自带的 UI 面板走的是**同源**路径，不是沙箱路径。`interfaces/panel/shell/sdk.ts` 的文件头注释写明：「Same-origin code is trusted/verified code, not sandboxed by these permission checks.」
 
-这条路径的组成是：面板模块由 `interfaces/webchat/panel_loader.js` 动态导入（带完整性校验的版本会先校验摘要），`interfaces/webchat/index.html` 提供的加载桥接负责拉起它，`src/gateway/server/panel_asset_route.rs` 在同一个网关路由器上挂出面板资源路由，`src/gateway/server/mod.rs` 用控制面回退同源提供 Panel SPA。
+这条路径的组成是：面板模块由 `interfaces/panel/web/host.js` 动态导入（带完整性校验的版本会先校验摘要），`interfaces/panel/web/host.js` 提供的加载桥接负责拉起它，`src/gateway/server/panel_asset_route.rs` 在同一个网关路由器上挂出面板资源路由，`src/gateway/server/mod.rs` 用控制面回退同源提供 Panel SPA。
 
 因此**同源不等于可信**：完整性校验与准入仍然要做。`src/extension/panel_publication/admission.rs` 的 `prepare(records, policy: &OwnerTrustPolicy)` 负责这一步，单个条目上限 4 MiB、单次发布总量上限 64 MiB，越界时给出 `panel.asset_entry_limit` / `panel.asset_generation_limit` / `panel.asset_outside_root` / `panel.asset_integrity_mismatch` 这类错误码。面板清单在 `src/extension/manifest/types.rs` 的 `PanelUiManifest`，带 `tab_id`、`entry`、`api_major`、`permissions`、`asset_integrity`，其 `validate()` 的错误码是 `panel.invalid_identity` / `panel.invalid_presentation` / `panel.incompatible_api` / `panel.invalid_entry` / `panel.invalid_integrity`。
 
@@ -200,6 +200,6 @@ ADR-005 规定 Agent 生成的动态 UI 只能在隔离视图容器与受限运�
 | 插件清单请求了超出权限的能力 | 该能力不挂载，插件行留下 `Warn` 诊断 | `src/extension/registrar/api.rs` |
 | WASM 插件调用未声明的能力 | 拒绝 | `src/extension/runtime/wasm/capability_kernel.rs` |
 | 插件面板资源超限或完整性不符 | 拒绝发布 | `src/extension/panel_publication/admission.rs` |
-| 插件 UI 里的代码 | 同源执行，靠完整性校验与准入限额兜底 | `interfaces/webchat/src/panel/sdk.rs` 的注释 |
+| 插件 UI 里的代码 | 同源执行，靠完整性校验与准入限额兜底 | `interfaces/panel/shell/sdk.ts` 的注释 |
 | 任意 Rust 动态库插件 | 不支持（决策已接受，尚未实现进程类插件） | `docs/research/NSH_ADR-001~009.md` §ADR-004 |
 | 能力授权（按插件授予超出增补的权力） | 规划中 | 蓝图 `docs/research/aleph_modularization_plan.md` §5.2 |

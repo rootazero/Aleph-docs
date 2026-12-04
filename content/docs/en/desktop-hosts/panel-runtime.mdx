@@ -1,38 +1,25 @@
 ---
-title: "Panel Runtime"
-description: "How the Panel runs: one runtime-neutral model (shared/ui_logic/src/panel/) shared by a Leptos renderer and a TSX renderer; the registry, projection, discovery and stable-ID layout, and where each renderer's boundary lies"
+title: "Panel runtime"
+description: "The runtime-neutral Panel model: tab registry, descriptor projection, capability snapshot discovery, persisted layout, and the TSX renderer that draws it"
 ---
 
-import { Callout } from "fumadocs-ui/components/callout";
+The Panel runtime is the layer between the Gateway's capability snapshot and the pixels. It answers three questions: which tabs exist, which of them this connection may mount, and where the user's tab order came from. It answers them without a renderer, so the desktop app and the web app cannot disagree.
 
-This page explains what the Panel is made of: one runtime-neutral model layer and the two renderers that read it. For the host's side (building, embedding, host channels) see [Panel host](./panel); for the external plugin UI contract see [Plugin UI](./plugin-ui).
+The model lives in `shared/ui_logic/src/panel/`; the renderer lives in `interfaces/panel/`. Both are described here. The host side is on [Panel host](./panel).
 
 ## What the Panel runtime is
 
-Panel code is split into a model and renderers. The model decides which tabs exist, which of them may be mounted and in what order they appear. A renderer only draws that result and handles user input.
+| Layer | Path | Responsibility |
+|---|---|---|
+| Model | `shared/ui_logic/src/panel/` | Tab membership, descriptor validation, snapshot fencing, layout persistence |
+| Renderer | `interfaces/panel/` | An NSH app: a Rust binding crate plus a TSX shell and its modules |
+| Host | `desktop/nsh-shell/`, `interfaces/panel/web/host.js` | Answers the renderer's host functions and carries its calls to the Gateway |
 
-| Layer | Location | Crate | Role |
-|---|---|---|---|
-| Model | `shared/ui_logic/src/panel/` | `shared-ui-logic` (feature `panel`) | Registry, descriptor projection, snapshot sources, connection-scoped discovery, stable-ID layout; depends only on `aleph-protocol` |
-| Leptos renderer | `interfaces/webchat/` | `aleph-panel` | Rust + Leptos compiled to WASM; the modular Panel lives in `interfaces/webchat/src/panel/` behind the `panel-modular` feature |
-| TSX renderer | `interfaces/panel/` | `aleph-panel-ui` | NSH UI set `aleph/panel`; Desktop and Web render the same TSX source |
-
-**Both renderers read the same model implementation (`shared_ui_logic::panel`); there are not two copies of the logic.** The module comment in `shared/ui_logic/src/panel/mod.rs` says so directly:
-
-> Runtime-neutral Panel model shared by every Panel renderer. These modules depend only on `aleph_protocol` ... The Leptos Panel and the TSX Panel read the same code, so the read-side index has a single implementation.
-
-How each renderer pulls in the model:
-
-- Leptos: `interfaces/webchat/Cargo.toml` declares `panel-modular = ["shared-ui-logic/panel"]`, and with that feature on, `interfaces/webchat/src/app.rs` and `interfaces/webchat/src/context.rs` call `shared_ui_logic::panel::projection` and `shared_ui_logic::panel::discovery` directly.
-- TSX: `interfaces/panel/Cargo.toml` depends on `shared-ui-logic` with `default-features = false, features = ["panel"]`, and `interfaces/panel/src/lib.rs` is a thin binding over the model.
-
-<Callout type="warn" title="The default build is still the regular Leptos Panel">
-The default feature in `interfaces/webchat/Cargo.toml` is `legacy-terminal`; `panel-modular` must be enabled explicitly, and without it `interfaces/webchat/src/lib.rs` does not compile `pub mod panel;`. The TSX renderer is opt-in on the desktop host as well: the `tsx-panel` feature in `desktop/nsh-shell/Cargo.toml` is off by default, it covers macOS, Linux and Windows, and the surface is mounted only when `ALEPH_SHELL_PANEL=tsx` is set (`desktop/nsh-shell/src/cli.rs`).
-</Callout>
+The model layer is compiled only under the `panel` feature of the `shared-ui-logic` crate (`shared/ui_logic/src/lib.rs`). Everything else in `shared/ui_logic/src/` — the transcript model, the preferences model, the nebula layout — is renderer-neutral and always compiled.
 
 ## Model layer: shared/ui_logic/src/panel/
 
-The model consists of five modules (`shared/ui_logic/src/panel/mod.rs`), compiled only under `#[cfg(feature = "panel")]` in `shared/ui_logic/src/lib.rs`:
+The model consists of five modules (`shared/ui_logic/src/panel/mod.rs`):
 
 | Module | Responsibility |
 |---|---|
@@ -42,7 +29,7 @@ The model consists of five modules (`shared/ui_logic/src/panel/mod.rs`), compile
 | `shared/ui_logic/src/panel/discovery.rs` | Snapshot discovery fenced by connection epoch and request generation |
 | `shared/ui_logic/src/panel/layout.rs` | Persisted layout (order, hidden tabs, active tab) and its restore rules |
 
-The first four files used to live in `interfaces/webchat/src/panel/` and moved as a whole to `shared/ui_logic/src/panel/` in commit `2f541e81a` (2026-11-23). `shared/ui_logic/src/panel/layout.rs` was added alongside the TSX renderer.
+The first four files used to live in the Panel's own source tree and moved as a whole to `shared/ui_logic/src/panel/` in commit `2f541e81a` (2026-11-23). `shared/ui_logic/src/panel/layout.rs` was added alongside the TSX renderer.
 
 ### Tab registry
 
@@ -114,6 +101,8 @@ pub trait PanelUiCapabilitySource {
 - `SnapshotUpdate`: `Accepted`, `StaleEpoch`, `StaleRequest`, `StaleRevision` — wrong connection epoch, superseded request generation, or a revision that is not newer.
 - `decode_snapshot(value)` decodes JSON into a `PanelUiCapabilitySnapshot` without going through any browser projection.
 
+This module is not wired into the production path. The Gateway pushes the snapshot to the renderer directly, and the renderer re-reads it on every project change; the discovery state exists for clients that poll.
+
 ### Stable-ID layout and restore
 
 `shared/ui_logic/src/panel/layout.rs` defines the persisted tab layout. Its file header states the boundary:
@@ -145,21 +134,21 @@ This yields three invariants. A layout stores only stable `PanelTabKey` values a
 
 ## Shared model layer: transcript, prefs, and nebula
 
-Besides `panel/`, `shared/ui_logic/src/` holds three more runtime-neutral models (see `shared/ui_logic/src/lib.rs`). They are shared by both renderers as well, but they are **not** behind the `panel` feature: the TUI build compiles `transcript` too, and the default Leptos build compiles `prefs`.
+Besides `shared/ui_logic/src/panel/`, `shared/ui_logic/src/` holds three more runtime-neutral models. They are shared by every renderer and are **not** behind the `panel` feature.
 
 | Module | Responsibility | Who reads it |
 |---|---|---|
-| `shared/ui_logic/src/transcript/` | Folds session events into rows, groups, summaries, and diffs; data in, data out | Leptos Panel, TSX Panel, TUI (ratatui) |
-| `shared/ui_logic/src/prefs/` | Personal preferences: appearance axes, key bindings, command palette ordering | Leptos Panel, TSX Panel |
-| `shared/ui_logic/src/nebula/` | Graph index and 3D force-directed layout for the memory nebula | Leptos Panel (WebGL2), TSX Panel |
+| `shared/ui_logic/src/transcript/` | Folds session events into rows, groups, summaries, and diffs; data in, data out | The Panel, the TUI |
+| `shared/ui_logic/src/prefs/` | Personal preferences: appearance axes, key bindings, command palette ordering | The Panel |
+| `shared/ui_logic/src/nebula/` | Graph index and 3D force-directed layout for the memory nebula | The Panel |
 
 ### Transcript presentation: shared/ui_logic/src/transcript/
 
 The module comment in `shared/ui_logic/src/transcript/mod.rs` sets the boundary:
 
-> Transcript presentation logic shared by the Panel (Leptos) and the TUI (ratatui). Everything here is `data → data`: no rendering, no signals, no terminal.
+> Transcript presentation logic shared by the Panel and the TUI (ratatui). Everything here is `data → data`: no rendering, no signals, no terminal.
 
-Folding, summarization, and diff views all live in this layer, so the two renderers cannot disagree about which row folds, which sentence a summary picks, or which span a diff highlights. The module compiles with `default-features = false` (the TUI build uses it); `chat_panel.rs` and `mermaid.rs` sit behind the `panel` feature, so only Panel builds include them.
+Folding, summarization, and diff views all live in this layer, so two renderers cannot disagree about which row folds, which sentence a summary picks, or which span a diff highlights. The module compiles with `default-features = false`; `chat_panel.rs` and `mermaid.rs` sit behind the `panel` feature, so only Panel builds include them.
 
 | Export | What it does |
 |---|---|
@@ -189,8 +178,6 @@ The file header states the scope of this data:
 
 Appearance has five axes (`shared/ui_logic/src/prefs/appearance.rs`): `ThemeMode` (System / Light / Dark), `Accent` (Mauve / Ocean / Forest / Sunset / Rose), `FontScale` (Compact 0.9, Default 1.0, Cozy 1.1, Large 1.25, Largest 1.4), `Roundness`, and `Density`. `theme_tokens` turns them into the payload of NSH `setTheme`, carrying both a light and a dark palette, so switching theme needs no second call.
 
-`interfaces/webchat/src/appearance.rs` on the Leptos side re-exports those five enums and keeps only what is Leptos-specific: a sixth axis, `Material`, plus the localized labels and the `localStorage` plumbing. `Material` therefore stays out of `shared/ui_logic/src/prefs/`, and the TSX Panel has no such axis.
-
 Command palette ordering and key resolution live in `shared/ui_logic/src/prefs/commands.rs`: `score` gives 100 for a label prefix, 70 for a word start, 40 for a label substring, 35 for a keyword prefix, and 20 for a keyword substring; an empty query returns `u32::MAX`. `rank` sorts by score and keeps the input order for ties. `resolve_bindings` decides which key each command ends up with and returns `ResolvedKey`: `source` is one of `KeySource`'s Default / User / Cleared, `problem` is one of `KeyProblem`'s Invalid / Conflict, and a problematic key does not take effect (on conflict, Conflict carries the id of the command that holds the key first).
 
 ### Nebula layout: shared/ui_logic/src/nebula/
@@ -200,76 +187,24 @@ Command palette ordering and key resolution live in `shared/ui_logic/src/prefs/c
 - `NebulaIndex::new` splits the edges two ways: `relations` keeps the directed relations (each `Relation` carries from, to, and the original row), while `springs` merges each pair of endpoints into one undirected spring, so a pair of nodes has a single spring.
 - `ForceLayout` is the 3D force-directed layout: Coulomb repulsion, Hooke springs, centripetal pull, and community gravity are summed, and `alpha` anneals from 1.0 down to `ALPHA_MIN`, so the simulation cools instead of oscillating forever. `seed` hashes node ids into a seed, so the same graph lays out identically every time; `step` advances one tick and `converged` reports whether the layout has settled.
 
-The Leptos side runs the full 3D settle with a WebGL2 renderer (`interfaces/webchat/src/platform/wide/views/memory/galaxy/gl/layout3d.rs`). The TSX side works only inside the read window: `NebulaModel::scene` takes the `graph.query` result, runs 8 steps, and projects it into a 2D point set and edge list (`interfaces/panel/src/lib.rs`).
+The renderer runs the layout only inside the read window: `NebulaModel::scene` takes the `graph.query` result, runs a bounded number of steps, and projects it into a 2D point set and edge list (`interfaces/panel/src/lib.rs`). The graph itself comes from Core.
 
-## Renderer layer
+## The renderer: interfaces/panel/
 
-### Leptos renderer (interfaces/webchat/)
+`interfaces/panel/` is an NSH app: `interfaces/panel/nsh.json` declares `id = "com.aleph.panel"`, `name = "Aleph Panel"`, `version = "0.1.0"`, `build = 1`, and `rust = "."`. Its Rust part is the crate `aleph-panel-ui` (`interfaces/panel/Cargo.toml`), which depends on `nsh-core "=0.8.0"`, on `aleph-protocol`, and on `shared-ui-logic` with the `panel` feature.
 
-`interfaces/webchat/` is both the default and the production Panel implementation (crate `aleph-panel`, compiled to WASM). Regular pages are rendered by `interfaces/webchat/src/app.rs`; with `panel-modular` enabled, `interfaces/webchat/src/panel/` supplies the browser-side pieces of the modular Panel:
+### The NSH module surface
 
-```text
-PanelShell            interfaces/webchat/src/panel/shell.rs
-  |-- PanelProjection   shared_ui_logic::panel::projection
-  |     `-- TabRegistry  shared_ui_logic::panel::registry
-  |-- PanelLoader       interfaces/webchat/src/panel/loader.rs
-  |-- PanelSdk          interfaces/webchat/src/panel/sdk.rs
-  `-- CapabilitySurface interfaces/webchat/src/panel/capability_surface.rs
-```
+`interfaces/panel/src/lib.rs` exposes the UI set with `#[native_module("aleph/panel")]` and registers several native classes. Its header calls the crate "A thin binding over the runtime-neutral Panel model": the TSX shell calls these functions and never re-implements the rules. Values cross the boundary as JSON.
 
-- `PanelShell(projection: PanelProjection, initial_tab: Option<PanelTabKey>)` (`interfaces/webchat/src/panel/shell.rs`) drives navigation from `registry.rows()` and places plugin mount points in two divs, `data-panel-sidebar-root` and `data-panel-content-root`.
-- `PanelHostState` (`interfaces/webchat/src/panel/mod.rs`) holds the shared model's registry in an `Arc<Mutex<TabRegistry>>`; only the Shell mutates it.
-- Routing and discovery: `interfaces/webchat/src/app.rs` calls `PanelProjection::builtins`, `select_route`, `explicit_key` and `from_snapshot`; `refresh_panel_discovery` in `interfaces/webchat/src/context.rs` drives `PanelDiscoveryState`.
-- The Leptos side does not use `shared/ui_logic/src/panel/layout.rs` today; the stable-ID layout is used only by the TSX renderer.
-
-The next three sections describe **Leptos-side** mechanisms. The DOM module ABI for plugin tabs (`describe` + `mount`) exists only on this side; the TSX renderer does not load such modules.
-
-### Leptos side: loading and failure
-
-The header of `interfaces/webchat/src/panel/loader.rs`: "Browser-local loading. The shared host registry is a descriptor projection only."
-
-1. `PanelLoader::activate(key, sidebar_root, content_root, sdk)`: a missing descriptor yields `InvalidDescriptor`, an entry that is not `Enabled` yields `Cancelled`, and a mismatched `api_major` yields `UnsupportedApiMajor`.
-2. The browser bridge `interfaces/webchat/src/panel/loader/browser.rs` ("WASM-only JS bridge. Never exports DashboardState or transport handles.") calls `globalThis.__alephLoadPanelModule`, registered in `interfaces/webchat/index.html` and implemented by `loadPanelModule` in `interfaces/webchat/panel_loader.js`. A module must export both `describe` and `mount`, and its integrity is checked against a `sha256-` SRI digest.
-3. `deactivate()` releases the current mount and invalidates the in-flight load; `reconcile()` checks after a projection change that the descriptor is still valid and `Enabled`, and otherwise falls back to `deactivate()`. Revocation only releases UI; it never triggers provider or session lifecycle operations.
-
-`PanelLoadError` variants (`interfaces/webchat/src/panel/loader.rs`):
-
-| Variant | Trigger |
+| Class | What it does |
 |---|---|
-| `ImportFailed` | The module import failed |
-| `AssetFetchFailed` | Fetching the entry asset failed, including failure to obtain the one-time credential |
-| `InvalidAssetIntegrity` | The integrity field is malformed |
-| `IntegrityMismatch` | The digest does not match the fetched asset |
-| `InvalidDescriptor` | No matching descriptor in the registry |
-| `UnsupportedApiMajor` | `api_major` differs from `PANEL_UI_API_MAJOR` |
-| `MountFailed` | The module threw while mounting |
-| `UnmountFailed` | The module threw while unmounting |
-| `Cancelled` | The entry is not `Enabled`, or the load was cancelled |
+| `PanelModel` | The tab model: `view`, `layout_key`, `move_tab`, `set_hidden`, `select`, plus the preference and command-palette functions |
+| `ChatModel` | The transcript state of one mounted Chat tab; wraps `shared_ui_logic::transcript::chat_panel::ChatState` and offers `reset`, `begin_send`, `resolve_send`, `accept`, `interrupt`, `resume_composing`, `replace_history`, `prepend_history`, `apply_history_details`, `context_view`, `mermaid_view`, `diff_view` |
+| `NebulaModel` | Turns the result of `graph.query` into non-authoritative scene data (points and edges) |
+| `CanvasModel`, `TerminalModel`, `ViewerModel`, `AlertModel` | The canvas, terminal, browser-viewer and alert surfaces |
 
-### Leptos side: plugin module ABI
-
-Plugin modules receive `PanelSdk` (`interfaces/webchat/src/panel/sdk.rs`), a narrow ABI. The file header says:
-
-> Browser modules receive only the narrow SDK ABI, never this adapter's private DashboardState or Shell context. Same-origin code is trusted/verified code, not sandboxed by these permission checks.
-
-- **This is not a sandbox**: permission checks decide whether a call is allowed; they provide no isolation. The trust levels are `PanelUiTrust` in `shared/protocol/src/panel.rs`.
-- Public methods: `invoke`, `subscribe`, `connection`, `navigate`, `theme`, `locale`, `dispose`. What the browser actually hands to a module is `BrowserPanelSdk` (`interfaces/webchat/src/panel/loader/browser.rs`).
-- `PanelSdkError`: `Denied`, `InvalidMethod`, `InvalidNavigation`, `Disposed`. A missing host context, or the module's own tab being absent from the registry or not enabled, all produce `Denied`.
-- `subscribe` requires an `events.subscribe:<topic>` permission naming a concrete topic. Each subscription buffers at most 256 events (`SUBSCRIPTION_PENDING_CAPACITY`) and drops the oldest on overflow.
-
-### Leptos side: capability UI surface
-
-The capability surface presents UI capabilities owned by Core. It is a separate mechanism from plugin tabs:
-
-- The component is `interfaces/webchat/src/panel/capability_surface.rs`. It subscribes to `DISPLAY_TOPIC = "capabilities.ui.display"` and acknowledges each render by calling `capabilities.ui.ack`.
-- The protocol messages `UiAttachment`, `UiDisplayMessage` and `UiRenderAck` are defined in `shared/protocol/src/capability.rs`.
-- Ownership sits with Core: `UI_NAMESPACE = "aleph/ui"` (`src/capability/ui.rs`), with the Gateway-side implementation in `src/capability/ui_surface.rs`. A plugin cannot declare a core surface of its own.
-
-### TSX renderer (interfaces/panel/)
-
-`interfaces/panel/` is an NSH app (`interfaces/panel/nsh.json`: `id` is `com.aleph.panel`, `name` is `Aleph Panel`, `version` is `0.1.0`, and `rust` points at this directory). Its Rust part is the crate `aleph-panel-ui` (`interfaces/panel/Cargo.toml`, depending on `nsh-core = "=0.7.2"`).
-
-`interfaces/panel/src/lib.rs` exposes the UI set with `#[native_module("aleph/panel")]` and exports the module `PanelModel`. Its header calls it "A thin binding over the runtime-neutral Panel model": the TSX shell calls these functions and never re-implements the rules. Values cross the boundary as JSON (`unknown` on the TS side).
+The model functions the shell calls:
 
 | Function | Model it calls |
 |---|---|
@@ -284,15 +219,22 @@ The capability surface presents UI capabilities owned by Core. It is a separate 
 | `resolve_bindings(commands, stored, apple)` | `resolve_bindings`; returns the key, source, and problem for each command |
 | `rank_commands(query, items)` | `rank`; returns the ids of the matching items, best first |
 | `normalize_keystroke(text, apple)` | `nsh_core::keymap::Keystroke::parse_with`; with `apple`, `mod` means Command |
+| `community_key(path)` | Resolves a community module's qualified key from its declared path |
+| `module_limits()` | The chunk and total byte limits the Gateway enforces |
+| `verify_module(chunks, integrity)` | Recomputes the digest over the received chunks and compares it with the declared integrity |
+| `verify_module_description(description, key)` | Checks that a mounted module describes itself with the key it was mounted under |
 
-Besides `PanelModel`, `interfaces/panel/src/lib.rs` exports two more modules:
+`view` is the shell's whole view model for one snapshot and one stored layout. A missing, malformed or rejected snapshot leaves only the shell's own modules and reports the reason in `projectionError`; no part of a rejected snapshot is ever mounted.
 
-| Module | What it does |
-|---|---|
-| `ChatModel` | The transcript state of one mounted Chat tab; wraps `shared_ui_logic::transcript::chat_panel::ChatState` and offers `reset`, `begin_send`, `resolve_send`, `accept`, `interrupt`, `resume_composing`, `replace_history`, `prepend_history`, `apply_history_details`, `context_view`, `mermaid_view`, `diff_view` |
-| `NebulaModel` | `NebulaModel::scene` turns the result of `graph.query` into non-authoritative scene data (points and edges); the graph itself comes from Core, only the layout happens here |
+### The TSX shell
 
-The TSX side renders four built-in modules itself (`SHELL_MODULES`, components in `interfaces/panel/modules/`):
+The shell lives in `interfaces/panel/shell/`: `Shell.tsx`, `LayoutEditor.tsx`, `CommandPalette.tsx`, `Settings.tsx`, `Sidebar.tsx`, `PairingForm.tsx`, `MoreDrawer.tsx`, `commands.ts`, `prefs.ts`, `view.ts`, `panelRpc.ts`, `sdk.ts`.
+
+A mounted module receives a `PanelSdk` (`interfaces/panel/shell/sdk.ts`), bound to one tab key and one connection generation. After `dispose()`, or once the connection generation moves on, both results of earlier calls and earlier events are dropped instead of reaching the module. `invoke` calls an RPC method, `subscribe` listens to connection state, `on` receives live frames forwarded by the host by topic prefix (`stream.`, `connection.`), a module can also register its own commands into the command palette, `navigate` can carry an intent for the target module, and `active` reports whether the current generation is still valid.
+
+### Built-in modules
+
+The TSX side renders four built-in modules itself. They are declared in `SHELL_MODULES` (`interfaces/panel/src/lib.rs`):
 
 | key | label | icon | order | Component |
 |---|---|---|---|---|
@@ -301,40 +243,22 @@ The TSX side renders four built-in modules itself (`SHELL_MODULES`, components i
 | `aleph:chat` | Chat | `message-circle` | -15 | `interfaces/panel/modules/Chat.tsx` |
 | `aleph:capabilities` | Capabilities | `blocks` | -10 | `interfaces/panel/modules/Capabilities.tsx` |
 
-The fifth tab, `aleph:memory-nebula`, is not in that table: its declaration is injected into the capability snapshot by the Gateway (`project_memory_nebula` in `src/gateway/handlers/panel_capabilities.rs` — label `Memory Nebula`, icon `network`, order 0, entry `shell/memory-nebula`), and only when `graph.query`, `graph.search`, and `graph.node_detail` are all mounted (`memory_nebula_mounted` in `src/gateway/handlers/mod.rs`). The component is `interfaces/panel/modules/MemoryNebula.tsx`; it calls `graph.query` for the read window, `graph.search` to search, and `graph.node_detail` to inspect a single node.
+Five more built-ins are projected by the Gateway rather than by the shell: `aleph:agents`, `aleph:teams`, `aleph:projects`, `aleph:voice` and `aleph:terminal`, each added by `with_builtin_shell_tab` (`src/gateway/handlers/panel_capabilities.rs`). A sixth, `aleph:memory-nebula`, is injected only when the graph handlers are mounted; its component is `interfaces/panel/modules/MemoryNebula.tsx`.
 
-- These modules are merged into the Core snapshot as `BuiltIn` declarations, so they pass the same projection validation as Core's own built-ins. When Core already declares the same key, Core's descriptor wins.
-- If the snapshot is missing, malformed or rejected by the projection, only these modules remain and `projectionError` carries the reason code. No part of a rejected snapshot is ever mounted.
-- Every tab carries a `renderer` field: `tsx` for these built-ins, and **`dom` for every other tab, meaning the Leptos Panel's DOM module ABI; the TSX side shows those tabs as unavailable**.
-- A mounted module receives `PanelSdk` from `interfaces/panel/shell/sdk.ts`, bound to one tab key and one connection generation. After `dispose()`, or once the connection generation moves on, both results of earlier calls and earlier events are dropped instead of reaching the module. `invoke` calls an RPC method, `subscribe` listens to connection state, `on` receives live frames forwarded by the host by topic prefix (`stream.`, `connection.`), a module can also register its own commands into the command palette, `navigate` can carry an intent for the target module, and `active` reports whether the current generation is still valid.
-- The rest of the shell lives in `interfaces/panel/shell/`: `interfaces/panel/shell/Shell.tsx`, `interfaces/panel/shell/LayoutEditor.tsx`, `interfaces/panel/shell/PairingForm.tsx`, `interfaces/panel/shell/CommandPalette.tsx`, `interfaces/panel/shell/Settings.tsx`, `interfaces/panel/shell/Sidebar.tsx`, `interfaces/panel/shell/commands.ts`, `interfaces/panel/shell/prefs.ts`, `interfaces/panel/shell/view.ts`.
+The shell's own modules are merged into the Gateway snapshot as `BuiltIn` declarations by `with_shell_modules`, so they pass the same projection validation as the Gateway's built-ins. When the Gateway already declares the same key, the Gateway's descriptor wins.
 
-### TSX host functions
+### Community modules
 
-The TSX shell requests five host functions through the `host` list inside the `capabilities` section of `interfaces/panel/nsh.json`, and asks for the `openUrl` permission (only the https and http schemes are allowed). Their contract is written in the header of `interfaces/panel/web/host.js`:
+A community plugin tab is a DOM module the plugin ships, mounted by the renderer inside a sandboxed web view. `interfaces/panel/modules/CommunityModule.tsx` drives it:
 
-```text
-"aleph.rpc"        { method, params } -> { result } | { error: { code, message } }
-"aleph.pair"       { bootstrap_ticket } | { device_token } -> { result: null } | { error }
-"aleph.connect"    null -> opens a new socket (after a drop)
-"aleph.connection" null -> the current connection state
-"aleph.fontScale"  number | null -> null
-event "aleph.connection"  { state, endpoint, subject, pairing }
-event "aleph.event"       { topic, data }
-```
+1. The module bytes are fetched with `panel.module.get`, in chunks. The Gateway serves one chunk per call, bounded by `PANEL_MODULE_CHUNK_BYTES` and `PANEL_MODULE_MAX_BYTES` (`shared/protocol/src/panel.rs`), and only to a caller whose project selection generation and snapshot revision match the request.
+2. The received chunks are verified against the declared integrity digest with `PanelModel.verifyModule`. A mismatch aborts the load.
+3. The module is mounted in an isolated web view (`WebView` with `incognito`), and the shell speaks a small message protocol with it: `describe`, `invoke`, `subscribe`, `unsubscribe`, `navigate`, `mounted`, `failed`.
+4. The module must describe itself with the key it was mounted under (`PanelModel.verifyModuleDescription`). A module that claims another identity is refused.
+5. The module may only call methods its tab declaration permits. `invoke` is checked against the tab's `permissions`; `subscribe` requires an `events.subscribe:<topic>` permission naming a concrete topic, and at most 16 subscriptions may be open at once.
+6. The load is abandoned after 30 seconds.
 
-`aleph.fontScale` sets the Panel's text size: a number is a multiple of the system font size, and `null` means follow the system. The accepted range is 0.5 to 3 on both desktop and web; out of range it reports `font scale must be a number from 0.5 to 3`. The desktop implementation lives in `desktop/nsh-shell/src/panel_surface.rs` (the surface owns the `AppView`, so this function hangs off the surface rather than off `panel_host`), and the web implementation in `interfaces/panel/web/host.js` (it changes the root element's `font-size`, where 16px is 100%).
-
-`aleph.event` is a live frame forwarded by the host, shaped as `{ topic, data }`. The desktop side wraps the stream events the Gateway pushes into `stream.<type>` topics; the web side forwards notifications with a topic unchanged. Both sides use the same shape. On desktop, after dropped frames it first sends its own `connection.stale` event (the `data` carries the dropped count), telling the Panel to re-fetch instead of trusting its own view. Live frames are never replayed.
-
-The same TSX source has two host adapters:
-
-| Target | Adapter | Connection |
-|---|---|---|
-| Web | `interfaces/panel/web/host.js` | Same-origin Protocol v1 WebSocket (subprotocol `aleph.protocol.v1`, frames with a 4-byte big-endian length prefix, first frame `system.hello`); without `WebSocket` or a page origin it reports `unavailable` and never connects |
-| Desktop | `desktop/nsh-shell/src/panel_host.rs` | Only the local Gateway's Desktop IPC; hosted by the native component `aleph/panel-surface` in `desktop/nsh-shell/src/panel_surface.rs` |
-
-Both adapters answer `PANEL_HOST_UNAVAILABLE` (-32090) when they have no Gateway connection. The code is produced client-side; the Gateway never returns it. Golden frame vectors are in `shared/protocol/tests/fixtures/v1_frames.json`, and the Web adapter's tests are in `interfaces/panel/web/host.test.mjs`. Host-side details are on [Panel host](./panel).
+The Gateway derives the community declarations from the admitted extension state in `src/extension/panel.rs`. A plugin record without an explicit `panel` section is a no-op; a declaration that fails the owner's trust policy, the identity rules, the namespace rule or the version rule is omitted and reported with a stable code: `panel.owner_trust_rejected`, `panel.invalid_plugin_id`, `panel.reserved_namespace`, `panel.missing_version`.
 
 ## Protocol contract
 
@@ -346,9 +270,12 @@ Defined in `shared/protocol/src/panel.rs`:
 |---|---|---|
 | `PANEL_UI_API_MAJOR` | `1` | Panel UI API major version; a descriptor's `api_major` must equal it |
 | `PANEL_UI_CAPABILITY_SNAPSHOT_METHOD` | `"panel.capabilities.snapshot"` | Read-only RPC returning the canonical capability snapshot |
+| `PANEL_MODULE_CHUNK_METHOD` | `"panel.module.get"` | Serves one chunk of a community module's bytes |
 | `PANEL_PROJECT_SELECT_METHOD` | `"panel.project.select"` | Sets the authenticated device's server-owned project selection |
 | `PANEL_PROJECT_GENERATION_HEADER` | `"x-aleph-panel-project-generation"` | Response metadata for host fencing; never accepted as request authorization |
 | `PANEL_HOST_UNAVAILABLE` | `-32090` | Error code a host adapter answers when it has no Gateway connection |
+| `PANEL_MODULE_CHUNK_BYTES` | `48 * 1024` | Maximum bytes in one `panel.module.get` chunk |
+| `PANEL_MODULE_MAX_BYTES` | `4 * 1024 * 1024` | Maximum bytes a community module may have in total |
 
 Main types:
 
@@ -365,6 +292,8 @@ Main types:
 
 Both Gateway v1 entry points use the same [Protocol v1 method list](../gateway/protocol-v1). The snapshot handler is in `src/gateway/handlers/panel_capabilities.rs`.
 
+The declaration above is the panel protocol type from `shared/protocol/src/panel.rs`. It is a presentation projection, not the runtime capability model — the runtime capability contract lives in `src/capability/`, and the Panel renders only what the Gateway publishes.
+
 ### Descriptor validation
 
 The protocol's validation functions (`shared/protocol/src/panel.rs`) are shared by the registry and the projection:
@@ -380,17 +309,18 @@ The protocol's validation functions (`shared/protocol/src/panel.rs`) are shared 
 panel.capabilities.snapshot (Gateway)
         |
         v
-PanelDiscoveryState          discovery.rs   epoch / request generation / revision fences
-        |  PanelUiCapabilitySnapshot
-        v
 PanelProjection              projection.rs  validates each declaration; whole snapshot accepted or rejected
         |
         v
 TabRegistry                  registry.rs    rows() every status row / ordered() mountable
         |
-        +--> Leptos: PanelShell -> PanelLoader -> DOM modules (describe + mount)
+        v
+PanelModel.view()            interfaces/panel/src/lib.rs   -> { revision, tabs, slots, layout, stored, repair, projectionError }
         |
-        +--> TSX:    PanelModel.view() -> Shell.tsx -> built-in TSX modules
+        v
+Shell.tsx                    interfaces/panel/shell/        -> built-in TSX modules
+                                               |
+                                               +--> CommunityModule.tsx -> panel.module.get -> isolated web view
 
 Stored layout (aleph.panel.layout.v1:<endpoint>[:<subject>])
         |
@@ -401,45 +331,34 @@ restore(raw, &TabRegistry)   layout.rs      -> RestoredLayout { layout, slots, r
 LayoutSlot::Live (mountable)  /  LayoutSlot::Unavailable (placeholder, never executed)
 ```
 
-On the layout side, only the TSX renderer is wired in today (`interfaces/panel/src/lib.rs`).
-
 ## Build and test entry points
 
-The Aleph repository's `justfile` has a set of recipes for each renderer:
+The Aleph repository's `justfile` has the recipes for the Panel:
 
 | Recipe | Purpose |
 |---|---|
-| `just wasm` | Builds the Leptos WASM Panel into `interfaces/webchat/dist/` |
-| `just wasm-modular` | Builds the Leptos output with the modular Panel enabled into a separate staging directory; the default release output is unchanged |
-| `just check-dist` | Verifies the committed Leptos dist is a matched js + wasm pair |
 | `just panel-tsx-test` | `nsh test` + `nsh check` + `node --test interfaces/panel/web/host.test.mjs` |
-| `just panel-tsx-web` | Packages the TSX Panel's web build |
-| `just panel-tsx-bundle` | Builds the TSX bundle embedded by the desktop host; a `tsx-panel` build without the bundle fails in `desktop/nsh-shell/build.rs` and points to this recipe |
-| `shell-tsx-dev` (argument `socket`) | Builds the bundle first, then starts the desktop host with `ALEPH_SHELL_PANEL=tsx`, `ALEPH_SHELL_PANEL_IPC=<socket>` and the `tsx-panel` feature |
+| `just panel-tsx-web` | Packages the Panel's web build |
+| `just panel-tsx-bundle` | Builds the bundle embedded by the desktop host; a `tsx-panel` build without the bundle fails in `desktop/nsh-shell/build.rs` and points to this recipe |
+| `just shell-tsx-dev` | Builds the bundle first, then starts the desktop host against a local Gateway socket |
 
-## Planned
+The Panel's Rust code is compiled as part of the `aleph-panel-ui` crate; its TypeScript is checked and tested by the `nsh` toolchain.
 
-The items below are not implemented. Do not read them as current state.
+## Known limits
 
-> **Status: planned** — Blueprint: `docs/superpowers/specs/2026-11-23-nsh-panel-s2-customizable-shell-design.md` (design document, approved 2026-11-23). Phases beyond S2: chat, send and cancel (S3), snapshot + replay (S4), page-by-page migration of Leptos pages (S5), and switching the default renderer plus a release pipeline (Phase 11 gates). Today the default is still the Leptos renderer (`interfaces/webchat/`), and the TSX renderer is opt-in (`tsx-panel` in `desktop/nsh-shell/Cargo.toml`). The staged migration that eventually replaces it is specified in `docs/superpowers/specs/2026-11-28-nsh-panel-full-migration-design.md`; the cutover itself is in `docs/superpowers/plans/2026-11-30-nsh-panel-s6-cutover.md`, which has not started.
+- A tab whose descriptor is not one of the shell's own modules has no renderer. `renderer` in the view model reports `tsx` for the modules the shell draws and `dom` for everything else, and the shell shows the latter as unavailable.
+- The community module path is limited to DOM modules shipped by the plugin, mounted inside an isolated web view. It is not a general plugin UI distribution channel: there is no dynamic UI package registry and no rollback path for one.
+- `shared/ui_logic/src/panel/discovery.rs` is not used by the production renderer.
 
-> **Status: planned** — Blueprint: ADR-003 (Hybrid plugin UI) and ADR-009 (distribution, caching and rollback of dynamic UI packages) in `docs/research/NSH_ADR-001~009.md`. Today community plugin tabs can only be loaded through the Leptos-side DOM module ABI (`interfaces/webchat/src/panel/loader.rs`) and show as unavailable on the TSX side (`interfaces/panel/src/lib.rs`); there is no distribution or rollback path.
+## History: the Leptos Panel
 
-> **Status: planned** — Blueprint: ADR-005 in `docs/research/NSH_ADR-001~009.md`: restricted TSX UI generated by agents (Generated UI), running in an isolated container under a restricted runtime; the S2 design explicitly lists Generated UI as out of scope. Today the TSX renderer renders only its own built-in modules (`SHELL_MODULES` in `interfaces/panel/src/lib.rs`) and executes no externally supplied TSX.
+Before commit `f9b5b0ce5` (2026-12-02) the Panel was a Rust and Leptos application compiled to WebAssembly, and this page described that world: a `PanelShell` driving a `PanelLoader`, a `PanelHostState` holding the registry, a browser module ABI with `describe` and `mount`, a `PanelSdkError` with `Denied`, `InvalidMethod`, `InvalidNavigation` and `Disposed`, and load failures named `ImportFailed`, `AssetFetchFailed`, `InvalidAssetIntegrity`, `IntegrityMismatch`, `InvalidDescriptor`, `UnsupportedApiMajor`, `MountFailed`, `UnmountFailed` and `Cancelled`.
 
-## History: the single Leptos Panel description
-
-The first version of this page described the Panel as "a Rust + Leptos single-page app in `interfaces/webchat/`", placed the registry, projection, discovery and snapshot sources under `interfaces/webchat/src/panel/`, and recorded `panel-modular = []` as an empty feature.
-
-That description matched the code before commit `2f541e81a` (2026-11-23):
-
-- The four model files `discovery.rs`, `projection.rs`, `registry.rs` and `source.rs` moved as a whole to `shared/ui_logic/src/panel/`, and the Leptos side now depends on `shared-ui-logic`.
-- `panel-modular` now enables `shared-ui-logic/panel` and is no longer an empty feature (`interfaces/webchat/Cargo.toml`).
-- "A single shared TSX source as the target shape" used to be marked planned as a whole. The shared TSX shell, with Desktop and Web rendering the same source, has since landed in `interfaces/panel/`; the remainder is listed under "Planned" above.
+Commit `f9b5b0ce5` removed that tree and its delivery chain in one step. The model layer had already moved to `shared/ui_logic/src/panel/` in `2f541e81a` (2026-11-23), so what survived was the model; the Leptos renderer, the DOM module ABI and the WASM build were replaced by the NSH application in `interfaces/panel/`.
 
 ## Related pages
 
-- [Panel host](./panel): the host's side, covering builds, embedding in the Gateway, the desktop `aleph/panel-surface`, and host channels.
+- [Panel host](./panel): the host's side, covering builds, the native surface, and host channels.
 - [Plugin UI](./plugin-ui): the external plugin UI contract, covering plugin tabs, trust levels and host authorization.
-- [WebChat](../interfaces/webchat): how the Panel appears to users as a whole.
+- [Panel](../interfaces/panel): the Panel as a product, in both hosts.
 - [Desktop hosts overview](./overview): how the NSH host process and the Gateway divide the work.

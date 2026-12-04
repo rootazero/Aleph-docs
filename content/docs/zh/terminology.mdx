@@ -7,7 +7,7 @@ description: "Aleph 概念的标准化术语和翻译"
 
 本页为 Aleph 概念建立规范名称，以确保文档、代码和 UI 之间的一致性。
 
-> **面板顶层模式**（top-level modes）：桌面面板顶部切换器共有八项，按导航顺序排列——Chat (`/chat`)、Dashboard (`/dashboard`)、Memory (`/memory`)、Agents (`/agents`)、Teams (`/teams`)、Projects (`/projects`)、Terminal (`/terminal`)、Settings (`/settings`)。Extensions (`/extensions`) 也是面板模式，但**不在**顶部切换器里——它的入口在 Chat 侧栏的高级功能区。Settings 把 MCP / Plugins / Skills / ACP 归入 **Extensions（扩展）** 组，把 Browser / Policies / Security / Execution / Workspaces 归入 **Advanced（高级）** 组；ClawHub 设置标签页已移除。
+> **面板导航**（Panel navigation）：Panel 没有固定的顶部切换器。它的标签页就是 Gateway 在 `panel.capabilities.snapshot` 中声明的内容——四个内置 shell 模块（Overview、Sessions、Chat、Capabilities）加上投影出来的标签页（Agents、Teams、Projects、Voice、Terminal、Memory Nebula）——顺序来自恢复出来的布局（`shared/ui_logic/src/panel/layout.rs`）。Web 宿主能识别的路由有 `#/chat`、`#/chat/history`、`#/agents`、`#/teams`、`#/projects`、`#/terminal`、`#/memory`、`#/dashboard/` 下的各个分区（overview、runtimes、cron、tasks、subagents、heartbeat、trace、logs、usage）、`#/extensions`、`#/settings/<section>`，以及社区模块的 `#/panel/<plugin>/<tab>`。
 
 ## 核心概念
 
@@ -56,7 +56,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | **Memory Hub** | 记忆中心 | 在单一切换中同时承载图谱视图与表格视图的统一记忆面板 (`/memory`)；节点身份 == 笔记路径 |
 | **Graph View** | 图谱视图 | 记忆笔记的放射状节点-连线画布（原 `/memory` 画布） |
 | **Table View** | 表格视图 | 记忆笔记的分面列表（原 `/dashboard/memory` 库） |
-| **Card View** | 卡片视图 | 笔记的卡片列表与批量操作栏（Vault 面板重构后的列表形态） |
+| **Card View** | 卡片视图 | 笔记的卡片列表与批量操作栏（Panel 记忆库中列表的形态） |
 | **Deep Link** | 深链 | 从卡片或证据链直接定位到对应笔记的页内锚点 |
 | **Evidence Chain** | 证据链 | 引用本笔记的其他笔记序列；面板抽屉中呈现 |
 | **Cross-Agent Selection** | 跨代理选择 | 跨多个代理视图的记忆选择操作，需走原子一致性 |
@@ -120,10 +120,10 @@ description: "Aleph 概念的标准化术语和翻译"
 
 | English | 中文 | 定义 |
 |---------|---------|------------|
-| **NSH** | NSH | Aleph 桌面端的目标形态：原生桌面宿主 crate `aleph-nsh-shell`（`desktop/nsh-shell/`），基于 nsh 0.7.2（`nsh-core` / `nsh-base` / `nsh-engine` 锁定 `=0.7.2`） |
+| **NSH** | NSH | Aleph 桌面端的目标形态：原生桌面宿主 crate `aleph-nsh-shell`（`desktop/nsh-shell/`），基于 nsh 0.8.0（`nsh-core` / `nsh-base` / `nsh-engine` 锁定 `=0.8.0`） |
 | **Desktop Host** | 桌面宿主 | 薄原生壳：只提供窗口容器、托盘、全局热键、通知、凭据存取、登录项状态读取等系统级集成；**不持有任何聊天或会话投影**（`desktop/nsh-shell/src/shell_host.rs`） |
-| **Panel** | 面板 | 业务界面的唯一真值源：Rust + Leptos/WASM，代码在 `interfaces/webchat/`；NSH 托管的就是这一个 Panel，不是第二套业务 UI |
-| **Panel Runtime** | 面板运行时 | Panel 内部的模块化运行时：`TabRegistry`（`shared/ui_logic/src/panel/registry.rs`）、`PanelProjection`（`shared/ui_logic/src/panel/projection.rs`）、`PanelLoader`（`interfaces/webchat/src/panel/loader.rs`）、`PanelSdk`（`interfaces/webchat/src/panel/sdk.rs`）；`panel-modular` 是 opt-in feature |
+| **Panel** | 面板 | 业务界面的唯一真值源：一个 TSX 应用，代码在 `interfaces/panel/`，通过 `aleph-panel-ui` crate 绑定到原生 shell；NSH 托管的就是这一个 Panel，不是第二套业务 UI |
+| **Panel Runtime** | 面板运行时 | Panel 内部的模块化运行时：`TabRegistry`（`shared/ui_logic/src/panel/registry.rs`）、`PanelProjection`（`shared/ui_logic/src/panel/projection.rs`）、`PanelModel`（`interfaces/panel/src/lib.rs`）、`PanelSdk`（`interfaces/panel/shell/sdk.ts`）；Panel 以名为 `aleph/panel` 的 NSH 原生模块发布 |
 | **embedded-core** | 本机服务启动 | NSH 默认构建特性，可接入兼容的本机 Gateway，或在回环端口明确拒绝连接后启动随包提供的 `aleph-server`。 |
 | **aleph:// deep link** | aleph:// 深链 | NSH 注册的 URL scheme；当前只识别精确的 `aleph://open`（打开 Chat），其余 `aleph://` URL 被忽略 |
 
@@ -244,17 +244,10 @@ description: "Aleph 概念的标准化术语和翻译"
 | **Atomic Put-if-Absent** | 原子首发 | `StrategyStore` 的 fire-once 机制（防 race） |
 | **Run Mode Pin** | 运行模式钉 | 团队运行逐轮盖戳 `TEAM_RUN_MODE`（`src/teams/run_mode.rs`），固定为 Work，不继承用户会话模式 |
 | **Loop Auditor** | 循环审计员 | 内置受保护智能体；审计 / 监督模板默认走独立上下文证据 |
-| **`loadable`** | 可加载容器 | `data.rs` + `loader.rs`——所有 fetch 路由走它；failed fetch 不可表示为空 |
-| **Vault Card View** | Vault 卡片视图 | `cards.rs`——三态 shell（Loading / Empty / Content） |
 | **Evidence Chain** | 证据链 | `notes_citing`——把反链渲染到 drawer |
-| **Provenance** | 来源三元组 | writer / timestamp / source event（`provenance.rs`） |
 | **`notes_sources` / `notes_provenance`** | 笔记溯源表 | 26.7.22+ 新增；图缓存与 insights 的基础 |
 | **Louvain** | Louvain 社区检测 | 手写实现（无外部 crate，R3 合规） |
 | **4-signal Recall** | 四信号召回 | 节点相关性 + Leiden 精炼 + wikilink 骨架 + 共召回 |
-| **Phone / Tablet Platform** | 手机 / 平板平台 | `interfaces/webchat/src/platform/{phone,tablet}/`——`phone` 8 个子模块；`tablet` 当前主要为骨架 |
-| **UnifiedSaveBar** | 统一保存条 | `interfaces/webchat/src/platform/wide/views/settings/`——所有设置页的统一保存模式 |
-| **Phase 3 / Phase 4 Settings** | 第三 / 四阶段设置 | SearchRegistry UI + PII 迁移 + Provider Presets Swift UI |
-| **`behavior.input_mode`** | 输入行为模式 | `cut` / `copy` / `halo` 三选一（CGEventTap hotkey + clipboard context） |
 
 ## 命名约定
 
@@ -311,7 +304,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | `WorktreeHandle` | Owned Worktree |
 | `TabRegistry` | Panel Registry |
 | `PanelProjection` | Panel Projection |
-| `PanelLoader` | Panel Loader |
+| `PanelModel` | Panel Model |
 | `PanelSdk` | Panel SDK |
 | `src/builtin_tools/bash_exec.rs` | 内置工具 `bash` |
 | `src/builtin_tools/process_registry.rs` | 进程登记簿 / 后台作业 |
@@ -319,7 +312,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | `src/builtin_tools/process_journal.rs` | 进程流水 |
 | `src/sandbox/live_tail.rs` | 实时尾随 |
 
-## 已弃用术语（请勿使用）
+## 已废弃术语（请勿使用）
 
 | 旧术语 | 替代 | 原因 |
 |----------|-------------|--------|
@@ -349,6 +342,11 @@ description: "Aleph 概念的标准化术语和翻译"
 | `max_iterations` 之外硬停 | 仅 `max_iterations` + 工具循环验证器 | R10 禁止循环内确定性完成判断 |
 | Ephemeral session (former model) / 双层 session | `SessionEventRecord` + TurnId | SessionEvent 体系 |
 | `bash_exec` | `bash` | 这只是模块文件名 `src/builtin_tools/bash_exec.rs`；注册的工具名是 `bash`，文档里不该出现 `bash_exec` |
+| `loadable` / Vault Card View / `provenance.rs` | `PanelModel` 与记忆列表模块 | Leptos 时代的记忆视图随旧 Panel 在 2026-12-02 移除；Panel 现在通过 `memory.listFacts` 与 `memory.search` 读取记忆 |
+| Phone / Tablet Platform | （已移除） | Panel 不再有独立的移动端布局目录 |
+| UnifiedSaveBar | Panel 偏好（`interfaces/panel/shell/prefs.ts`） | 外观偏好存放在 `aleph.panel.prefs.v1` 下；没有统一保存条 |
+| Phase 3 / Phase 4 Settings | （已移除） | Swift UI 设置界面已不存在；搜索配置在 `src/gateway/handlers/search_config/` |
+| `behavior.input_mode` | （已移除） | cut / copy / halo 三种热键模式随桌面热键重构一起移除 |
 
 ## 另请参阅
 

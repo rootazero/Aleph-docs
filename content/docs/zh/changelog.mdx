@@ -1,19 +1,41 @@
 ---
 title: "更新日志"
-description: "Aleph 的发布历史、里程碑和重要变更（截至 2026-11-28）"
+description: "Aleph 的发布历史、里程碑和重要变更（截至 2026-12-02）"
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
 # 更新日志
 
-Aleph 遵循 CalVer（`26.7.21` 这种格式）。每个月发布若干次，版本号与 `VERSION` 文件和 `alephcore` crate 一致。破坏性变更会在 release notes 中显著标记，但 1.0 之前 API 与架构仍可能演进。本页覆盖至 2026-11-28。
+Aleph 遵循 CalVer（`26.7.21` 这种格式）。每个月发布若干次，版本号与 `VERSION` 文件和 `alephcore` crate 一致。破坏性变更会在 release notes 中显著标记，但 1.0 之前 API 与架构仍可能演进。本页覆盖至 2026-12-02。
 
-`VERSION` 在 2026-09-25 之后仍是 `26.9.1`——下面 2026-09-26 到 2026-11-28 的条目记录的是 `main` 分支上**已合入但尚未发版**的变更。
+`VERSION` 在 2026-09-25 之后仍是 `26.9.1`——下面 2026-09-26 到 2026-12-02 的条目记录的是 `main` 分支上**已合入但尚未发版**的变更。
 
 <Callout type="info">
   本页是从 Aleph 主仓库 `CHANGELOG.md` 与 git 历史派生的**文档视角**摘要：突出**用户可见**的变化（特性、CLI/RPC、配置、安全），并省略纯内部重构细节。完整记录请参阅 [Aleph `CHANGELOG.md`](https://github.com/rootazero/Aleph/blob/main/CHANGELOG.md)。
 </Callout>
+
+---
+
+## 2026-12-02 — Panel 变成 NSH 应用，运行时子系统变成 provider crate
+
+Leptos Panel 已经退场：产品界面现在是托管在 NSH 上的 TypeScript 应用。同一轮里，多数运行时子系统从 Core 拆出，各自成为独立的 provider crate。
+
+### 新增
+
+- **NSH Panel**（`interfaces/panel/`）——产品界面是 TypeScript + React 应用，绑定一层很薄的 Rust crate（`aleph-panel-ui`），以原生 NSH surface 形式托管。桌面应用与 Gateway 提供的 Web 应用跑的是同一份代码。见 [Panel](./interfaces/panel)。
+- **运行时子系统的 provider crate**（`crates/`）——浏览器执行、沙箱、语音、MCP、技能、子代理、终端、webhook、飞书、A2A 与图谱各自搬进一个 `crates/aleph-*-provider` crate，拥有自己的进程与 IPC 契约。Core 保留能力契约，实现改由别处托管。见 [能力 Provider](./capabilities/providers)。
+- **社区插件标签**（`8464585bf`）——插件可以交付一个受限 DOM 模块，Panel 把它挂进隔离的 WebView，Gateway 在 `/tabs/` 下提供它。见 [插件 UI](./desktop-hosts/plugin-ui)。
+- **会话唤醒成为一等能力**（`333775e3f`、`6b20330fd`）——持久唤醒走 Gateway 能力，Panel 也补上了与定时任务编辑器并列的唤醒编辑器。
+
+### 已废弃
+
+- **Leptos Panel**（`f9b5b0ce5`）——旧的 panel 目录树与 Gateway 的 `control_plane` 模块已被删除。Panel 侧的 Rust 符号（`PanelHostState`、`PanelLoader` 以及 `PanelLoadError` 一族）不复存在。
+- **NSH 0.7.2**——桌面宿主与 Panel 现在锁定 NSH 0.8.0。
+
+### 变更
+
+- **Gateway 的服务骨架**——`control_plane` 被 `src/gateway/server/` 与 `src/gateway/provider_process/` 取代，桌面端点也改由 `run_with_desktop_ipc_ready` 启动。
 
 ---
 
@@ -97,7 +119,7 @@ Aleph 遵循 CalVer（`26.7.21` 这种格式）。每个月发布若干次，版
 
 ### 新增
 
-- **Panel 双渲染器 + 共享 UI 逻辑层**（`shared/ui_logic/src/panel/`）——同一份面板逻辑产出三份资产：Leptos WASM（`interfaces/webchat/dist/`，经 `src/gateway/control_plane/assets.rs` 的 `rust_embed` 打包）、TSX Web 包（interfaces/panel/out-web/，经 `[gateway].panel_web_dir` 挂在 `/v1/panel/`）、TSX bundle（interfaces/panel/out-bundle/，经 `desktop/nsh-shell/build.rs` 的 `include_str!` 嵌入宿主）。
+- **Panel 双渲染器 + 共享 UI 逻辑层**（`shared/ui_logic/src/panel/`）——同一份面板逻辑产出三份资产：Leptos WASM（已于 2026-12-02 移除；此前经 `src/gateway/server/panel_asset_route.rs` 的 `rust_embed` 打包）、TSX Web 包（interfaces/panel/out-web/，经 `[gateway].panel_web_dir` 挂在 `/v1/panel/`）、TSX bundle（interfaces/panel/out-bundle/，经 `desktop/nsh-shell/build.rs` 的 `include_str!` 嵌入宿主）。
 - **TSX 共享 shell**（`interfaces/panel/`）——布局、SDK 代际与 web 宿主；面板布局改为可持久化的稳定 ID。
 - **协议 v1 方法集**（`src/gateway/`）——`health` / `sessions.list` / `panel.capabilities.snapshot` 三个方法，附带 `panel_routes` 与 CSP；Gateway 在 TLS 路由器上挂载原生 TSX Web 的 v1 ingress。
 - **`system.hello` 的 per-user subject**（`src/gateway/`）——握手响应带一个按用户派生的 `subject`：HMAC-SHA256、域分隔 `aleph.panel.subject.v1\0`、取前 16 字节 hex。它**不是**身份凭据，只用于把同一用户的多个连接关联起来。
@@ -166,7 +188,7 @@ Aleph 遵循 CalVer（`26.7.21` 这种格式）。每个月发布若干次，版
 ### 新增
 
 - **面板标签能力契约与 SDK 边界**（`shared/ui_logic/src/panel/`、`shared/protocol/`）——确定性标签注册表、标签 SDK 生命周期边界、特性门控的动态标签加载器。
-- **终端进入面板**（`shared/ui_logic/src/panel/`、`interfaces/webchat/tabs/terminal/`）——终端连接与 topic 生命周期、动态终端导航、独立终端 WASM 标签、模块化终端构建流水线。
+- **终端进入面板**（独立终端 WASM 标签已于 2026-12-02 移除；标签注册表本身在 `shared/ui_logic/src/panel/`）——终端连接与 topic 生命周期、动态终端导航、独立终端 WASM 标签、模块化终端构建流水线。
 
 ### 变更
 
@@ -271,9 +293,9 @@ Aleph 遵循 CalVer（`26.7.21` 这种格式）。每个月发布若干次，版
 
 ### 修复
 
-- **Panel**（`interfaces/webchat/src/`）：语音按钮状态机不再幽灵化 "finish" 转换或泄漏长按计时器；IME 组合窗口阻止 Enter 在中文候选期发送；附件 `<For>` key 换成稳定哈希；团队聊天附件拒绝保留托盘；`ApprovalCard` 与 `ask.rs` 补回归测试；重连在下一个 `connection_epoch` 重试；事件字符串分发加静态覆盖守卫。
+- **Panel**（`interfaces/panel/src/`）：语音按钮状态机不再幽灵化 "finish" 转换或泄漏长按计时器；IME 组合窗口阻止 Enter 在中文候选期发送；附件 `<For>` key 换成稳定哈希；团队聊天附件拒绝保留托盘；`ApprovalCard` 与 `ask.rs` 补回归测试；重连在下一个 `connection_epoch` 重试；事件字符串分发加静态覆盖守卫。
 - **TUI**（`interfaces/tui/`）：运行时代理订阅在重连失败重试；`SessionKnobs` 暴露第五字段 `model_pin`；`VERSION` 测试用 `CARGO_MANIFEST_DIR`；`halt_notice` 回退到 `en`；composer 加滚动指示器与已发送历史边界。
-- **Shared / wire**：用户气泡在 Panel 与 TUI 上以 chip 渲染已发送附件（`AttachmentMeta` / `TuiAttachment`，经 `push_user_message_with_attachments`）；`ReasoningBlock` 与 `UncertaintySignal` 流事件在 Panel 端到端消费。
+- **Shared / wire**：用户气泡在 Panel 与 TUI 上以 chip 渲染已发送附件（Panel 侧的 `AttachmentMeta` 与 `push_user_message_with_attachments` 已移除（2026-12-02），`TuiAttachment` 仍在）；`ReasoningBlock` 与 `UncertaintySignal` 流事件在 Panel 端到端消费。
 
 ---
 
@@ -314,11 +336,11 @@ Aleph 遵循 CalVer（`26.7.21` 这种格式）。每个月发布若干次，版
 - **提示词中的房间 roster 层**——模型被告知房间里还有谁；委托子代理继承父级 `<room_context>`。
 - **等待阶段作为独立 wire 表示**（`src/gateway/event_emitter/types.rs`、`src/gateway/busy_queue/`）——`StreamEvent::RunQueued` + 协议孪生；`TicketGuard::ahead` 报告 lane 位置；busy-input 队列 crash-durable。
 - **`CapabilitySlot`**（`src/gateway/security/store/slot.rs`）——`install(v)` 写值 + 盖章一次动作；conditional install 的 else 臂必须 `decline(...)`；`core/capability-wiring` 报告三态（未启动 / 完整 / 有洞）。
-- **流式渲染只渲染变化部分**——Panel `TypewriterRenderer`（`interfaces/webchat/src/state/typewriter.rs`）挂载一次、分稳定区与 tail 区；TUI 窗口化渲染 + 每条消息渲染行缓存 + 无变化 tick 不 `terminal.draw()`。
+- **流式渲染只渲染变化部分**——Panel `createLiveTextReveal` 渲染器（`interfaces/panel/modules/chat/liveTextReveal.ts`）挂载一次、分稳定区与 tail 区；TUI 窗口化渲染 + 每条消息渲染行缓存 + 无变化 tick 不 `terminal.draw()`。
 - **重连对账而非重置**——TUI 加入进行中的 run、渲染 peer 消息、回填 turn age；Panel 在根部修复重连。
 - **协议拥有双方分类的 receipt code**——Panel 读服务端 `error_code` 而非匹配消息关键字。
 - **`note_manage` 可按地址读单条笔记**——检索不再只返回截断到 4k 的排序摘录。
-- **Markdown 流式安全**（`interfaces/webchat/src/components/markdown.rs`）——CommonMark 栅检测与引用链接定义边界。
+- **Markdown 流式安全**（`interfaces/panel/modules/chat/MessageBody.tsx`）——CommonMark 栅检测与引用链接定义边界。
 - **完整桌面应用跨重启保留远端目标**——探测 `/ready` 而非裸 TCP connect。
 
 ### 修复

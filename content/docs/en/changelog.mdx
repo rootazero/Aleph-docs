@@ -1,19 +1,41 @@
 ---
 title: "Changelog"
-description: "Release history, milestones, and notable changes in Aleph (through 2026-11-28)"
+description: "Release history, milestones, and notable changes in Aleph (through 2026-12-02)"
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
 # Changelog
 
-Aleph follows CalVer (e.g. `26.7.21`). Releases ship multiple times per month; the version is kept in lock-step with the `VERSION` file and the `alephcore` crate. Breaking changes are flagged prominently in the release notes, but the API and architecture may evolve until 1.0. This page covers through 2026-11-28.
+Aleph follows CalVer (e.g. `26.7.21`). Releases ship multiple times per month; the version is kept in lock-step with the `VERSION` file and the `alephcore` crate. Breaking changes are flagged prominently in the release notes, but the API and architecture may evolve until 1.0. This page covers through 2026-12-02.
 
-`VERSION` is still `26.9.1` after 2026-09-25 — the entries from 2026-09-26 to 2026-11-28 below record changes that are **merged on `main` but not yet released**.
+`VERSION` is still `26.9.1` after 2026-09-25 — the entries from 2026-09-26 to 2026-12-02 below record changes that are **merged on `main` but not yet released**.
 
 <Callout type="info">
   This page is a **documentation-focused** summary derived from Aleph's main repository `CHANGELOG.md` and git history — it surfaces **user-visible** changes (features, CLI/RPC, config, security) and omits pure-internal refactor details. For the full record, see the [Aleph `CHANGELOG.md`](https://github.com/rootazero/Aleph/blob/main/CHANGELOG.md).
 </Callout>
+
+---
+
+## 2026-12-02 — The Panel becomes an NSH application, and the subsystems become providers
+
+The Leptos Panel is gone: the product UI is now a TypeScript application hosted by NSH. In the same round, most runtime subsystems moved out of Core into their own provider crates.
+
+### Added
+
+- **The NSH Panel** (`interfaces/panel/`) — the product UI is a TypeScript and React application bound to a thin Rust crate (`aleph-panel-ui`), hosted as a native NSH surface. The desktop app and the Gateway-served web app run the same code. See [Panel](./interfaces/panel).
+- **Provider crates for the runtime subsystems** (`crates/`) — browser execution, sandboxing, voice, MCP, skills, subagents, terminals, webhooks, Feishu, A2A and graph work each moved into a `crates/aleph-*-provider` crate with its own process and an IPC contract. Core keeps the capability contract; the implementation is now supervised elsewhere. See [Capability Providers](./capabilities/providers).
+- **Community plugin tabs** (`8464585bf`) — a plugin can ship a scoped DOM module; the Panel mounts it in an isolated WebView and the Gateway serves it under `/tabs/`. See [Plugin UI](./desktop-hosts/plugin-ui).
+- **Session wakeups as a capability** (`333775e3f`, `6b20330fd`) — durable wakeups route through Gateway capabilities, and the Panel gained editors for them next to the scheduled-job editors.
+
+### Removed
+
+- **The Leptos Panel** (`f9b5b0ce5`) — the old panel tree and the Gateway's `control_plane` module were deleted. The Panel's Rust-side symbols (`PanelHostState`, `PanelLoader`, and the `PanelLoadError` family) no longer exist.
+- **NSH 0.7.2** — the desktop host and the Panel now pin NSH 0.8.0.
+
+### Changed
+
+- **The Gateway's service skeleton** — `control_plane` was replaced by `src/gateway/server/` plus `src/gateway/provider_process/`, and the desktop endpoint now starts through `run_with_desktop_ipc_ready`.
 
 ---
 
@@ -97,7 +119,7 @@ The desktop shape and the wire protocol changed in the same round: the Panel spl
 
 ### Added
 
-- **Dual Panel renderers over a shared UI logic layer** (`shared/ui_logic/src/panel/`) — one panel implementation now produces three artifacts: the Leptos WASM bundle (`interfaces/webchat/dist/`, embedded via `rust_embed` in `src/gateway/control_plane/assets.rs`), the TSX web package (interfaces/panel/out-web/, mounted at `/v1/panel/` via `[gateway].panel_web_dir`), and the TSX bundle (interfaces/panel/out-bundle/, embedded into the host via `include_str!` in `desktop/nsh-shell/build.rs`).
+- **Dual Panel renderers over a shared UI logic layer** (`shared/ui_logic/src/panel/`) — one panel implementation now produces three artifacts: the Leptos WASM bundle (removed on 2026-12-02; it had been embedded via `rust_embed` in `src/gateway/server/panel_asset_route.rs`), the TSX web package (interfaces/panel/out-web/, mounted at `/v1/panel/` via `[gateway].panel_web_dir`), and the TSX bundle (interfaces/panel/out-bundle/, embedded into the host via `include_str!` in `desktop/nsh-shell/build.rs`).
 - **A shared TSX shell** (`interfaces/panel/`) — layout, SDK generations, and the web host; panel layouts become persistable under stable IDs.
 - **The v1 method set** (`src/gateway/`) — three methods: `health` / `sessions.list` / `panel.capabilities.snapshot`, plus `panel_routes` and a CSP; the Gateway mounts the native TSX web v1 ingress on its TLS router.
 - **A per-user subject in `system.hello`** (`src/gateway/`) — the handshake response carries a per-user derived `subject`: HMAC-SHA256, domain separator `aleph.panel.subject.v1\0`, first 16 bytes as hex. It is **not** an identity credential; it only correlates several connections belonging to the same user.
@@ -166,7 +188,7 @@ The "Everything externally composable is a Capability" line landed its Gate A/B 
 ### Added
 
 - **Panel tab capability contracts and SDK boundaries** (`shared/ui_logic/src/panel/`, `shared/protocol/`) — a deterministic tab registry, tab SDK lifecycle boundaries, and a feature-gated dynamic tab loader.
-- **The terminal arrives in the panel** (`shared/ui_logic/src/panel/`, `interfaces/webchat/tabs/terminal/`) — terminal connection and topic lifecycle, dynamic terminal navigation, a standalone terminal WASM tab, and a modular terminal build pipeline.
+- **The terminal arrives in the panel** (the WASM terminal tab was removed on 2026-12-02; the tab registry itself lives in `shared/ui_logic/src/panel/`) — terminal connection and topic lifecycle, dynamic terminal navigation, a standalone terminal WASM tab, and a modular terminal build pipeline.
 
 ### Changed
 
@@ -271,9 +293,9 @@ A one-day polish pass over the Panel and TUI surfaces that followed `[26.9.1]`: 
 
 ### Fixed
 
-- **Panel** (`interfaces/webchat/src/`): the voice-button state machine no longer ghosts the "finish" transition or leaks the long-press timer; an IME composition gate stops Enter from sending during the Chinese candidate window; the attachment `<For>` key is a stable hash; team-chat attachment rejection preserves the tray; `ApprovalCard` and `ask.rs` gain regression tests; reattach retries on the next `connection_epoch`; event string-dispatch gains a static coverage guard.
+- **Panel** (`interfaces/panel/src/`): the voice-button state machine no longer ghosts the "finish" transition or leaks the long-press timer; an IME composition gate stops Enter from sending during the Chinese candidate window; the attachment `<For>` key is a stable hash; team-chat attachment rejection preserves the tray; `ApprovalCard` and `ask.rs` gain regression tests; reattach retries on the next `connection_epoch`; event string-dispatch gains a static coverage guard.
 - **TUI** (`interfaces/tui/`): runtime-agent subscriptions retry on reconnect failure; `SessionKnobs` exposes `model_pin` as a fifth field; the `VERSION` test uses `CARGO_MANIFEST_DIR`; `halt_notice` falls back to `en`; the composer gains a scroll indicator and a sent-history boundary.
-- **Shared / wire**: the user bubble renders sent attachments as chips on both surfaces (`AttachmentMeta` / `TuiAttachment`, via `push_user_message_with_attachments`); `ReasoningBlock` and `UncertaintySignal` stream events are consumed end-to-end on the Panel.
+- **Shared / wire**: the user bubble renders sent attachments as chips on both surfaces (the Panel's `AttachmentMeta` and `push_user_message_with_attachments` were removed on 2026-12-02; `TuiAttachment` remains); `ReasoningBlock` and `UncertaintySignal` stream events are consumed end-to-end on the Panel.
 
 ---
 
@@ -314,11 +336,11 @@ Four threads and one correction: project rooms grow a full face, waiting becomes
 - **A room roster layer in the prompt** — the model is told who else is in the room, and a delegated child inherits the parent's `<room_context>`.
 - **The waiting phase as its own wire representation** (`src/gateway/event_emitter/types.rs`, `src/gateway/busy_queue/`) — `StreamEvent::RunQueued` and its protocol twin; `TicketGuard::ahead` reports lane position; the busy-input queue is crash-durable.
 - **`CapabilitySlot`** (`src/gateway/security/store/slot.rs`) — `install(v)` writes the value and stamps the outcome as one action; a conditional install's `else` arm must `decline(...)`; `core/capability-wiring` reports three states (not booted / complete / booted with holes).
-- **A streaming renderer that renders only what changed** — the Panel `TypewriterRenderer` (`interfaces/webchat/src/state/typewriter.rs`) mounts once and splits into stable and tail zones; the TUI gains windowed rendering, per-message rendered-line caching, and no `terminal.draw()` on no-op ticks.
+- **A streaming renderer that renders only what changed** — the Panel `createLiveTextReveal` renderer (`interfaces/panel/modules/chat/liveTextReveal.ts`) mounts once and splits into stable and tail zones; the TUI gains windowed rendering, per-message rendered-line caching, and no `terminal.draw()` on no-op ticks.
 - **Reconnect that reconciles instead of resetting** — the TUI joins the in-flight run; the Panel repairs reconnects at the root.
 - **The protocol owns the receipt codes** — the Panel reads the server's `error_code` instead of matching message keywords.
 - **`note_manage` can read one note by address** — retrieval no longer returns only ranked excerpts truncated to 4k.
-- **Markdown streaming safety** (`interfaces/webchat/src/components/markdown.rs`) — CommonMark fence detection and reference-link-definition boundaries.
+- **Markdown streaming safety** (`interfaces/panel/modules/chat/MessageBody.tsx`) — CommonMark fence detection and reference-link-definition boundaries.
 - **The full desktop app keeps its remote target across restarts** — probing `/ready` rather than a bare TCP connect.
 
 ### Fixed
