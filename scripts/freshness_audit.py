@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -263,16 +264,16 @@ def check_structure(content_root: Path):
             for lineno, line in enumerate(text.splitlines(), start=1):
                 for match in MDX_LINK.finditer(line):
                     raw_target = match.group(1)
-                    target = (page.parent / raw_target).resolve()
-                    # 指到文档内容根之外的链接（例如代码仓内的相对路径）不归本站管。
-                    try:
-                        target.relative_to(content_root)
-                    except ValueError:
-                        continue
-                    candidates = [target]
-                    if not target.suffix:
-                        candidates.append(target.with_suffix(".mdx"))
-                    if not any(c.exists() for c in candidates):
+                    # 相对链接按「站点路由」解析，而不是按文件系统解析：
+                    # 目录 index 折叠成目录本身，所以 ../tools 在没有 index 页时并不存在。
+                    page_parts = list(page.relative_to(lang_root).with_suffix("").parts)
+                    if page_parts and page_parts[-1] == "index":
+                        page_parts = page_parts[:-1]
+                    base = posixpath.dirname("/" + "/".join(page_parts))
+                    resolved = posixpath.normpath(posixpath.join(base, raw_target))
+                    if resolved.endswith("/index"):
+                        resolved = resolved[: -len("/index")]
+                    if resolved not in route_sets.get(lang, set()):
                         findings.append(
                             {
                                 "kind": "dead-link",
