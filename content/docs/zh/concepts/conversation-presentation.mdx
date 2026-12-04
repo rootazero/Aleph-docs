@@ -21,15 +21,25 @@ description: "一段对话是怎么被呈现的：Panel 与 TUI 背后同一个�
 - 两个只读行之间最多容忍 `MAX_GAP_TEXT`（3）条空白 assistant 文本；这些空行被吞进组所在的位置。
 - 只有一行的组会化回普通行——分组永远不会藏起单独一次调用。
 
-Panel 应用同一条规则，但按轮次来：`interfaces/panel/modules/chat/toolGroups.ts` 里的 `groupToolCalls` 以轮次 id 作为分组键，因此一个组绝不会横跨两轮。展开状态存放在组之外，所以实时列表重新分组时，已经展开的阅读器仍然保持展开。
+Panel 应用同一条规则，但不再自己实现一遍。规则只存在于共享模型层——`shared/ui_logic/src/transcript/group.rs` 里的 `group_entries`——模型把算好的分组交给 Panel：`shared/ui_logic/src/transcript/chat_panel.rs` 的 `ChatState` 持有一个 `GroupProjection`（`shared/ui_logic/src/transcript/chat_panel_groups.rs`），并在快照里发布 `visibleOrder` 与 `groups`。因为投影以轮次 id 为键，一个组绝不会横跨两轮。Panel 只负责渲染拿到的结果：`TranscriptList` 接收 `group` 与 `groupAnchor` 两个 prop，增量更新（`GroupChanges`——`groupUpsert`、`groupRemove`、`visibleSplices`）让实时列表重新分组时，已经展开的阅读器仍然保持展开。
 
-## 统一 diff 行号槽
+## 自适应 diff 行号槽
 
 `diff_rows(change, expanded)` 返回 `DiffView`，它是一个和类型：一支可绘制，一支不可用。于是「服务器隐去内容」与「这次修改确实没动任何行」不可能长得一样——调用方不可能不匹配另一支就取到行。
 
 折叠的 diff 显示 `COLLAPSED_DIFF_ROWS`（2）行；展开的最多显示 `EXPANDED_DIFF_ROWS`（400）行。词级高亮来自 `word_spans`，它对 token 串做 LCS。超出单元格预算时——`LCS_CELL_BUDGET_COLLAPSED`（200,000）或 `LCS_CELL_BUDGET_EXPANDED`（1,000,000）——它退回为纯文本 span；长度超过 `MAX_INLINE_LINE_CHARS`（700）的行则完全不做行内 span。`stats_label` 把摘要渲染成 `+12 -3`，或者渲染成「hunk 不可用」的原因。
 
 两端都从同一批带类型的行推导出行号槽：删除行显示它原来的行号，新增行与上下文行显示新的行号。于是 TUI 与 Panel 对一个 diff 逐行的样子完全一致。
+
+**布局**是第二个决定，而它由模式与实测宽度决定——从不看文件的语言，也从不看 diff 的大小。`DiffViewMode`（`shared/ui_logic/src/transcript/diff_view.rs:9`）有三个分支：`Unified` 始终产出上面那一条行号槽，`Split` 产出并排的两列，`Auto` 则在面板足够宽时选择 `Split`。阈值由 `split_at(width, auto_min, split_min)` 持有：Panel 把面板宽度除以字体系数后与 `Auto` 的 800、`Split` 的 480 比较，终端客户端把自己的正文宽度与 100 和它自己的最小值比较。面板变窄时会退回统一布局，变宽后恢复所选布局。
+
+并排形态是第二个函数 `split_diff_rows`，它把 hunk 成对排列而不是拼接起来。`ChatModel::diff_view`（`interfaces/panel/src/lib.rs:224`）在两者之间选择，并返回行、成对的 hunk 以及被隐藏的部分。
+
+这个选择是一项偏好，各客户端各自保存：Panel 写入 `diff_view_mode`（`shared/ui_logic/src/prefs/mod.rs:44`，序列化为 `diffViewMode`，默认 `Auto`），并在设置里暴露为 *Chat diff layout*；终端客户端保存在本机文件里，并提供 `/diff auto|unified|split`。配色角色同样是共享 token——`tr-diff-add`、`tr-diff-del`、`tr-diff-ctx`、`tr-diff-gutter` 以及 `tr-tool-*` 一族来自 `shared/ui_logic/src/prefs/appearance.rs`，并在 `interfaces/panel/modules/chat/transcriptTokens.d.ts` 里为 Panel 声明类型。
+
+## 折行一个长结果
+
+分组决定哪些*调用*共用一个表头；折行决定一次调用的*输出*显示多少。`shared/ui_logic/src/transcript/fold.rs` 里的 `fold` 把结果的物理行折到给定宽度——默认 `DEFAULT_COLLAPSED_ROWS`（2）行，调用方测不到宽度时用 `FALLBACK_WIDTH`（80）——`FoldPolicy::for_display_name` 为某个显示名挑选规则。今天消费它的是终端客户端；Panel 则把结果保持为可展开，而不是折成物理行。
 
 ## 阅读位置
 

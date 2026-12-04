@@ -21,15 +21,25 @@ History and the live stream enter through the same reducer, `merge_history_tool_
 - Up to `MAX_GAP_TEXT` (3) blank assistant texts between two read-only rows are tolerated; the gap is swallowed into the group's position.
 - A group of one dissolves back into a plain row — grouping never hides a single call.
 
-The Panel applies the same rule per run: `groupToolCalls` in `interfaces/panel/modules/chat/toolGroups.ts` keys the grouping by the run id, so a group can never span two runs. The expansion state lives outside the group, so regrouping a live list keeps an already open reader open.
+The Panel applies the same rule per run, but it no longer re-implements it. The rule lives once in the shared model layer — `group_entries` in `shared/ui_logic/src/transcript/group.rs` — and the model hands the Panel the grouping it derived: `ChatState` in `shared/ui_logic/src/transcript/chat_panel.rs` keeps a `GroupProjection` (`shared/ui_logic/src/transcript/chat_panel_groups.rs`) and publishes `visibleOrder` plus `groups` in its snapshot. Because the projection is keyed by the run id, a group can never span two runs. The Panel renders what it is given: `TranscriptList` takes `group` and `groupAnchor` props, and the incremental updates (`GroupChanges` — `groupUpsert`, `groupRemove`, `visibleSplices`) keep an already open reader open when a live list is regrouped.
 
-## The unified diff gutter
+## The adaptive diff gutter
 
 `diff_rows(change, expanded)` returns a `DiffView`, which is a sum type with a paintable arm and an unavailable arm. A diff the server withheld and a diff that genuinely changed nothing therefore cannot look the same: the caller cannot reach rows without matching the other arm.
 
 A collapsed diff shows `COLLAPSED_DIFF_ROWS` (2) rows; an expanded one shows up to `EXPANDED_DIFF_ROWS` (400). Word-level highlighting comes from `word_spans`, an LCS over token runs. Over the cell budget — `LCS_CELL_BUDGET_COLLAPSED` (200,000) or `LCS_CELL_BUDGET_EXPANDED` (1,000,000) — it falls back to plain spans, and a line longer than `MAX_INLINE_LINE_CHARS` (700) gets no inline spans at all. `stats_label` renders the summary as `+12 -3`, or the reason the hunks are unavailable.
 
 Both clients derive the line-number gutter from the same typed rows: a deletion shows its old line number, an addition or a context row its new one. The TUI and the Panel therefore agree on what a diff looks like line by line.
+
+The **layout** is a second decision, and it is made by mode and measured width — never by the file's language, and never by the size of the diff. `DiffViewMode` (`shared/ui_logic/src/transcript/diff_view.rs:9`) has three arms: `Unified` always produces the single gutter above, `Split` produces side-by-side columns, and `Auto` picks `Split` once the pane is wide enough. `split_at(width, auto_min, split_min)` holds those thresholds: the Panel compares the pane's width divided by its font factor against 800 for `Auto` and 480 for `Split`, and the terminal client compares its body width against 100 and its own minimum. A pane that narrows falls back to the unified gutter and restores the chosen layout when it widens again.
+
+The side-by-side form is a second function, `split_diff_rows`, which pairs hunks instead of concatenating them. `ChatModel::diff_view` (`interfaces/panel/src/lib.rs:224`) chooses between the two and returns the rows, the pairs, and how much is hidden.
+
+The choice is a preference, and each client keeps it in its own store: the Panel writes `diff_view_mode` (`shared/ui_logic/src/prefs/mod.rs:44`, serialized as `diffViewMode`, default `Auto`) and exposes it as *Chat diff layout* in its settings; the terminal client keeps a device-local file and offers `/diff auto|unified|split`. The colour roles are shared tokens too — `tr-diff-add`, `tr-diff-del`, `tr-diff-ctx`, `tr-diff-gutter` and the `tr-tool-*` set come from `shared/ui_logic/src/prefs/appearance.rs` and are typed for the Panel in `interfaces/panel/modules/chat/transcriptTokens.d.ts`.
+
+## Folding a long result
+
+Grouping decides which *calls* share one header. Folding decides how much of one call's *output* is shown. `fold` in `shared/ui_logic/src/transcript/fold.rs` wraps the physical rows of a result to a width — `DEFAULT_COLLAPSED_ROWS` (2) rows by default, `FALLBACK_WIDTH` (80) when the caller cannot measure one — and `FoldPolicy::for_display_name` picks the rules for a given display name. The terminal client is the consumer today; the Panel keeps a result expandable instead of folding it into physical rows.
 
 ## Reading position
 

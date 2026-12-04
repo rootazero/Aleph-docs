@@ -26,6 +26,18 @@ Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capabil
 
 同一时刻只有一个 surface 是活的。第二个 surface 不会加载 Panel。
 
+shell 会隐藏平台标题栏，把那条区域交给 Panel 自己。`panel_surface::title_bar` 要求一个 34 点高、样式为 `TitleBarStyle::Hidden` 的标题栏，`panel_surface::window_top` 则在其中画出一条可拖拽的条带，其左侧块与 Panel 侧边栏同宽。Panel 用 `aleph.windowTop` 宿主函数把该宽度、当前主题以及这条条带需要的三个颜色报给宿主。在 Linux 上，平台仍把最小化、最大化与关闭按钮留在隐藏标题栏的右侧。
+
+## 桌面工作台
+
+在原生桌面上，Panel 是一个工作台：左边一列常驻，右边是聊天列，在落地页与对话记录之间切换。
+
+这个切换是有条件的，不是装饰。`desktopWorkbench()`（`interfaces/panel/shell/Shell.tsx:561`）只有在平台是 macOS、Windows 或 Linux、窗口不处于紧凑宽度、且连接处于在线状态时才为真。为真时 shell 渲染工作台侧边栏，否则渲染旧的导航侧边栏。
+
+工作台侧边栏宽 230 像素（`interfaces/panel/shell/ChatSidebar.tsx`），装着智能体选择器、新建对话按钮、会话列表、连接状态，以及团队、项目与总览的入口。聊天列先落在四个起点的落地页上——搜索网页、起草一份东西、讲解代码、召回上下文（`interfaces/panel/modules/chat/ChatHero.tsx`）——选定会话后变成对话记录。
+
+输入区的控件随 surface 而变。在桌面工作台上它们排在输入框下方的一行里：斜杠命令菜单、附件、语音、项目选择器、模型选择器、会话选项、推理级别，以及发送或停止。三个会话选项——会话模式、执行档位与记忆模式——从 `config.get_tool_permissions` 读取，再用 `sessions.patch` 写回。聊天表头的桌面工具条再加上 Browser、Canvas 库与警报；在 Web 上，模型与推理选择器改为留在输入框正上方的行内位置。
+
 ## 构建 feature
 
 | Feature | 默认 | 作用 |
@@ -47,6 +59,7 @@ Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capabil
 | `aleph.connect` | 建立连接，断开后可重连。 |
 | `aleph.connection` | 读取当前连接状态。 |
 | `aleph.voice.availability` | 描述原生挂载是否存在（麦克风能不能接上），不是权限状态，也不是语音转文字的装配情况。 |
+| `aleph.windowTop` | 报出 Panel 自己那条侧边栏条带的宽度、当前主题，以及拖拽条带该用的颜色。桌面宿主会拒绝非有限值或非正数的宽度。 |
 | `aleph.artifactSaveBinding` | Panel 保存产物用的绑定。 |
 
 宿主还会向 Panel 推送事件：
