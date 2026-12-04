@@ -20,7 +20,10 @@ import argparse
 import json
 import posixpath
 import re
+import shutil
+import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -106,6 +109,52 @@ EXEMPT_FILES = {"changelog.mdx"}
 MDX_LINK = re.compile(r"\]\((\.{1,2}/[^)\s#]*)(#[^)]*)?\)")
 # 绝对站内链接。英文站不带语言前缀，中文站带 `/zh` 前缀（见 src/lib/i18n.ts）。
 ABS_LINK = re.compile(r"(?<!!)\]\((/[^)\s#]*)(#[^)]*)?\)")
+# 同页锚点：`](#fragment)`。
+SELF_LINK = re.compile(r"\]\((#[^)]*)\)")
+
+# 标题 id 必须和站点渲染出来的完全一致，所以 id 由站点自己的 remarkHeading
+# 管线算出来，而不是在这里手抄 github-slugger 的正则（见 scripts/slug_ids.mjs）。
+SLUG_HELPER = Path(__file__).resolve().parent / "slug_ids.mjs"
+
+
+def load_heading_ids(content_root: Path, docs_repo: Path):
+    """算出每个页面渲染后的标题 id。
+
+    返回 (ids, error)。ids 形如 {"en/gateway/methods/chat.mdx": ["chat", ...]}；
+    error 非空表示算不出来——此时门必须报错，不允许静默放行。
+    """
+    node = shutil.which("node")
+    if node is None:
+        return None, "找不到 node，无法复刻站点的标题 id 规则"
+    proc = subprocess.run(
+        [node, str(SLUG_HELPER), str(content_root)],
+        capture_output=True,
+        text=True,
+        cwd=str(docs_repo),
+    )
+    if proc.returncode != 0:
+        return None, f"标题 id 计算失败：{(proc.stderr or proc.stdout).strip()[:200]}"
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"标题 id 输出无法解析：{exc}"
+    failures = payload.get("failures") or []
+    if failures:
+        names = "、".join(item["page"] for item in failures[:3])
+        return None, f"这些页面无法解析标题 id：{names}"
+    return payload.get("ids", {}), None
+
+
+def build_route_index(ids: dict):
+    """(语言, 路由) -> 页面 key。目录 index 折叠成目录本身。"""
+    routes = {}
+    for key in ids:
+        lang, rel = key.split("/", 1)
+        parts = rel[:-4].split("/")
+        if parts and parts[-1] == "index":
+            parts = parts[:-1]
+        routes[(lang, "/" + "/".join(parts))] = key
+    return routes
 
 
 def collect_routes(lang_root: Path) -> set[str]:
@@ -233,13 +282,40 @@ def collect_meta_pages(lang_root: Path):
     return reachable_mdx, reachable_dirs, problems
 
 
-def check_structure(content_root: Path):
+def check_structure(content_root: Path, docs_repo: Path | None = None):
     findings = []
     route_sets = {
         lang: collect_routes(content_root / lang)
         for lang in LANGS
         if (content_root / lang).is_dir()
     }
+    docs_repo = docs_repo or content_root.parent.parent
+    heading_ids, slug_error = load_heading_ids(content_root, docs_repo)
+    route_index = build_route_index(heading_ids) if heading_ids else {}
+    if slug_error:
+        # 算不出标题 id 就不能校验锚点，这里必须报错而不是静默放行。
+        findings.append({"kind": "structure", "file": "slug", "reason": slug_error})
+
+    def check_fragment(lang: str, route: str, fragment: str, label: str, lineno: int):
+        """校验 `#fragment` 是否真的落在目标页面的某个标题上。"""
+        want = fragment[1:] if fragment.startswith("#") else fragment
+        if not want:
+            return
+        target = route_index.get((lang, route))
+        if target is None:
+            return  # 路由不存在已由 dead-link 报告
+        page_ids = heading_ids.get(target, [])
+        if want in page_ids or urllib.parse.unquote(want) in page_ids:
+            return
+        findings.append(
+            {
+                "kind": "dead-fragment",
+                "file": label,
+                "line": lineno,
+                "reason": f"锚点不存在：{fragment}（目标 {route}）",
+            }
+        )
+
     for lang in LANGS:
         lang_root = content_root / lang
         if not lang_root.is_dir():
@@ -273,15 +349,29 @@ def check_structure(content_root: Path):
                     resolved = posixpath.normpath(posixpath.join(base, raw_target))
                     if resolved.endswith("/index"):
                         resolved = resolved[: -len("/index")]
+                    label = f"{lang}/{page.relative_to(lang_root)}"
                     if resolved not in route_sets.get(lang, set()):
                         findings.append(
                             {
                                 "kind": "dead-link",
-                                "file": f"{lang}/{page.relative_to(lang_root)}",
+                                "file": label,
                                 "line": lineno,
                                 "reason": f"站内链接不可解析：{match.group(1)}",
                             }
                         )
+                    elif match.group(2):
+                        check_fragment(lang, resolved, match.group(2), label, lineno)
+                for match in SELF_LINK.finditer(line):
+                    own_parts = list(page.relative_to(lang_root).with_suffix("").parts)
+                    if own_parts and own_parts[-1] == "index":
+                        own_parts = own_parts[:-1]
+                    check_fragment(
+                        lang,
+                        "/" + "/".join(own_parts),
+                        match.group(1),
+                        f"{lang}/{page.relative_to(lang_root)}",
+                        lineno,
+                    )
                 for match in ABS_LINK.finditer(line):
                     raw_target = match.group(1)
                     if raw_target.startswith("//"):
@@ -308,15 +398,18 @@ def check_structure(content_root: Path):
                         )
                         continue
                     route = raw_target[len(prefix):] or "/"
+                    label = f"{lang}/{page.relative_to(lang_root)}"
                     if route not in route_sets.get(lang, set()):
                         findings.append(
                             {
                                 "kind": "dead-link",
-                                "file": f"{lang}/{page.relative_to(lang_root)}",
+                                "file": label,
                                 "line": lineno,
                                 "reason": f"站内绝对链接不可解析：{raw_target}",
                             }
                         )
+                    elif match.group(2):
+                        check_fragment(lang, route, match.group(2), label, lineno)
     return findings
 
 
@@ -393,7 +486,10 @@ def main() -> int:
     results = {}
     new_total = 0
     for name in selected:
-        findings = CHECKS[name](content_root)
+        if name == "structure":
+            findings = check_structure(content_root, docs_repo)
+        else:
+            findings = CHECKS[name](content_root)
         keys = [f"{f['kind']}|{f['file']}|{f['reason']}" for f in findings]
         new_keys, known_keys = split_violations(keys, baseline.get(name, []))
         if args.update_baseline:
