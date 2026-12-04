@@ -352,6 +352,7 @@ Built-in tools are compiled directly into the Aleph binary. They execute as nati
 
 | Tool | Description | Key Args |
 |------|-------------|----------|
+| `memory_runtime_status` | Report the Memory runtime state without starting it | — |
 | `remember` | Write curated memory (Add/Replace/Remove/Batch) | `content` / `old_text`+`content` / `old_text` / `operations` |
 | `memory_search` | Hybrid search (can cross workspaces) | `query`, `max_results?`, `workspace?`, `workspaces?`, `cross_workspace?`, `scope?` |
 | `memory_browse` | Browse the memory tree | `action`, `path?` |
@@ -393,6 +394,39 @@ Built-in tools are compiled directly into the Aleph binary. They execute as nati
 | `recall_events` | Replay events | -- |
 
 **Location**: `src/builtin_tools/`
+
+---
+
+## Replayable tools
+
+A tool may be replayed after a crash only when its descriptor says so, and the rule lives in the
+contract crate rather than in a heuristic.
+
+`crates/aleph-slot-api/src/descriptor.rs` defines three pieces:
+
+- `ReplayPolicy` — `Unsafe` (the default) or `Safe`. `Safe` means a recovery may replay the call
+  only when both the descriptor recorded at call time and the currently resolved descriptor allow
+  it.
+- `ImplementationContract` — the audited contract behind a `Safe` tool: an id and a version. It is
+  required, with a non-empty id and version, whenever `replay_policy` is `Safe`, and absent for
+  `Unsafe` descriptors. It is owner-supplied audit metadata, not a hash of the handler code.
+- `ReplayContractFingerprint` — binds a recorded call to that contract. Its wire form is
+  `v{version}:{64 lowercase hex}`, with `REPLAY_CONTRACT_FINGERPRINT_VERSION` at `1` and
+  `REPLAY_CONTRACT_DIGEST_LEN` at `32`.
+
+`ToolCapabilityDescriptor::from_definition` fixes `replay_policy` to `Unsafe`, and the reason is
+documented next to it: replay safety is a recovery decision that must come from explicit protocol
+metadata or a later audit — never from the tool's identity, never from `idempotent`, and never from
+an external (MCP or ACP) source.
+
+Exactly one builtin qualifies today: `memory_runtime_status`, whose contract id is
+`aleph.builtin.memory_runtime_status` version `1` and whose input must be the empty object
+(`src/builtin_tools/runtime_control.rs`).
+
+The evidence that makes a replay possible is written at admission time, and it expires on its own:
+if the implementation contract changes, the fingerprint changes, and the recorded call no longer
+matches the currently resolved descriptor. The recovery path that consumes this is described in
+[Session recovery](../concepts/session-recovery).
 
 ---
 

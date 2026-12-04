@@ -352,6 +352,7 @@ pub struct ToolOutputMetadata {
 
 | 工具 | 说明 | 关键参数 |
 |------|-------------|----------|
+| `memory_runtime_status` | 报告 Memory 运行时状态，不启动它 | — |
 | `remember` | 写入 curated 记忆（Add/Replace/Remove/Batch） | `content` / `old_text`+`content` / `old_text` / `operations` |
 | `memory_search` | 混合检索（可跨工作空间） | `query`、`max_results?`、`workspace?`、`workspaces?`、`cross_workspace?`、`scope?` |
 | `memory_browse` | 浏览记忆目录树 | `action`、`path?` |
@@ -393,6 +394,24 @@ pub struct ToolOutputMetadata {
 | `recall_events` | 回放事件 | -- |
 
 **位置**: `src/builtin_tools/`
+
+---
+
+## 可重放工具
+
+一个工具只有在它的描述符明确允许时才可能在崩溃后被重放，而这条规则住在契约 crate 里，不是一种启发式判断。
+
+`crates/aleph-slot-api/src/descriptor.rs` 定义了三样东西：
+
+- `ReplayPolicy`——`Unsafe`（默认）或 `Safe`。`Safe` 意味着只有当调用时记录的描述符与当前解析出的描述符都允许时，恢复才可以重放这次调用。
+- `ImplementationContract`——`Safe` 工具背后的审计契约：一个 id 与一个版本。当 `replay_policy` 为 `Safe` 时它必须存在且 id 与版本都非空；`Unsafe` 描述符则没有它。它是 owner 提供的审计元数据，不是 handler 代码的哈希。
+- `ReplayContractFingerprint`——把一次已记录的调用绑定到该契约。线上形式是 `v{version}:{64 位小写十六进制}`，其中 `REPLAY_CONTRACT_FINGERPRINT_VERSION` 为 `1`，`REPLAY_CONTRACT_DIGEST_LEN` 为 `32`。
+
+`ToolCapabilityDescriptor::from_definition` 把 `replay_policy` 固定为 `Unsafe`，原因就写在旁边：可重放安全性是一次恢复决策，必须来自显式的协议元数据或后续审计——绝不能来自工具身份，绝不能来自 `idempotent`，也绝不能来自外部（MCP 或 ACP）来源。
+
+今天恰好有一个内置工具符合条件：`memory_runtime_status`，它的契约 id 是 `aleph.builtin.memory_runtime_status` 版本 `1`，且入参必须是空对象（`src/builtin_tools/runtime_control.rs`）。
+
+让重放成为可能的证据在准入时写入，并且会自行过期：如果实现契约变了，指纹就变了，那次已记录的调用便不再匹配当前解析出的描述符。消费这份证据的恢复路径见[会话恢复](../concepts/session-recovery)。
 
 ---
 
