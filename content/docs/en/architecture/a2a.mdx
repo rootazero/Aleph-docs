@@ -42,7 +42,7 @@ src/a2a/
 ├── service/            # business logic / adapter layer
 │   ├── mod.rs
 │   ├── card_builder.rs        # AgentCard construction
-│   ├── card_refresh.rs        # periodic refresh + spawn_card_refresh / spawn_health_monitor / refresh_all_cards
+│   ├── card_refresh.rs        # periodic refresh + refresh_all_cards / spawn_health_monitor / health_check_pass
 │   ├── card_registry.rs       # CardRegistry: cache + lookup
 │   ├── notification.rs        # NotificationService / PushNotificationConfig
 │   └── smart_router.rs        # SmartRouter / RoutingDecision / RoutingMethod
@@ -99,7 +99,7 @@ Each trait is implemented by `adapter::client` (remote A2A agents) and `adapter:
 
 ```rust
 pub use card_builder::CardBuilder;
-pub use card_refresh::{refresh_all_cards, spawn_card_refresh, spawn_health_monitor};
+pub use card_refresh::spawn_health_monitor;
 pub use card_registry::CardRegistry;
 pub use notification::{NotificationService, PushNotificationConfig};
 pub use smart_router::{RoutingDecision, RoutingMethod, SmartRouter};
@@ -107,7 +107,7 @@ pub use smart_router::{RoutingDecision, RoutingMethod, SmartRouter};
 
 `SmartRouter::route` asks its `AgentResolver` for registered agents, filters out unreachable entries, and returns a `RoutingDecision` only for a quoted name or alias match. `A2ASubAgent::execute_delegation` selects an explicitly supplied agent by ID or name, or calls the router when no agent is supplied, then sends the task to the resolved endpoint. Commit `54e757c88` removed LLM-based matching; there is no semantic fallback.
 
-`spawn_card_refresh` + `spawn_health_monitor` keep `CardRegistry` fresh in the background; `refresh_all_cards` is the one-shot full refresh.
+`spawn_health_monitor` keep `CardRegistry` fresh in the background; `refresh_all_cards` is the one-shot full refresh.
 
 ## Sub-agent delegation (`src/a2a/sub_agent.rs`)
 
@@ -150,6 +150,8 @@ sub_agent_timeout = 300  # seconds
 ## Sub-agent tree RPC
 
 `subagent.tree` returns an agent's subagent tree (node identity + live events + tree RPC). `Interrupt` now **truly cancels fan-out** — no longer demoted to enqueue; long-running detached members no longer leak.
+
+The release-paired outbound provider is inspected and stopped over the same Gateway: `a2a.outbound.status` reports the runtime status, `a2a.outbound.stop` stops the provider. Both are Admin methods.
 
 ## See Also
 

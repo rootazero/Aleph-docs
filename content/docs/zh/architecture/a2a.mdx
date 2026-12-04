@@ -42,7 +42,7 @@ src/a2a/
 ├── service/            # 业务逻辑 / 适配层
 │   ├── mod.rs
 │   ├── card_builder.rs        # AgentCard 构造
-│   ├── card_refresh.rs        # 周期刷新 + spawn_card_refresh / spawn_health_monitor / refresh_all_cards
+│   ├── card_refresh.rs        # 周期刷新 + refresh_all_cards / spawn_health_monitor / health_check_pass
 │   ├── card_registry.rs       # CardRegistry：缓存 + 查询
 │   ├── notification.rs        # NotificationService / PushNotificationConfig
 │   └── smart_router.rs        # SmartRouter / RoutingDecision / RoutingMethod
@@ -99,7 +99,7 @@ pub struct ListTasksResult { /* tasks / next_page_token */ }
 
 ```rust
 pub use card_builder::CardBuilder;
-pub use card_refresh::{refresh_all_cards, spawn_card_refresh, spawn_health_monitor};
+pub use card_refresh::spawn_health_monitor;
 pub use card_registry::CardRegistry;
 pub use notification::{NotificationService, PushNotificationConfig};
 pub use smart_router::{RoutingDecision, RoutingMethod, SmartRouter};
@@ -107,7 +107,7 @@ pub use smart_router::{RoutingDecision, RoutingMethod, SmartRouter};
 
 `SmartRouter::route` 通过 `AgentResolver` 读取已注册的代理，排除不可达条目，仅在匹配引号内的名称或别名时返回 `RoutingDecision`。`A2ASubAgent::execute_delegation` 按显式提供的代理 ID 或名称选择目标；未提供时调用路由器，再将任务发给解析到的端点。提交 `54e757c88` 移除了基于 LLM 的匹配；当前没有语义回退。
 
-`spawn_card_refresh` + `spawn_health_monitor` 在后台保持 `CardRegistry` 新鲜；`refresh_all_cards` 一次性全量重拉。
+`spawn_health_monitor` 在后台保持 `CardRegistry` 新鲜；`refresh_all_cards` 一次性全量重拉。
 
 ## 子代理委派（`src/a2a/sub_agent.rs`）
 
@@ -150,6 +150,8 @@ sub_agent_timeout = 300  # 秒
 ## 子代理树 RPC
 
 `subagent.tree` 返回代理的子代理树（节点身份 + 实时事件 + 树 RPC）。`Interrupt` **真实取消 fan-out**（不再退化为入队）；长跑 detach 成员不再泄漏。
+
+与发布配对的出站 provider 也通过同一个网关查看与停止：`a2a.outbound.status` 报告运行时状态，`a2a.outbound.stop` 停掉 provider。两个方法都是 Admin。
 
 ## 另请参阅
 

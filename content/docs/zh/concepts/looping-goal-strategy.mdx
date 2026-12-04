@@ -191,6 +191,10 @@ goal(action: "status", goal_id)
 - 两者**互斥**（设一个会清另一个）
 - park 中的 goal 仍然 `Active`，execution cap / token budget **仍**强制停（**逃逸**：park 时 iteration 已满 → 立即 Block 而非 arm timer 永远等下去）
 
+### `loop.wakeup.manage`
+
+会话唤醒本身是一种 capability，而不是 loop 的一个 action。`loop.wakeup.manage` 把一个 `LoopOperation` 交给 `src/looping/control.rs`，后者把它作用在会话唤醒 capability（`session_wakeup`）上。该 capability 要求已验证的身份与一个对话轮次，唤醒也只能由创建它的那个会话修改。
+
 ### `Goal` 课程（state file）
 
 `lessons: Vec<String>` 由 `with_lesson_appended` 维护（ring cap `MAX_LESSONS = 5`，新保留）：自动收集客观 gate veto 的 `reason`，**也**供 LLM 通过 `goal(update, lessons=[...])` 主动追加。`GoalLessonsPromoteStage`（梦境守护进程）把这些课程从 `goal` 升级到 L1 长期笔记——是「同一个目标多次失败后的 wisdom 沉淀」。
@@ -262,7 +266,7 @@ strategy(action: "show")
 
 - `src/looping/mod.rs` — `LoopRegistry`（in-process `Arc<Mutex<HashMap>>`）+ 进程全局 `init_global` / `global`
 - `src/looping/types.rs` — `Cadence` / `LoopStatus` / `LoopState` + `human_summary` / `stable_summary` / `live_status` 三态渲染
-- `src/looping/pursuit.rs` — `exhausted` / `should_continue` / `tick_delay_ms` / `tick_prompt` / `cap_reached_note` / `deadline_reached_note` / `budget_reached_note` / `stop_reason_note`（纯函数，R7 智能在 prompt）
+- `src/goal/pursuit.rs` — `exhausted` / `should_continue` / `Cadence` / `tick_prompt` / `cap_reached_note` / `deadline_reached_note` / `budget_reached_note` / `stop_reason_note`（纯函数，R7 智能在 prompt）
 - `src/builtin_tools/loop_manage.rs` — 8 动作 `loop` 工具 + `LoopManageTool`
 - `src/goal/mod.rs` — `init_global` / `global` 进程全局
 - `src/goal/types.rs` — `GoalStatus` / `PursuitMode` / `GateOutcome` / `Goal`（含 13 个字段：`id` / `session_id` / `objective` / `success_criteria` / `status` / `token_budget` / `continuations_used` / `deadline_ms` / `baseline_captured` / `pending_continuation_ms` / `waiting_until_ms` / `waiting_on_task` / `waiting_reason` / `budget_members` / `completed_at_ms` / `note` / `gate_outcome` / `gate_command` / `lessons` / `created_at_ms` / `updated_at_ms` / `permanent`）+ `BudgetMember` + `MAX_LESSONS = 5` + `MAX_BUDGET_MEMBERS = 32`
