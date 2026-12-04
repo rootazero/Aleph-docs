@@ -103,6 +103,19 @@ EXEMPT_FILES = {"changelog.mdx"}
 # ── structure ────────────────────────────────────────────────────────────────
 
 MDX_LINK = re.compile(r"\]\((\.{1,2}/[^)\s#]*)(#[^)]*)?\)")
+# 绝对站内链接。英文站不带语言前缀，中文站带 `/zh` 前缀（见 src/lib/i18n.ts）。
+ABS_LINK = re.compile(r"(?<!!)\]\((/[^)\s#]*)(#[^)]*)?\)")
+
+
+def collect_routes(lang_root: Path) -> set[str]:
+    """列出该语言下所有可访问的路由（目录 index 折叠成目录本身）。"""
+    routes = set()
+    for page in lang_root.rglob("*.mdx"):
+        parts = list(page.relative_to(lang_root).with_suffix("").parts)
+        if parts and parts[-1] == "index":
+            parts = parts[:-1]
+        routes.add("/" + "/".join(parts))
+    return routes
 
 
 def history_lines(text: str) -> set[int]:
@@ -221,6 +234,11 @@ def collect_meta_pages(lang_root: Path):
 
 def check_structure(content_root: Path):
     findings = []
+    route_sets = {
+        lang: collect_routes(content_root / lang)
+        for lang in LANGS
+        if (content_root / lang).is_dir()
+    }
     for lang in LANGS:
         lang_root = content_root / lang
         if not lang_root.is_dir():
@@ -261,6 +279,41 @@ def check_structure(content_root: Path):
                                 "file": f"{lang}/{page.relative_to(lang_root)}",
                                 "line": lineno,
                                 "reason": f"站内链接不可解析：{match.group(1)}",
+                            }
+                        )
+                for match in ABS_LINK.finditer(line):
+                    raw_target = match.group(1)
+                    if raw_target.startswith("//"):
+                        continue
+                    prefix = "/zh" if lang == "zh" else ""
+                    if lang == "zh" and not raw_target.startswith("/zh/"):
+                        findings.append(
+                            {
+                                "kind": "lang-leak",
+                                "file": f"{lang}/{page.relative_to(lang_root)}",
+                                "line": lineno,
+                                "reason": f"中文页链接缺少 /zh 前缀：{raw_target}",
+                            }
+                        )
+                        continue
+                    if lang == "en" and raw_target.startswith("/zh/"):
+                        findings.append(
+                            {
+                                "kind": "lang-leak",
+                                "file": f"{lang}/{page.relative_to(lang_root)}",
+                                "line": lineno,
+                                "reason": f"英文页链接指向中文路径：{raw_target}",
+                            }
+                        )
+                        continue
+                    route = raw_target[len(prefix):] or "/"
+                    if route not in route_sets.get(lang, set()):
+                        findings.append(
+                            {
+                                "kind": "dead-link",
+                                "file": f"{lang}/{page.relative_to(lang_root)}",
+                                "line": lineno,
+                                "reason": f"站内绝对链接不可解析：{raw_target}",
                             }
                         )
     return findings
