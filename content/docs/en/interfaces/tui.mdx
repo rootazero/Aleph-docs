@@ -1,0 +1,130 @@
+---
+title: "Terminal Client"
+description: "Aleph's terminal client: a standalone Rust binary that talks to the Gateway over the same WebSocket protocol as every other client"
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+The terminal client is `aleph-tui`, the binary of the `aleph-tui` crate in `interfaces/tui/`. It is an interactive chat window in the terminal: a thin client that renders what the Gateway publishes and sends back what you type.
+
+The crate is deliberately thin. It depends on `aleph-client`, `aleph-protocol` and `shared-ui-logic`, and **not** on the core — the terminal client never imports the Gateway's own crates, so it cannot reach into server state that the protocol does not expose. Everything it shows arrives over the same authenticated WebSocket that the Panel, the CLI and the messaging bots use.
+
+<Callout type="info">
+  The terminal client is not the CLI. `aleph` is the scriptable, pipe-friendly command line; `aleph-tui` is the full-screen interactive window. Both read the same configuration file, so `--server` and `--config` mean the same thing in both.
+</Callout>
+
+## Starting it
+
+| Flag | Meaning |
+| --- | --- |
+| `--server`, `-s` | Gateway URL. Falls back to `server` in the configuration file, then to `ws://127.0.0.1:18790/ws`. |
+| `--session`, `-k` | Session key to open. A key that does not exist yet creates the session. |
+| `--continue` | Reopen the most recently active session, by `last_active_at`. |
+| `--verbose`, `-v` | Debug-level file logging. |
+| `--config`, `-c` | Configuration file path. |
+| `--paired` | Authenticate with the device credential already saved in the OS keyring for this server. |
+| `--pair` | Pair this device for the first time, then start. |
+
+`--continue` has no short flag, and the reason is worth knowing: `-c` was already `--config` on this binary, and clap's debug assertions turn a claimed letter into a panic **before** `main` runs — a debug `aleph-tui` would refuse to start with any arguments at all. A release build does not assert; it silently resolves the letter to one of the two. The letter therefore stays with the older, released meaning.
+
+## Pairing a device
+
+`aleph-server pair` mints a one-time pairing ticket. It is the headless counterpart of the Panel's Settings → Security → "Pair new device", and it exists because the alternative — printing the shared Gateway token — hands out a credential that never expires and doubles as the secret vault's master key. A pairing ticket is single-use, expires in minutes, and is exchanged for a device-scoped token that can be revoked on its own.
+
+The ticket subcommand takes `--ttl SECONDS`, `--user u-…`, `--list` and `--revoke <TICKET_ID>`.
+
+`aleph-tui --pair` reads the ticket from a hidden interactive prompt (`PAIR_PROMPT`) and nowhere else — not from an argument, an environment variable, the configuration file or a pipe. A non-interactive terminal fails with `ERR_NOT_TTY` before the network is touched, and a ticket longer than `MAX_TICKET_LEN` is rejected. The exchange mints a bootstrap ticket under a freshly minted `tui-<uuid-v4>` device id and saves the long-lived token to the OS keyring.
+
+`--paired` is the same flow without the prompt: it reads the stored credential and fails rather than falling back to an unauthenticated session. Both flags are pure switches, so no secret can reach your shell history.
+
+## Connecting
+
+`shared/client/src/connection_target.rs` owns the mapping from a target to a transport. A local target becomes `ws://127.0.0.1:18790/ws`; an `https://` origin becomes `wss://`; an `http://` origin becomes `ws://`. The path is always `/ws`, and the credential transport policy still applies — a remote host has to present a certificate the client trusts.
+
+## Slash commands
+
+The terminal client resolves its own commands first. Anything it does not recognise is forwarded to the Gateway as an ordinary chat message, where the Gateway's own command parser takes over.
+
+| Command | Effect |
+| --- | --- |
+| `/new [topic]` | Close the current session and start a new epoch. The switch happens only after the Gateway confirms; the chat shows the welcome view, not a success receipt. |
+| `/new --help` | Explain the command without creating a session. |
+| `/clear` | Reset the local display and the draft. Server history, live runs and pending approvals are untouched. |
+| `/stop` | Abort the active run. |
+| `/undo` | Truncate the last user and assistant turn. |
+| `/retry` | Undo the last turn and resubmit the previous message. |
+| `/compress [instructions]` | Summarize the older turns and drop them from the live context. The trailing text steers what the summary keeps. |
+| `/usage` | Token usage and a cost estimate for the session. |
+| `/context` | The measured layout of the last prompt this session sent. |
+| `/detail`, `/verbose` | The device-local step detail level and debug output. |
+| `/tools [off\|new\|all\|verbose]` | How much tool progress is shown. `all` is the default. |
+| `/sessions` | The session picker. |
+| `/providers [query]`, `/pick-model [query]` | The provider picker and the model picker. |
+| `/agents` | The background sub-agent overlay. |
+| `/todo` | The pinned task list panel. |
+| `/requests` | Reopen a dismissed question or approval. |
+| `/tool-output <tool-call-id>` | Masked, paginated output for one tool call. |
+| `/replays`, `/replay <task-id>` | Persisted trace replays. |
+| `/browser <resource-id>` | Open a Gateway-published browser resource in the viewer. |
+| `/jump-user` | Jump the viewport back to your most recent message. |
+| `/theme [name]` | The appearance picker. |
+| `/help`, `/quit` | Help text and exit. |
+
+`/browser` takes the resource id exactly as you type it. The handler only honours ids present in the live `BrowserResourceCatalog`; it never derives an id from a URL, a tab or a profile.
+
+## Session knobs
+
+Four per-conversation settings are reachable from a slash command and stored on the session row under `identity_meta.custom`:
+
+| Command | Metadata key | Values |
+| --- | --- | --- |
+| `/tier` | `exec_tier` | `plan`, `ask`, `auto`, `full` |
+| `/mode` | `session_mode` | `chat`, `work`, `code` |
+| `/think` | `think_level` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `/memory-mode` | `memory_mode` | `on`, `off` |
+
+They share one write path, one read-back and one status-bar cell. The model pin is deliberately **not** one of them: its authoritative writer is the `select_model` tool, and a second writer that patches the session row alone would win after a restart and be ignored before one.
+
+The command is spelled `/memory-mode` rather than `/memory` because the Gateway already owns a `/memory <verb>` namespace, and the client resolves local commands first — a local `/memory` would swallow every one of them, silently.
+
+## The command tree
+
+The Gateway publishes the catalogue. `interfaces/tui/src/tui/command_tree.rs` parses the `commands` array of a `commands.list` answer into nested entries, so the palette groups the Gateway's own commands — `session`, `search`, `new`, `list` — instead of a hand-maintained list that could drift.
+
+## Appearance
+
+Five palettes ship with the client: **Amber** (the default), **Tide**, **Jade**, **Iris** and **Paper**. `/theme` opens the picker, `/theme <name>` selects through the same picker and remembers the choice, and `/theme reload` validates and reloads the active file after you edit it. A failed reload keeps the palette you had and reports the reason inside the picker. Picker feedback never enters the chat history.
+
+Startup precedence is `ALEPH_TUI_THEME`, then the preference file under the Aleph home directory, then `amber`. An invalid candidate is reported in the transcript and the next candidate is tried. The legacy names `dark`, `light` and `terminal` still work.
+
+A community theme is a UTF-8 JSON file in the `themes` directory under the Aleph home directory, named to match `[a-z][a-z0-9-]{0,63}`. Schema version 1 requires `schemaVersion` and `name`; `extends` selects one built-in palette, and community themes cannot inherit from each other. Colors are `#rrggbb`, the literal `"terminal"` to inherit the terminal's color, or an ANSI index from 0 to 255. Each file is capped at 128 KiB, unknown fields are rejected, and a theme carries data only — no layout, no hooks, no network access.
+
+The complete authoring contract is `docs/reference/TUI_THEMES.md`, with the JSON Schema at `interfaces/tui/themes/schema.json` and the built-in files next to it.
+
+Fonts are not the client's business. The terminal client sets no portable font face and emits no OSC 50, so the size is whatever your terminal profile says.
+
+## Mouse and clipboard
+
+Drag selection works in the visible chat pane without a mode switch. Copy follows the platform conventions — `Ctrl+C`, `Ctrl+Shift+C`, `Super+C`, `Ctrl+Insert`, or a right-click — through the platform clipboard helper. `Esc` clears the selection. The selection covers visible cells only, and it is cleared when the transcript, the focus or the geometry changes.
+
+Mouse capture stays enabled, so wheel scrolling and drag events keep reaching the client.
+
+## The browser viewer
+
+The launcher is the deny-only seam for opening the live browser viewer outside the terminal. A launch URL carries its grant and its secret in the fragment — `<origin>/<path>#grant_id=<id>&nonce=<secret>` — so the nonce never appears on the wire, in a `Referer` header or in the server's logs. The launcher only validates a URL the issuer produced and hands it to the system opener as a single argument, never through a shell.
+
+It is disabled by default: `ViewerLauncherConfig` starts disabled, and the launch call returns `LaunchError::Disabled` without starting a browser. The client has no provable remote-user issuer authentication yet, and the production Gateway viewer backend is deny-only, so the honest default is to open nothing.
+
+## What it does not do
+
+- It does not depend on the core. There is no in-process shortcut to server state.
+- It does not run tools. It renders tool rows, progress and results that the Gateway publishes.
+- It does not page backwards through history. The Panel pages older messages with a boundary token; the terminal client reads the tail.
+
+## Further reading
+
+- `docs/reference/TUI_THEMES.md` — the theme plugin API.
+- `docs/reference/2026-03-20-cli-tui-separation-design.md` — why the CLI and the terminal client are separate programs.
+- [Panel](./panel) — the graphical client.
+- [Gateway protocol](../gateway/protocol-v1) — the wire the terminal client speaks.
+- [Conversation presentation](../concepts/conversation-presentation) — how the transcript is rendered.

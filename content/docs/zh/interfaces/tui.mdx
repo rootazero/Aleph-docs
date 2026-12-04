@@ -1,0 +1,130 @@
+---
+title: "终端客户端"
+description: "Aleph 的终端客户端：一个独立的 Rust 二进制程序，用与其他客户端完全相同的 WebSocket 协议与 Gateway 对话"
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+终端客户端是 `aleph-tui`，也就是 `interfaces/tui/` 里 `aleph-tui` 这个 crate 编译出的可执行程序。它是终端里的交互式聊天窗口：一个很薄的客户端，负责渲染 Gateway 推送的内容，并把用户输入送回去。
+
+这个 crate 刻意做得很薄。它依赖 `aleph-client`、`aleph-protocol` 和 `shared-ui-logic`，而**不**依赖核心——终端客户端从不引入 Gateway 自己的 crate，因此它无法伸手去碰协议没有暴露的服务端状态。它展示的每一个字节，都是从 Panel、CLI 和消息机器人共用的那条认证 WebSocket 上过来的。
+
+<Callout type="info">
+  终端客户端不是 CLI。`aleph` 是可脚本化、可接管道的命令行；`aleph-tui` 是全屏交互窗口。两者读同一份配置文件，所以 `--server` 和 `--config` 在两边指的是同一件事。
+</Callout>
+
+## 启动
+
+| 参数 | 含义 |
+| --- | --- |
+| `--server`、`-s` | Gateway 地址。依次回落到配置文件里的 `server`，再回落到 `ws://127.0.0.1:18790/ws`。 |
+| `--session`、`-k` | 要打开的会话键。该键尚不存在时会新建会话。 |
+| `--continue` | 按 `last_active_at` 重新打开最近活跃的会话。 |
+| `--verbose`、`-v` | 调试级别的文件日志。 |
+| `--config`、`-c` | 配置文件路径。 |
+| `--paired` | 用这个服务器在操作系统钥匙串里已保存的设备凭据认证。 |
+| `--pair` | 首次配对本设备，然后启动。 |
+
+`--continue` 没有短参数，原因值得记一笔：在这个二进制上 `-c` 早已是 `--config`，而 clap 的调试断言会在 `main` 运行**之前**把重复占用的字母变成 panic——调试版 `aleph-tui` 会带着任何参数都拒绝启动。发布版不做断言，它会悄悄把这个字母解析到两者之一。所以这个字母留给更早、已发布的那层含义。
+
+## 设备配对
+
+`aleph-server pair` 负责签发一次性的配对票据。它是 Panel 里 Settings → Security →「Pair new device」的无头对应物；之所以要有它，是因为另一个办法——打印共享的 Gateway 令牌——发出去的是一份永不失效、并且兼作密钥库主密钥的凭据。配对票据则是一次性的、几分钟就过期，换来的是可单独吊销的设备级令牌。
+
+该子命令接受 `--ttl SECONDS`、`--user u-…`、`--list` 和 `--revoke <TICKET_ID>`。
+
+`aleph-tui --pair` 只从隐藏的交互式提示（`PAIR_PROMPT`）里读票据，别的任何地方都不读——不是参数、不是环境变量、不是配置文件，也不是管道。非交互式终端会在碰网络之前就以 `ERR_NOT_TTY` 失败，长度超过 `MAX_TICKET_LEN` 的票据会被拒绝。交换过程会签发一张 bootstrap 票据，绑定到一个新生成的 `tui-<uuid-v4>` 设备 id，并把长期令牌存进操作系统钥匙串。
+
+`--paired` 是没有提示的同一条流程：它读取已存的凭据，读不到就失败，绝不回落到未认证会话。两个开关都是纯开关，因此不会有秘密流进你的 shell 历史。
+
+## 连接
+
+`shared/client/src/connection_target.rs` 负责把目标映射成传输方式。本地目标变成 `ws://127.0.0.1:18790/ws`；`https://` 源变成 `wss://`；`http://` 源变成 `ws://`。路径始终是 `/ws`，凭据传输策略照常生效——远端主机必须出示客户端信任的证书。
+
+## 斜杠命令
+
+终端客户端先解析自己的命令。任何它不认识的内容，都会作为普通聊天消息转发给 Gateway，由 Gateway 自己的命令解析器接手。
+
+| 命令 | 效果 |
+| --- | --- |
+| `/new [topic]` | 结束当前会话并开启新的纪元。只有 Gateway 确认之后才真正切换；聊天区显示的是欢迎页，而不是一条成功回执。 |
+| `/new --help` | 解释该命令，但不创建会话。 |
+| `/clear` | 重置本地显示和草稿框。服务端历史、正在进行的运行和待处理审批都不受影响。 |
+| `/stop` | 中止当前运行。 |
+| `/undo` | 截掉最后一轮用户与助手对话。 |
+| `/retry` | 撤销最后一轮并重新提交上一条消息。 |
+| `/compress [instructions]` | 总结更早的轮次并把它们从实时上下文中丢弃。尾随文字用来指示总结要保留什么。 |
+| `/usage` | 本会话的令牌用量与费用估算。 |
+| `/context` | 本会话最近一次提示的实测布局。 |
+| `/detail`、`/verbose` | 本机级的步骤详细程度与调试输出。 |
+| `/tools [off\|new\|all\|verbose]` | 工具进度显示多少。默认是 `all`。 |
+| `/sessions` | 会话选择器。 |
+| `/providers [query]`、`/pick-model [query]` | 供应商选择器与模型选择器。 |
+| `/agents` | 后台子代理浮层。 |
+| `/todo` | 置顶任务列表面板。 |
+| `/requests` | 重新打开被忽略的问题或审批。 |
+| `/tool-output <tool-call-id>` | 某次工具调用的脱敏、分页输出。 |
+| `/replays`、`/replay <task-id>` | 已持久化的轨迹回放。 |
+| `/browser <resource-id>` | 在查看器里打开 Gateway 发布的浏览器资源。 |
+| `/jump-user` | 把视口跳回你最近一条消息。 |
+| `/theme [name]` | 外观选择器。 |
+| `/help`、`/quit` | 帮助文本与退出。 |
+
+`/browser` 的资源 id 就是你敲进去的原文。处理程序只认当前 `BrowserResourceCatalog` 里存在的 id；它绝不会从 URL、标签页或配置档案反推 id。
+
+## 会话旋钮
+
+四个会话级设置可以通过斜杠命令调整，存放在会话行的 `identity_meta.custom` 下：
+
+| 命令 | 元数据键 | 取值 |
+| --- | --- | --- |
+| `/tier` | `exec_tier` | `plan`、`ask`、`auto`、`full` |
+| `/mode` | `session_mode` | `chat`、`work`、`code` |
+| `/think` | `think_level` | `off`、`minimal`、`low`、`medium`、`high`、`xhigh` |
+| `/memory-mode` | `memory_mode` | `on`、`off` |
+
+它们共用一条写入路径、一条回读路径和一个状态栏格子。模型固定**不**在其中：它的权威写入者是 `select_model` 工具，而第二个只改会话行的写入者，会在重启之后被承认、重启之前被忽略。
+
+命令拼作 `/memory-mode` 而不是 `/memory`，因为 Gateway 已经占用了 `/memory <verb>` 这个命名空间，而客户端先解析本地命令——一个本地 `/memory` 会把那些命令全部吞掉，而且悄无声息。
+
+## 命令树
+
+命令目录由 Gateway 发布。`interfaces/tui/src/tui/command_tree.rs` 把 `commands.list` 应答里的 `commands` 数组解析成嵌套条目，因此面板里按 Gateway 自己的分组呈现命令——`session`、`search`、`new`、`list`——而不是维护一份可能漂移的手写清单。
+
+## 外观
+
+客户端自带五套配色：**Amber**（默认）、**Tide**、**Jade**、**Iris** 和 **Paper**。`/theme` 打开选择器，`/theme <name>` 通过同一个选择器选中并记住选择，`/theme reload` 在你改完文件后校验并重载当前主题文件。重载失败时保留原有配色，失败原因留在选择器里。选择器的反馈不会进入聊天记录。
+
+启动优先级为 `ALEPH_TUI_THEME`，然后是 Aleph 主目录下的偏好文件，最后是 `amber`。无效候选会在正文里提示，并尝试下一个候选。旧名字 `dark`、`light` 和 `terminal` 仍然可用。
+
+社区主题是放在 Aleph 主目录 `themes` 目录下的 UTF-8 JSON 文件，文件名须匹配 `[a-z][a-z0-9-]{0,63}`。schema 版本 1 要求 `schemaVersion` 与 `name`；`extends` 只能选一套内置配色，社区主题之间不能互相继承。颜色可以是 `#rrggbb`、字面量 `"terminal"`（继承终端配色）或 0 到 255 的 ANSI 索引。每个文件上限 128 KiB，未知字段一律拒绝，主题只承载数据——没有布局、没有钩子、没有网络访问。
+
+完整的创作接口在 `docs/reference/TUI_THEMES.md`，JSON Schema 在 `interfaces/tui/themes/schema.json`，内置文件就在它旁边。
+
+字体不由客户端负责。终端客户端不设置任何可移植的字体族，也不发出 OSC 50，因此字号取决于你的终端配置。
+
+## 鼠标与剪贴板
+
+在可见的聊天窗格里可以直接拖拽选中文本，不需要切换任何模式。复制遵循平台惯例——`Ctrl+C`、`Ctrl+Shift+C`、`Super+C`、`Ctrl+Insert` 或右键——通过平台剪贴板助手完成。`Esc` 清除选区。选区只覆盖可见单元格，转录、焦点或几何尺寸变化时选区会被清除。
+
+鼠标捕获保持开启，因此滚轮滚动和拖拽事件仍能到达客户端。
+
+## 浏览器查看器
+
+启动器是“在终端之外打开实时浏览器查看器”的那道默认关闭的缝。启动 URL 把授权和秘密放在片段里——`<origin>/<path>#grant_id=<id>&nonce=<secret>`——因此 nonce 不会出现在链路上、不会进 `Referer` 头、也不会进服务端日志。启动器只校验签发方产出过的 URL，并把它作为一个参数交给系统打开器，从不经过 shell。
+
+它默认是关闭的：`ViewerLauncherConfig` 初始为禁用，启动调用返回 `LaunchError::Disabled`，不会打开任何浏览器。客户端还没有可证明的远端用户签发方认证，而生产环境的 Gateway 查看器后端本身也是默认拒绝的，所以诚实的默认值就是什么都不打开。
+
+## 它不做的事
+
+- 它不依赖核心，因此没有进程内的捷径通往服务端状态。
+- 它不执行工具，只渲染 Gateway 发布的工具行、进度与结果。
+- 它不向前翻历史。Panel 用边界令牌翻页取更早的消息；终端客户端只读尾部。
+
+## 延伸阅读
+
+- `docs/reference/TUI_THEMES.md`——主题插件接口。
+- `docs/reference/2026-03-20-cli-tui-separation-design.md`——为什么 CLI 与终端客户端是两个程序。
+- [Panel](./panel)——图形客户端。
+- [Gateway 协议](../gateway/protocol-v1)——终端客户端所说的那套线上协议。
+- [会话呈现](../concepts/conversation-presentation)——转录是怎么渲染的。
