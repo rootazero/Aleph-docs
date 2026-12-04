@@ -88,14 +88,41 @@ S0 路线图
 
 | 阶段 | 提交 | 状态 |
 |---|---|---|
-| S0 | 本文件 | 完成 |
-| S1 | 见终验报告 | 待填 |
-| S2 | 见终验报告 | 待填 |
-| S3 | 见终验报告 | 待填 |
-| S4 | 见终验报告 | 待填 |
-| S5 | 见终验报告 | 待填 |
-| S6 | 见终验报告 | 待填 |
+| S0 | `45d14ba` | 完成（路线图） |
+| S1 | `6b9edb0` | 完成（能力启停页 + RPC 计数刷新） |
+| S2 | `7a7f698` | 完成（WebView 退役与桌面平台矩阵更正） |
+| S3 | `2d271e1` | 完成（浏览工作区概念页 en+zh） |
+| S4 | `7e3c042` | 完成（会话呈现概念页 en+zh） |
+| S5 | `46c0cfc` | 完成（唤醒扫描上限、后台子代理存活） |
+| S6 | `63818f3` + 本报告 | 完成（更新日志、终验报告、九道门与构建门） |
+
+与上一轮一样，本轮的改动按阶段分批提交，但门禁是在每一阶段结束时整体跑的：
+**中间提交单独看不一定门禁全绿**（例如 S1 之前的基线带着方法册 FAIL 进门），
+最终树才是验收对象。G1b 在 S1 结束时第一次转绿。
+
+本轮产出：
+
+- 新页面 `capabilities/activation.mdx`（en+zh）
+- 新页面 `concepts/browser-workspace.mdx`（en+zh）
+- 新页面 `concepts/conversation-presentation.mdx`（en+zh）
+- 改写 `desktop-hosts/panel.mdx`、`interfaces/panel.mdx`、`architecture/overview.mdx`、`architecture/1-2-3-4-model.mdx`、`desktop-hosts/overview.mdx`、`gateway/protocol-v1.mdx`（en+zh）
+- 扩写 `concepts/session-wakeups.mdx`、`concepts/agent-runtime.mdx`、`concepts/browser-automation.mdx`、`desktop-hosts/plugin-ui.mdx`、`architecture/session-service.mdx`、`gateway/methods/chat.mdx`、`gateway/methods/index.mdx`、`capabilities/overview.mdx`、`capabilities/capability-model.mdx`、`cli/config.mdx`、`cli/commands.mdx`、`changelog.mdx`（en+zh）
+- 站点页面从 167 增至 170（每种语言），锚点与 RPC 计数同步刷新
 
 ## 八、遗留状态与下一轮的入口
 
-待本轮结束时填写。
+| 遗留项 | 状态 | 说明 |
+|---|---|---|
+| `scripts/baseline.json` | 全零 | 本轮没有放宽任何门，基线十二段仍为空；下一轮若出现真实的漂移，先判断是代码漂移还是文档漂移。 |
+| `browser.workspace` 的可达范围 | 仅桌面 Local | RPC 处理器要求 `current_local_desktop_owner()`，站点已写明这个前提，不要推广成通用契约。 |
+| Windows Local | 仍被闸住 | 桌面 IPC 在 Windows 上是命名管道，`aleph_client::local_ipc::AVAILABLE` 仍为 `cfg!(unix)`；站点写的是"等待验证"，不是"已支持"。 |
+| 站点 RPC 计数 | 422 | 由 `scripts/method_audit.py` 的 census 得出，与 `capabilities.settings.list` / `capabilities.settings.set` 的加入同步。 |
+| 上游 `docs/reference/CAPABILITY_SETTINGS.md` 的 Windows p95 表格 | 未复述 | 那是那一次验证的记录，站点只描述语义，不把性能数字写成产品保证。 |
+
+下一轮的入口：
+
+1. 基线推进到 `8acf824cb` 之后的上游提交；先重跑九道门确认没有漂移。
+2. 观察上游是否把 `browser.workspace` 推广到 Remote 或 Web，以及 `capabilities.settings.*` 是否引入新的行类型。
+3. 观察 `shared/ui_logic` 的呈现模型是否继续扩展（新的行类型或新的分组规则），必要时扩写 `concepts/conversation-presentation.mdx`。
+4. 观察 Panel 与 TUI 的能力是否继续收敛到同一套模型；若上游引入第三个客户端，这一页要补。
+5. 保持 `concepts/session-wakeups.mdx` 的运行时扫描描述与 `src/looping/store.rs` 同步。
