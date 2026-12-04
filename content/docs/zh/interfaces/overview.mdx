@@ -5,7 +5,41 @@ description: "为多通道消息架构提供支持，驱动 Aleph 的多态通�
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Aleph 通过**接口**（也称为频道）与用户通信——可插拔的适配器，将消息平台桥接到 Gateway 的统一消息总线。单个 Aleph 实例可以同时为 Telegram、Discord、iMessage、Panel、CLI 以及其余已支持的频道族提供服务，所有这些都共享同一个 Agent 大脑、记忆和工具生态系统。
+Aleph 通过**接口**与用户交互——但这个词覆盖了两种不同的契约，混淆它们是误读 Gateway 最常见的方式。有些接口是**频道适配器**：说某个消息平台的线路协议，并把结果交给 Gateway 的消息总线。另一些是**Protocol v1 客户端**：自带 UI 的完整应用，直接调用 Gateway 的 RPC 方法。Telegram、Discord、iMessage 是适配器；Panel（桌面与 Web）与终端客户端是客户端。单个 Aleph 实例可以同时服务两类界面，所有这些都共享同一个 Agent 大脑、记忆和工具生态系统。
+
+## 两类客户端界面
+
+| 界面 | 契约 | 代码位置 | 如何配置 |
+|---|---|---|---|
+| 频道适配器 | `Channel` trait | `src/gateway/interfaces/` | 配置文件里的 `[channels.<type>]` |
+| Protocol v1 客户端 | 通过 WebSocket 或 Desktop IPC 传输的 Protocol v1 JSON-RPC | `shared/protocol/`、`shared/client/` | 由客户端自己的连接决定 |
+
+两种契约的差别在于「谁来定义一条消息是什么」。**频道适配器**拥有一个平台会话：它完成认证、轮询或接收，然后把平台负载转换成 `InboundMessage`。接着由 `InboundMessageRouter`（`src/gateway/inbound_router/`）施加访问策略、配对、白名单与会话密钥解析——适配器只做粗粒度预过滤。**Protocol v1 客户端**不走这条路：它自己寻址会话并调用 `chat.send` 或 `agent.run`，因此 Gateway 背后并不存在一个平台会话。
+
+这个差别在源码里看得见。`Channel` trait 只在 `src/gateway/interfaces/` 下被实现——共十九个适配器。`interfaces/panel/` 与 `interfaces/tui/` 下没有任何文件实现它：Panel 通过 `shared/protocol/` 说 Protocol v1，终端客户端（`aleph-tui`）是调用 `agent.run` 的 WebSocket 客户端。
+
+### 客户端界面总表
+
+| 界面 | 契约 | 配置键 | 交互范式 | 专页 |
+|---|---|---|---|---|
+| Telegram | 频道适配器 | `[channels.telegram]` | Messaging | [Telegram](/zh/interfaces/telegram) |
+| Discord | 频道适配器 | `[channels.discord]` | Messaging | [Discord](/zh/interfaces/discord) |
+| iMessage（Local 与 BlueBubbles） | 频道适配器 | `[channels.imessage]` | Background | [iMessage](/zh/interfaces/imessage) |
+| Feishu | 频道适配器 | `[channels.feishu]` | Messaging | — |
+| Slack | 频道适配器 | `[channels.slack]` | Messaging | — |
+| WhatsApp | 频道适配器 | `[channels.whatsapp]` | Messaging | — |
+| IRC | 频道适配器 | `[channels.irc]` | Messaging | — |
+| WeChat | 频道适配器 | `[channels.wechat]` | Messaging | — |
+| Line | 频道适配器 | `[channels.line]` | Messaging | — |
+| Webhook | 频道适配器 | `[channels.webhook]` | WebRich | — |
+| CLI（stdin 与 stdout） | 频道适配器 | 不是可配置频道 | CLI | [CLI 命令](/zh/cli/commands) |
+| Signal、Matrix、Mattermost、SMS、email、XMPP、QQ、Nostr、语音通话 | 频道适配器 | `[channels.<type>]` | Background | — |
+| Panel（桌面与 Web） | Protocol v1 客户端 | — | WebRich | [Panel](/zh/interfaces/panel) |
+| 终端客户端 | Protocol v1 客户端 | — | WebRich | [终端客户端](/zh/interfaces/tui) |
+
+范式一列只由一个函数决定：`paradigm_for_channel_type`（`src/gateway/channel.rs:99`）。它把九种频道类型映射到 `Messaging`——`telegram`、`feishu`、`slack`、`whatsapp`、`discord`、`irc`、`wechat`、`line`，把 `cli` 映射到 `CLI`，把 web 变体 `webchat`、`webrich`、`web` 与 `webhook` 映射到 `WebRich`。**其余类型全部落到 `Background`**，iMessage 也在其中：适配器照样把消息送达，但模型被告知当前没有用户在看着，而 `Background` 范式唯一的能力是 `SilentReply`。
+
+Protocol v1 客户端根本走不到这个函数。`build_run_request`（`src/gateway/handlers/agent.rs:1087`）为它构建的每一次运行都打上 `metadata["platform"] = "webchat"`，因此 Panel 或终端客户端的这一轮会得到 `WebRich` 范式——那个交互式范式，带 canvas、mermaid 图表与内联图片。
 
 ## 架构
 
@@ -30,7 +64,7 @@ Aleph 通过**接口**（也称为频道）与用户通信——可插拔的适�
 
 ## Channel Trait
 
-所有接口都实现 `src/gateway/channel.rs:738` 处定义的 `Channel` trait，无论底层平台如何，都提供统一的 API：
+每一个**频道适配器**都实现 `src/gateway/channel.rs:738` 处定义的 `Channel` trait，无论底层平台如何，都提供统一的 API。Protocol v1 客户端不实现它——它们直接调用 Gateway 的 RPC 方法：
 
 ```rust
 #[async_trait]
@@ -116,39 +150,39 @@ pub struct ChannelCapabilities {
 
 ### 频道对比表
 
-| 功能 | Telegram | Discord | iMessage（Local） | iMessage（BlueBubbles） | Panel | CLI |
-|---------|:--------:|:-------:|:----------------:|:---------------------:|:-------:|:---:|
-| **富文本 (Markdown)** | 是 | 是 | 否 | 否 | 是 | 是 |
-| **附件** | 是 | 是 | 是 | 是 | 是 | 否 |
-| **图片** | 是 | 是 | 是 | 是 | 是 | 否 |
-| **音频/视频** | 是 | 是 | 是 | 是 | 否 | 否 |
-| **反应** | 是 | 是 | Tapback（入站） | Tapback | 否 | 否 |
-| **回复线程** | 是 | 是 | 否 | 是 | 否 | 否 |
-| **消息编辑** | 是 | 是 | 否 | 否 | 否 | 否 |
-| **消息删除** | 是 | 是 | 否 | 否 | 否 | 否 |
-| **输入中指示器** | 是 | 是 | 否 | 是 | 视觉 | 否 |
-| **已读回执** | 否 | 否 | 否 | 是 | 否 | 否 |
-| **内联键盘** | 是 | 是 | 否 | 否 | 否 | 否 |
-| **最大消息长度** | 4,096 | 2,000 | ~20,000 | 4,000 | 无限制 | 无限制 |
-| **最大附件大小** | 50 MB | 25 MB | 100 MB | 100 MB | 可配置 | N/A |
-| **流式协议** | `EditBased` | `EditBased` | `None` | `None` | `EditBased` | `None` |
-| **设置难度** | 简单 | 中等 | 仅限 macOS | 中等 | 包含 | 包含 |
+| 功能 | Telegram | Discord | iMessage（Local） | iMessage（BlueBubbles） | CLI |
+|---------|:--------:|:-------:|:----------------:|:---------------------:|:---:|
+| **富文本 (Markdown)** | 是 | 是 | 否 | 否 | 否 |
+| **附件** | 是 | 是 | 是 | 是 | 否 |
+| **图片** | 是 | 是 | 是 | 是 | 否 |
+| **音频/视频** | 是 | 是 | 是 | 是 | 否 |
+| **反应** | 是 | 是 | Tapback（入站） | Tapback | 否 |
+| **回复线程** | 是 | 是 | 否 | 是 | 否 |
+| **消息编辑** | 是 | 是 | 否 | 否 | 否 |
+| **消息删除** | 是 | 是 | 否 | 否 | 否 |
+| **输入中指示器** | 是 | 是 | 否 | 是 | 否 |
+| **已读回执** | 否 | 否 | 否 | 是 | 否 |
+| **内联键盘** | 是 | 是 | 否 | 否 | 否 |
+| **最大消息长度** | 4,096 | 2,000 | ~20,000 | 4,000 | 无限制 |
+| **最大附件大小** | 50 MB | 25 MB | 100 MB | 100 MB | N/A |
+| **流式协议** | `EditBased` | `EditBased` | `None` | `None` | `None` |
+| **设置难度** | 简单 | 中等 | 仅限 macOS | 中等 | 包含 |
 
-同适配器树（`src/gateway/interfaces/`）下的其他频道：CLI、Email、Feishu、IRC、Line、Matrix、Mattermost、Nostr、QQ、Signal、Slack、SMS、Voice Call、Webhook、WeChat、WhatsApp、XMPP。
+Panel 与终端客户端不是频道，因此这里没有它们的行；它们的界面见上面的客户端界面总表。其余适配器——Email、Feishu、IRC、Line、Matrix、Mattermost、Nostr、QQ、Signal、Slack、SMS、Voice Call、Webhook、WeChat、WhatsApp、XMPP——位于同一适配器树（`src/gateway/interfaces/`），配置方式也相同。
 
 ## InteractionManifest
 
 除了原始能力之外，Aleph 还使用 **InteractionManifest** 系统通知 AI 当前频道可以做什么。每个频道属于一个 `InteractionParadigm`：
 
-| 范式 | 频道 | 能力 |
+| 范式 | 界面 | 能力 |
 |----------|----------|-------------|
-| **CLI** | CLI | 富文本、代码高亮、流式传输 |
-| **WebRich** | Panel、桌面应用 | 完整交互式 UI、canvas、mermaid 图表、流式传输 |
-| **Messaging** | Telegram、Discord、iMessage 等 | 富文本、内联图片 |
-| **Background** | Cron 作业、webhooks | 仅静默回复 |
+| **CLI** | `cli` 频道 | 富文本、代码高亮、流式传输 |
+| **WebRich** | web 变体（`webchat`、`webrich`、`web`）、`webhook` 频道，以及所有 Protocol v1 客户端 | 完整交互式 UI、canvas、mermaid 图表、流式传输 |
+| **Messaging** | `telegram`、`feishu`、`slack`、`whatsapp`、`discord`、`irc`、`wechat`、`line` | 富文本、内联图片 |
+| **Background** | 其余全部频道类型，外加 cron 作业与团队广播 | 仅静默回复 |
 | **Embedded** | 最小 UI 上下文 | 无特殊能力 |
 
-清单告诉 AI 它是否可以使用 Mermaid 图表、交互式按钮、canvas 绘图或流式传输——因此它会根据用户屏幕上实际渲染的内容定制其输出格式。
+清单告诉 AI 它是否可以使用 Mermaid 图表、交互式按钮、canvas 绘图或流式传输——因此它会根据用户屏幕上实际渲染的内容定制其输出格式。该清单只由范式推导；频道自己声明的 `ChannelCapabilities` 表是另一套机制，不会并入清单。
 
 ## 会话密钥解析
 

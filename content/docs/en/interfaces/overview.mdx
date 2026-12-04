@@ -5,7 +5,41 @@ description: "Multi-channel messaging architecture powering Aleph's polymorphic 
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Aleph communicates with users through **interfaces** (also called channels) — pluggable adapters that bridge messaging platforms to the Gateway's unified message bus. A single Aleph instance can simultaneously serve Telegram, Discord, iMessage, the Panel, the CLI, and the rest of the supported channel family, all sharing the same agent brain, memory, and tool ecosystem.
+Aleph reaches its users through **interfaces** — but the word covers two different contracts, and mixing them up is the most common way to misread the Gateway. Some interfaces are **channel adapters**: bots that speak a messaging platform's wire protocol and hand the result to the Gateway's message bus. Others are **Protocol v1 clients**: full applications that render their own UI and call the Gateway's RPC methods directly. Telegram, Discord and iMessage are adapters; the Panel (desktop and web) and the terminal client are clients. One Aleph instance can serve both kinds at once, all sharing the same agent brain, memory, and tool ecosystem.
+
+## Two kinds of client surface
+
+| Surface | Contract | Where it lives | How it is configured |
+|---|---|---|---|
+| Channel adapters | the `Channel` trait | `src/gateway/interfaces/` | `[channels.<type>]` in the config file |
+| Protocol v1 clients | Protocol v1 JSON-RPC over a WebSocket or the Desktop IPC socket | `shared/protocol/`, `shared/client/` | by the client's own connection |
+
+The two contracts differ in who decides what a message is. A **channel adapter** owns a platform session: it authenticates, it polls or receives, and it converts the platform's payload into an `InboundMessage`. The `InboundMessageRouter` (`src/gateway/inbound_router/`) then applies access policy, pairing, allowlists and session-key resolution — the adapter only pre-filters. A **Protocol v1 client** skips that path: it addresses a session itself and calls `chat.send` or `agent.run`, so the Gateway never sees a platform conversation behind it.
+
+That difference is visible in the source. The `Channel` trait is implemented only under `src/gateway/interfaces/` — nineteen adapters. No file under `interfaces/panel/` or `interfaces/tui/` implements it: the Panel speaks Protocol v1 through `shared/protocol/`, and the terminal client (`aleph-tui`) is a WebSocket client that calls `agent.run`.
+
+### The client-surface table
+
+| Surface | Contract | Configuration key | Interaction paradigm | Guide |
+|---|---|---|---|---|
+| Telegram | Channel adapter | `[channels.telegram]` | Messaging | [Telegram](/interfaces/telegram) |
+| Discord | Channel adapter | `[channels.discord]` | Messaging | [Discord](/interfaces/discord) |
+| iMessage (local and BlueBubbles) | Channel adapter | `[channels.imessage]` | Background | [iMessage](/interfaces/imessage) |
+| Feishu | Channel adapter | `[channels.feishu]` | Messaging | — |
+| Slack | Channel adapter | `[channels.slack]` | Messaging | — |
+| WhatsApp | Channel adapter | `[channels.whatsapp]` | Messaging | — |
+| IRC | Channel adapter | `[channels.irc]` | Messaging | — |
+| WeChat | Channel adapter | `[channels.wechat]` | Messaging | — |
+| Line | Channel adapter | `[channels.line]` | Messaging | — |
+| Webhook | Channel adapter | `[channels.webhook]` | WebRich | — |
+| CLI (stdin and stdout) | Channel adapter | not a configurable channel | CLI | [CLI commands](/cli/commands) |
+| Signal, Matrix, Mattermost, SMS, email, XMPP, QQ, Nostr, voice call | Channel adapter | `[channels.<type>]` | Background | — |
+| Panel (desktop and web) | Protocol v1 client | — | WebRich | [Panel](/interfaces/panel) |
+| Terminal client | Protocol v1 client | — | WebRich | [Terminal client](/interfaces/tui) |
+
+The paradigm column comes from one function, `paradigm_for_channel_type` (`src/gateway/channel.rs:99`). It maps nine channel types to `Messaging` — `telegram`, `feishu`, `slack`, `whatsapp`, `discord`, `irc`, `wechat`, `line` — maps `cli` to `CLI`, and maps the web variants `webchat`, `webrich`, `web` and `webhook` to `WebRich`. **Every other type falls through to `Background`**, iMessage included: the adapter still delivers the message, but the model is told it is running without a user watching, and the `Background` paradigm's only capability is `SilentReply`.
+
+Protocol v1 clients never reach that function. `build_run_request` (`src/gateway/handlers/agent.rs:1087`) stamps `metadata["platform"] = "webchat"` on every run it builds, so a Panel or terminal-client turn derives the `WebRich` paradigm — the interactive one, with canvas, mermaid diagrams and inline images.
 
 ## Architecture
 
@@ -30,7 +64,7 @@ The **InboundMessageRouter** (`src/gateway/inbound_router/`) is the **single sou
 
 ## The Channel Trait
 
-All interfaces implement the `Channel` trait defined in `src/gateway/channel.rs:738`. It provides a uniform API regardless of the underlying platform:
+Every **channel adapter** implements the `Channel` trait defined in `src/gateway/channel.rs:738`. It provides a uniform API regardless of the underlying platform. Protocol v1 clients do not implement it — they call the Gateway's RPC methods directly:
 
 ```rust
 #[async_trait]
@@ -136,39 +170,39 @@ A separate `StreamProtocol` enum distinguishes channels that buffer until comple
 
 ### Channel Comparison Table
 
-| Feature | Telegram | Discord | iMessage (Local) | iMessage (BlueBubbles) | Panel | CLI |
-|---------|:--------:|:-------:|:----------------:|:---------------------:|:-------:|:---:|
-| **Rich text (Markdown)** | Yes | Yes | No | No | Yes | Yes |
-| **Attachments** | Yes | Yes | Yes | Yes | Yes | No |
-| **Images** | Yes | Yes | Yes | Yes | Yes | No |
-| **Audio/Video** | Yes | Yes | Yes | Yes | No | No |
-| **Reactions** | Yes | Yes | Tapbacks (inbound) | Tapbacks | No | No |
-| **Reply threading** | Yes | Yes | No | Yes | No | No |
-| **Message editing** | Yes | Yes | No | No | No | No |
-| **Message deletion** | Yes | Yes | No | No | No | No |
-| **Typing indicator** | Yes | Yes | No | Yes | Visual | No |
-| **Read receipts** | No | No | No | Yes | No | No |
-| **Inline keyboards** | Yes | Yes | No | No | No | No |
-| **Max message length** | 4,096 | 2,000 | ~20,000 | 4,000 | Unlimited | Unlimited |
-| **Max attachment size** | 50 MB | 25 MB | 100 MB | 100 MB | Configurable | N/A |
-| **Stream protocol** | `EditBased` | `EditBased` | `None` | `None` | `EditBased` | `None` |
-| **Setup difficulty** | Easy | Medium | macOS-only | Medium | Included | Included |
+| Feature | Telegram | Discord | iMessage (Local) | iMessage (BlueBubbles) | CLI |
+|---------|:--------:|:-------:|:----------------:|:---------------------:|:---:|
+| **Rich text (Markdown)** | Yes | Yes | No | No | No |
+| **Attachments** | Yes | Yes | Yes | Yes | No |
+| **Images** | Yes | Yes | Yes | Yes | No |
+| **Audio/Video** | Yes | Yes | Yes | Yes | No |
+| **Reactions** | Yes | Yes | Tapbacks (inbound) | Tapbacks | No |
+| **Reply threading** | Yes | Yes | No | Yes | No |
+| **Message editing** | Yes | Yes | No | No | No |
+| **Message deletion** | Yes | Yes | No | No | No |
+| **Typing indicator** | Yes | Yes | No | Yes | No |
+| **Read receipts** | No | No | No | Yes | No |
+| **Inline keyboards** | Yes | Yes | No | No | No |
+| **Max message length** | 4,096 | 2,000 | ~20,000 | 4,000 | Unlimited |
+| **Max attachment size** | 50 MB | 25 MB | 100 MB | 100 MB | N/A |
+| **Stream protocol** | `EditBased` | `EditBased` | `None` | `None` | `None` |
+| **Setup difficulty** | Easy | Medium | macOS-only | Medium | Included |
 
-Other channels shipped in the same adapter tree (`src/gateway/interfaces/`): CLI, Email, Feishu, IRC, Line, Matrix, Mattermost, Nostr, QQ, Signal, Slack, SMS, Voice Call, Webhook, WeChat, WhatsApp, XMPP.
+The Panel and the terminal client are not channels, so they have no row here; their surfaces are in the client-surface table above. The remaining adapters — Email, Feishu, IRC, Line, Matrix, Mattermost, Nostr, QQ, Signal, Slack, SMS, Voice Call, Webhook, WeChat, WhatsApp, XMPP — ship in the same adapter tree (`src/gateway/interfaces/`) and are configured the same way.
 
 ## InteractionManifest
 
 Beyond raw capabilities, Aleph uses an **InteractionManifest** system to inform the AI about what the current channel can do. Each channel belongs to an `InteractionParadigm`:
 
-| Paradigm | Channels | Capabilities |
+| Paradigm | Surfaces | Capabilities |
 |----------|----------|-------------|
-| **CLI** | CLI | Rich text, code highlighting, streaming |
-| **WebRich** | Panel, desktop apps | Full interactive UI, canvas, mermaid charts, streaming |
-| **Messaging** | Telegram, Discord, iMessage, … | Rich text, inline images |
-| **Background** | Cron jobs, webhooks | Silent reply only |
+| **CLI** | the `cli` channel | Rich text, code highlighting, streaming |
+| **WebRich** | the web variants (`webchat`, `webrich`, `web`), the `webhook` channel, and every Protocol v1 client | Full interactive UI, canvas, mermaid charts, streaming |
+| **Messaging** | `telegram`, `feishu`, `slack`, `whatsapp`, `discord`, `irc`, `wechat`, `line` | Rich text, inline images |
+| **Background** | every other channel type, plus cron jobs and team broadcasts | Silent reply only |
 | **Embedded** | Minimal UI contexts | No special capabilities |
 
-The manifest tells the AI whether it can use Mermaid diagrams, interactive buttons, canvas drawing, or streaming — so it tailors its output format to what actually renders on the user's screen.
+The manifest tells the AI whether it can use Mermaid diagrams, interactive buttons, canvas drawing, or streaming — so it tailors its output format to what actually renders on the user's screen. The manifest is derived from the paradigm alone; a channel's own `ChannelCapabilities` table is a separate mechanism and does not merge into it.
 
 ## Session Key Resolution
 
