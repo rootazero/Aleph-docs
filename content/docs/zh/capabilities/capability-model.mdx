@@ -399,6 +399,21 @@ pub struct BackendLease {
 
 发布游标就是工具注册表自身的修订号（`src/capability/zahir_facade.rs`）。它过去取工具注册表修订号与 special 能力注册表修订号的最大值，混了两个独立修订域，可能掩盖一次工具发布。现在 facade 只发布工具修订号；special 记录仍搭在同一份发布切面里。
 
+### 有界生产重放
+
+工具重放现在是一项真实能力，但只覆盖一个内置工具。有界生产重放由 `da4f986e5` 落地，经 `e9c68d3fa` 合入 main。
+
+试点只覆盖 `memory_runtime_status`。它由带版本的实现契约（`aleph.builtin.memory_runtime_status` v1）声明为可安全重放，而这份契约是 owner 自证的元数据，不是 handler 代码的哈希。可重放性永远不会被推断出来：`ToolCapabilityDescriptor::from_definition` 把 `replay_policy` 固定为 `Unsafe`，所以只有显式的协议声明或后续审计才能把工具标为可重放。
+
+重放路径刻意收得很窄：
+
+- 常规的作用域内分发在进入 handler 之前，先对确切的公开 `{}` 入参以及已核验的会话 owner、作用域与项目做凭证记录。
+- 恢复流程把这些凭证与当前注册表、当前 Zahir lease 和当前 Gateway 权限逐一比对。
+- 当前轮次策略必须允许该工具。在 Ask 策略下，`memory_runtime_status` 需要一次显式放行。
+- 恢复流程在投递答案之前重新核对 owner 与权限；一旦失去投递权限，它会落盘一条经过清洗的错误。
+
+能力流本身没有变：落后的订阅方仍然从新快照重同步，并收到 `CapabilityChange::Invalidated`。
+
 ## 进程级能力句柄
 
 裸 `OnceLock<Arc<T>>` 加安装函数与 getter 时，如果 getter 回退到默认值，读取方无法区分「启动时没安装」与「安装的就是这个值」。`CapabilitySlot::install` 将写值和记录安装结果封装为一步（`MetaGuard` 模式：先写值再盖戳）。条件安装的 `else` 分支可调用 `CapabilitySlot::decline`，应传入缺失的输入，而不是症状，因为 `because` 会原样显示给运维（`src/capability/mod.rs`）。
@@ -477,8 +492,6 @@ pub struct BackendLease {
 | **可逆 / 持久效果分类**：owner 释放时统一撤销；跨不可逆边界的 effect 走「落盘意图 → 执行 → 落盘结果」三明治 | 第九节「Reversible Effects 与 Durable Effects」，9.4 | `CapabilityFacet::ExternalEffect`（`src/capability/descriptor.rs`）、`EffectClaim` 与 `OwnershipTree::dispose`（`src/capability/ownership.rs`）；reducer `src/capability/effect_claim.rs` 尚未接线 |
 | **依赖图**：声明依赖，用于装配顺序、撤销顺序与 `doctor` 诊断；依赖不可用时返回结构化「暂不可用」错误 | 第十节「Dependency Graph」，10.2 | `Service` 关系边（`requires` / `provides` / `conflicts`，`crates/aleph-slot-api/src/capability.rs`）与 `BackendLease` 的 `required_resources`（`src/capability/facade.rs`）；没有独立的依赖图，也没有 `doctor` 诊断 |
 
-> **状态：已设计，尚未落地** — 有界生产重放写在 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` 里：它提出一个经明确审计的只读重放试点，并与持久准入、当前授权和 SQLite claim 事务绑定。今天的活路径仍是「快照 + 通知」：落后的订阅方从新快照重同步，并收到 `CapabilityChange::Invalidated`。
-
-> **状态：已设计，尚未落地** — 有界生产重放写在 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` 里：它提出一个经明确审计的只读重放试点，并与持久准入、当前授权和 SQLite claim 事务绑定。今天的活路径仍是「快照 + 通知」：落后的订阅方从新快照重同步，并收到 `CapabilityChange::Invalidated`。
+> **状态：规划中** — 通用重放、外部副作用 exactly-once、通用持久调度、完整 ACP server gate 以及其余 kind backend 都尚未构建。Zahir 一节描述的有界试点是目前唯一已落地的重放路径。
 
 > **状态：规划中** — 槽位目录、替换机制与统一分发注册表是另一份蓝图 `docs/research/aleph_modularization_plan.md`（第 3、4、8 节）的设计。参见[槽位与替换](./slots-and-replacement)。

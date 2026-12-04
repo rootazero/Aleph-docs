@@ -399,6 +399,21 @@ A subscriber that asked for one facet used to keep receiving ids it had already 
 
 The publication cursor is the tool registry's own revision (`src/capability/zahir_facade.rs`). It used to be the maximum of the tool registry revision and the special-capability registry revision, which mixed two independent domains and could hide a tool publication. The facade now publishes the tool revision alone; the special records ride along in the same publication cut.
 
+### Scoped production replay
+
+Tool replay is a real capability now, but only for one builtin. The bounded production replay landed in `da4f986e5` and reached `main` through `e9c68d3fa`.
+
+The pilot covers exactly one tool: `memory_runtime_status`. It is declared replay-safe by a versioned implementation contract (`aleph.builtin.memory_runtime_status` v1), and that contract is owner-attested metadata rather than a hash of the handler code. Replay safety is never inferred: `ToolCapabilityDescriptor::from_definition` fixes `replay_policy` to `Unsafe`, so only an explicit protocol declaration or a later audit can mark a tool safe.
+
+The replay path is narrow on purpose:
+
+- Ordinary scoped dispatch attests to the exact public `{}` input and to the verified session owner, scope, and project before it enters the handler.
+- Recovery compares that evidence against the current registry, the current Zahir lease, and the current Gateway permissions.
+- The current turn policy must allow the tool. Under Ask, `memory_runtime_status` needs an explicit allow.
+- Recovery rechecks owner and permission before it delivers the answer, and it persists a sanitized error when delivery authority is lost.
+
+The capability stream itself is unchanged: a subscriber that lagged still resyncs from a fresh snapshot and receives `CapabilityChange::Invalidated`.
+
 ## Process-wide capability handles
 
 With a bare `OnceLock<Arc<T>>`, an install function, and a getter that falls back to a default, readers cannot tell “startup never installed it” from “startup installed this very value.” `CapabilitySlot::install` encapsulates writing the value and recording the outcome in one operation, writing first and then stamping the outcome in the `MetaGuard` pattern. The `else` branch of a conditional installation can call `CapabilitySlot::decline`. Name the missing input rather than the symptom: operators see `because` verbatim (`src/capability/mod.rs`).
@@ -477,6 +492,6 @@ To recover the old implementation, use git: `git log --diff-filter=D -- src/capa
 | **Reversible / durable effect classification**: uniform undo on owner release; effects that cross an irreversible boundary follow an "intent → execute → result" sandwich | Section 9, "Reversible Effects 与 Durable Effects", subsection 9.4 | `CapabilityFacet::ExternalEffect` (`src/capability/descriptor.rs`), `EffectClaim`, and `OwnershipTree::dispose` (`src/capability/ownership.rs`); the reducer `src/capability/effect_claim.rs` is not wired yet |
 | **Dependency graph**: declared dependencies drive assembly order, revocation order, and `doctor` diagnostics; an unavailable dependency returns a structured "temporarily unavailable" error | Section 10, "Dependency Graph", subsection 10.2 | `Service` relation edges (`requires` / `provides` / `conflicts`, `crates/aleph-slot-api/src/capability.rs`) and `BackendLease`'s `required_resources` (`src/capability/facade.rs`); there is no separate dependency graph and no `doctor` diagnostic |
 
-> **Status: designed, not shipped** — the bounded production replay is specified in `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md`: it proposes one explicitly audited read-only replay pilot, tied to durable admission, current authorization, and the SQLite claim transaction. The live path today is still snapshot plus notification: a subscriber that lagged resyncs from a fresh snapshot and receives `CapabilityChange::Invalidated`.
+> **Status: planned** — general replay, external-effect exactly-once, a universal durable scheduler, the full ACP server gate, and the remaining kind backends are not built. The scoped pilot described under Zahir is the only shipped replay path.
 
 > **Status: planned** — the slot catalog, replacement mechanism, and unified dispatch registry come from a separate blueprint, `docs/research/aleph_modularization_plan.md` (sections 3, 4, and 8). See [Slots and Replacement](./slots-and-replacement).
