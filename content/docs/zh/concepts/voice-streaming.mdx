@@ -18,6 +18,7 @@ voice/
 │   ├── mod.rs
 │   ├── provider.rs    # SttSource 解析（Local { fallback } / Static）
 │   └── stt.rs         # Whisper-dialect HTTP 核心 + local→cloud 退化
+├── provider/          # voice provider 进程契约（stream / batch / media file）
 ├── outbound.rs        # TTS 出站；provider fallback 链（TTS_MAX_PROVIDERS = 2）
 ├── format.rs          # voice.format：fast-model 语音正则化（fast-model polish）
 ├── hallucination.rs   # 共享协议层幻觉过滤（re-export `aleph_protocol::voice_text::filter_transcript`）
@@ -25,14 +26,14 @@ voice/
 ├── local_provider.rs  # BYO OpenAI 兼容 STT/TTS provider 实现
 └── streaming/
     ├── mod.rs         # provider-neutral 流式契约（TranscriptDelta + StreamRegistry）
-    ├── relay.rs       # WS relay；voice.stream.{start, audio, stop} RPC
-    ├── deepgram.rs    # Deepgram /v1/listen delta 正常化（cloud + WhisperLiveKit）
-    └── whisperlive.rs # collabora WhisperLive segments[].completed delta 正常化
+    └── relay.rs       # WS relay；voice.stream.{start, audio, stop} RPC
 ```
 
 > **单一 join point**：`src/generation/voice_catalog.rs::GenerationProviderRegistry::get_voices_for_provider` —— TTS provider 注册与发现唯一入口；`speech_generate` 失败路径接到该 join point。`voice_catalog` 是 `GenerationProviderRegistry` 的薄包装。
 
-`streaming/{mod,relay,deepgram,whisperlive}.rs` 是 Round 2 引入的**全新模块**（之前只有 batch 路径 `inbound/`）。`relay.rs` 是 voice 专属的 WS relay，`transcribe.rs` 已删除（被 `streaming/deepgram.rs` 等取代）。
+`streaming/{mod,relay}.rs` 是 Round 2 引入的**全新模块**（之前只有 batch 路径 `inbound/`）。`relay.rs` 是 voice 专属的 WS relay。
+
+云端适配器现在位于 voice provider crate：`crates/aleph-voice-provider/src/streaming/deepgram.rs` 与 `crates/aleph-voice-provider/src/streaming/whisperlive.rs`。服务端保留契约，适配器与 voice 能力的其余部分一起运行。
 
 ---
 
@@ -51,7 +52,7 @@ pub struct TranscriptDelta {
 
 - `committed` 累积由 `push_joined` 控制：只在 ASCII 边界插空格（CJK 永不插空格）
 - 后端 wire format 永不暴露给 Panel；只通过 `voice.transcribe.delta` topic 推 `TranscriptDelta`
-- `error` 携带：客户端 strike 计数器加 1，到 `STREAM_STRIKE_LIMIT = 2` 时 latch `streaming_off`，后续会话走 batch 路径
+- `error` 携带：客户端 strike 计数器加 1，到 `STREAM_STRIKE_LIMIT = 2` 时 latch 到 batch 路径，后续会话都走它
 
 ### `StreamingTranscriber` trait
 
@@ -145,7 +146,7 @@ for (hop, provider_id) in candidates.iter().enumerate() {
 - **`--pcm-input`** 必须为 `true`，否则 OS 层解封装失败
 - **vocabulary biasing**：把 `[voice] vocabulary` 列表翻译成 WhisperLiveKit 的 `hotwords` / `initial_prompt`（两个字段都填，因为 WhisperLive 的 `faster-whisper` 后端会同时消费）
 - **segments[].completed delta 正常化**：把 WhisperLiveKit 的"段完成"事件归一为 `committed += chunk` + `interim = ""`（用 `push_joined` 拼，避免 CJK 串接时插入空格）
-- **echo-aware barge-in**：检测到 TTS 自身回声时打断 TTS，避免自中断（详见 Panel 端 `vad.rs`）
+- **echo-aware barge-in**：检测到 TTS 自身回声时打断 TTS，避免自中断（详见 Panel 端的语音采集路径）
 - **onset lead-in**：发声前 ~150 ms 前置静音填充，避免"吞首字"
 
 ---
@@ -163,11 +164,11 @@ for (hop, provider_id) in candidates.iter().enumerate() {
 
 | 场景 | 行为 |
 |------|------|
-| 流式断流（`utterance_end` 缺失） | Panel VAD 兜底切分；`streaming_off` 用 `null` latch |
+| 流式断流（`utterance_end` 缺失） | Panel VAD 兜底切分；latch 后的 batch 路径用 `null` stream id |
 | 后端 fatal（busy / disconnect） | `TranscriptDelta.error` 携带；adapter bridge 任务关闭；客户端 strike 计数 + 1；2 次后 latch batch 路径 |
 | TTS 主 provider 构造失败 | 单次 fallback hop（丢弃 voice_id） |
 | TTS fallback 也失败 | 上抛；UI 退化为"文字回复" |
-| capture tap 未授权（macOS / Win） | 早返回 + 友好提示；不假装录音（`is_native_shell()` 决定走 OS TCC deep-link 还是 browser permission hint） |
+| capture tap 未授权（macOS / Win） | 早返回 + 友好提示；不假装录音（由它决定走系统权限提示还是浏览器权限提示） |
 
 ---
 
@@ -203,7 +204,7 @@ ASR 转写信号**直接接到上下文聚合**，不只落到聊天流：
 - **`interim` 段** → **不**提交（避免污染上下文）
 - **`utterance_end` 后** → 整段作为用户消息边界，触发正常的 LLM 推理轮
 
-这避免一个老问题：实时字幕漂在屏幕上方但模型听不见。`TranscriptDelta.error` 也通过同一通道上报（Panel 端 strike 计数到 2 后 latch `streaming_off`，整会话走 batch 路径）。
+这避免一个老问题：实时字幕漂在屏幕上方但模型听不见。`TranscriptDelta.error` 也通过同一通道上报（Panel 端 strike 计数到 2 后 latch 到 batch 路径，整会话都走它）。
 
 ---
 
@@ -220,8 +221,13 @@ ASR 转写信号**直接接到上下文聚合**，不只落到聊天流：
 | `voice.format` | fast-model 语音正则化（display-only，错误回退原文） |
 | `voice.synthesize` | 一次性合成（与 `outbound.rs` 同源） |
 | `voice.record_start` / `voice.record_stop` | macOS 原生录音（其他平台走 `NotImplemented` → Panel 走 browser fallback） |
+| `voice.status` | 语音 provider 监管者的实时状态（`{enabled, state}`）—— Panel 在打开麦克风前先读它 |
+| `voice.restart` | 重启语音 provider（Admin）；返回新的状态，provider 无法重启时返回 `voice_restart_unavailable` |
+| `voice.stream.finish` | 用 `stream_id` 请求流式会话收尾（`accepted` / `unsupported` / `unavailable`） |
 
-`streaming_off` 状态用 `stream_id: null` latch —— 客户端断流后 server 不会"假装还在听"。
+provider 本体在 `aleph-voice-provider` crate 里；Core 保留监管者，负责应答 `voice.status` 与 `voice.restart`。
+
+latch 后的 batch 路径用 `stream_id: null` —— 客户端断流后 server 不会"假装还在听"。
 
 ### 速率限制（`src/gateway/rate_limiter.rs`）
 
@@ -264,36 +270,35 @@ tts_format = "wav"                       # 或 "opus"（Telegram-native）
 
 ---
 
-## Panel 视图（`interfaces/webchat/src/platform/wide/views/voice/`）
+## Panel 视图（`interfaces/panel/modules/Voice.tsx`）
 
-10 个子模块：`audio.rs`（16 kHz box-average resampling）、`caption_state.rs`、`level.rs`、`machine.rs`、`mod.rs`、`orb.rs`、`sentence.rs`、`vad.rs`、`wav.rs`、`voice_playback.rs`。
+Panel 的语音界面由三个模块组成：`Voice.tsx`（视图）、`voiceTurn.ts`（采集 / 转写 / 合成 / 取消这一轮）、`voiceHostAudio.ts`（宿主侧采集桥接，采集超时 55 秒）。
 
 - **两阶段字幕 reducer**（committed / interim / locked / formatted 四态）
 - **C-wave-wipe 锁转换**：committed → locked 时清屏动画
 - **`voice.format` 在 utterance-end 静默切换**：committed 段 → 快模型抛光 → 静默替换显示文本（无视觉跳变）
 - **Capture tap 提前 arm + `Capture::pending` 缓冲**：用户按下录音键之前的 200 ms 不会丢
-- **Echo-aware barge-in**：TTS 播放期间切到 `barge_step()` 路径（不走 listening VAD），检测到 TTS 自身回声时打断 TTS
+- **Echo-aware barge-in**：TTS 播放期间让出监听路径（不走 listening VAD），检测到 TTS 自身回声时打断 TTS
 - **`chat.abort` lifecycle RPC**：打断或追加 utterance 时调，server-side 取消 superseded run（避免被抛弃的 run 继续烧 token）
+- **历史**：Leptos 时代的语音子模块（`audio.rs`、`caption_state.rs`、`level.rs`、`machine.rs`、`orb.rs`、`sentence.rs`、`vad.rs`、`wav.rs`、`voice_playback.rs`）已移除（随旧 Panel 一并退役）。
 
 ---
 
 ## API 客户端
 
-Panel 端在 `interfaces/webchat/src/platform/wide/views/voice/mod.rs` 里直接通过 `rpc_call` 调 voice RPC：
+Panel 端在 `interfaces/panel/modules/voiceTurn.ts` 里通过 SDK 的语音通道（`sdk.invokeVoice`）驱动一轮语音：
 
-```rust
-// interfaces/webchat/src/platform/wide/views/voice/mod.rs
-let resp = dash
-    .rpc_call(
-        "voice.stream.start",
-        serde_json::json!({ "language": Option::<String>::None }),
-    )
-    .await;
-// 每帧：
-dash.rpc_call("voice.stream.audio", serde_json::json!({ "stream_id": id, "pcm_base64": b64 })).await;
-// 结束时：
-dash.rpc_call("voice.stream.stop", serde_json::json!({ "stream_id": id })).await;
+```ts
+// interfaces/panel/modules/voiceTurn.ts
+await sdk.invokeVoice("voice.turn.capture", { capture_id });
+await sdk.invokeVoice("voice.turn.capture_ready", { capture_id });
+await sdk.invokeVoice("voice.turn.capture_finish", { capture_id });
+const transcript = await sdk.invokeVoice("voice.turn.transcribe", { turn_id, audio_base64 });
+const speech = await sdk.invokeVoice("voice.turn.synthesize", { turn_id, text });
+await sdk.invokeVoice("voice.turn.cancel", { turn_id });
 ```
+
+旧的 `voice.stream.*` relay（`voice.stream.start` / `voice.stream.audio` / `voice.stream.stop`）仍在 Gateway 上注册，供自己推帧的客户端使用；Panel 走的是按轮次的这些方法。
 
 delta 文本类型由 `aleph_protocol::voice_text` 提供（共享给 Panel 端 caption reducer 与 voice.format 抛光 pass，两边不会对 `committed` / `interim` 字段的语义起分歧）。
 
@@ -310,13 +315,15 @@ delta 文本类型由 `aleph_protocol::voice_text` 提供（共享给 Panel 端 
 - `src/gateway/voice/sanitize.rs` — TTS 前的 markdown / think-block / 表格 / URL 防御剥离 + 4000 字符截断
 - `src/gateway/voice/local_provider.rs` — `LocalTranscription` + `LocalVoiceProvider`（BYO endpoint，OpenAI 兼容）
 - `src/gateway/voice/hallucination.rs` — re-export `aleph_protocol::voice_text::filter_transcript`
-- `src/gateway/voice/streaming/{mod,relay,deepgram,whisperlive}.rs` — 流式契约 + WS relay + 双方言适配
+- `src/gateway/voice/streaming/{mod,relay}.rs` — 流式契约 + WS relay
+- `crates/aleph-voice-provider/src/streaming/{deepgram,whisperlive}.rs` — 双方言云端适配，现已归入 voice provider crate
 - `src/gateway/voice/streaming/relay.rs` — `StreamRegistry`（64 容量 / 10 min TTL / FIFO）+ `start_stream` + 终局 `{closed:true}` 事件
 - `src/gateway/pty/{mod,types,manager,provider}.rs` — Core 侧终端能力（与 voice 平级，**非** voice 内部）；终端进程本体在 `crates/aleph-terminal-provider/`
 - `src/gateway/handlers/voice.rs` — voice 全部 RPC（~620 行）
 - `src/config/types/voice_local.rs` — `[voice]` / `[voice.streaming]` / `[voice.format]` 配置 + `normalize_voice_local`（填 default / disable 时清理）
-- `interfaces/webchat/src/platform/wide/views/voice/{audio,caption_state,level,machine,mod,orb,sentence,vad,wav,voice_playback}.rs` — 10 个 Panel 子模块
-- `interfaces/webchat/src/platform/wide/views/voice/mod.rs` — Panel 端 voice RPC 客户端（`voice.stream.*` / `voice.synthesize` 经 `rpc_call`）
+- `interfaces/panel/modules/Voice.tsx` — Panel 语音视图
+- `interfaces/panel/modules/voiceTurn.ts` — Panel 端语音轮次客户端（`voice.turn.*` 经 `sdk.invokeVoice`）
+- `interfaces/panel/modules/voiceHostAudio.ts` — 宿主侧采集桥接与采集超时
 
 ---
 

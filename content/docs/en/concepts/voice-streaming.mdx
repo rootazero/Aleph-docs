@@ -18,6 +18,7 @@ voice/
 │   ├── mod.rs
 │   ├── provider.rs    # SttSource resolution (Local { fallback } / Static)
 │   └── stt.rs         # Whisper-dialect HTTP core + local→cloud degradation
+├── provider/          # the voice provider process contract (stream / batch / media file)
 ├── outbound.rs        # TTS outbound; provider fallback chain (TTS_MAX_PROVIDERS = 2)
 ├── format.rs          # voice.format: fast-model speech regularization (display polish)
 ├── hallucination.rs   # shared protocol-layer hallucination filter (re-export aleph_protocol::voice_text::filter_transcript)
@@ -25,14 +26,14 @@ voice/
 ├── local_provider.rs  # BYO OpenAI-compatible STT/TTS provider implementation
 └── streaming/
     ├── mod.rs         # provider-neutral streaming contract (TranscriptDelta + StreamRegistry)
-    ├── relay.rs       # WS relay; voice.stream.{start, audio, stop} RPC
-    ├── deepgram.rs    # Deepgram /v1/listen delta normalizer (cloud + WhisperLiveKit)
-    └── whisperlive.rs # collabora WhisperLive segments[].completed delta normalizer
+    └── relay.rs       # WS relay; voice.stream.{start, audio, stop} RPC
 ```
 
 > **Single join point**: `src/generation/voice_catalog.rs::GenerationProviderRegistry::get_voices_for_provider` — the only entry for TTS provider registration and discovery; the `speech_generate` failure path connects to it. `voice_catalog` is a thin wrapper over `GenerationProviderRegistry`.
 
-`streaming/{mod,relay,deepgram,whisperlive}.rs` is a brand-new module introduced in Round 2 (previously the only path was batch under `inbound/`). `relay.rs` is the voice-specific WS relay; `transcribe.rs` was removed (replaced by `streaming/deepgram.rs` etc.).
+`streaming/{mod,relay}.rs` is a brand-new module introduced in Round 2 (previously the only path was batch under `inbound/`). `relay.rs` is the voice-specific WS relay.
+
+The cloud adapters now live in the voice provider crate: `crates/aleph-voice-provider/src/streaming/deepgram.rs` and `crates/aleph-voice-provider/src/streaming/whisperlive.rs`. The server keeps the contract; the adapters run beside the rest of the voice capability.
 
 ---
 
@@ -51,7 +52,7 @@ pub struct TranscriptDelta {
 
 - `committed` accumulation is controlled by `push_joined`: only insert a space at an ASCII boundary (CJK never gets a stray space)
 - Backend wire format is never exposed to Panel; only `TranscriptDelta` is pushed via the `voice.transcribe.delta` topic
-- `error` triggers a strike counter on the client side; at `STREAM_STRIKE_LIMIT = 2` the session latches `streaming_off` and every later utterance rides the batch path
+- `error` triggers a strike counter on the client side; at `STREAM_STRIKE_LIMIT = 2` the session latches the batch path and every later utterance rides it
 
 ### `StreamingTranscriber` Trait
 
@@ -145,7 +146,7 @@ Each provider also runs `synth_with_retry`: 5xx / 429 / network timeouts are ret
 - **`--pcm-input`** must be `true`, otherwise OS-level decode fails
 - **vocabulary biasing**: translates `[voice] vocabulary` into WhisperLiveKit's `hotwords` / `initial_prompt` (both fields are populated because WhisperLive's `faster-whisper` backend consumes both)
 - **segments[].completed delta normalization**: normalizes WhisperLiveKit "segment complete" events to `committed += chunk` + `interim = ""` (uses `push_joined` for CJK-safe joining)
-- **echo-aware barge-in**: detects TTS self-echo and interrupts TTS to avoid self-interruption (see Panel-side `vad.rs`)
+- **echo-aware barge-in**: detects TTS self-echo and interrupts TTS to avoid self-interruption (see the Panel's voice capture path)
 - **onset lead-in**: ~150 ms pre-roll silence before first audio to avoid swallowing the leading character
 
 ---
@@ -163,11 +164,11 @@ Each provider also runs `synth_with_retry`: 5xx / 429 / network timeouts are ret
 
 | Scenario | Behavior |
 |----------|----------|
-| Streaming broken (`utterance_end` missing) | Panel VAD fallback segmentation; `streaming_off` uses `null` latch |
+| Streaming broken (`utterance_end` missing) | Panel VAD fallback segmentation; the latched batch path uses a `null` stream id |
 | Backend fatal (busy / disconnect) | `TranscriptDelta.error` carries it; adapter bridge task closes; strike count + 1; at `STREAM_STRIKE_LIMIT = 2` the session latches batch path |
 | TTS primary provider construct failed | Single fallback hop (drops voice_id) |
 | TTS fallback also failed | Propagate; UI degrades to "text reply" |
-| Capture tap unauthorized (macOS / Win) | Early return + friendly hint; doesn't pretend to record (decides between OS TCC deep-link and browser-permission hint by `is_native_shell()`) |
+| Capture tap unauthorized (macOS / Win) | Early return + friendly hint; doesn't pretend to record (it decides between the OS permission hint and the browser-permission hint) |
 
 ---
 
@@ -203,7 +204,7 @@ ASR-transcribed signal is fed **directly into context aggregation**, not just dr
 - **`interim` segment** → **not** submitted (avoid polluting the context)
 - **`utterance_end` after** → full segment becomes a user message boundary, triggering a normal LLM inference round
 
-This closes the long-standing "live captions floating on top of the screen but the model can't hear them" issue. `TranscriptDelta.error` rides the same channel; Panel-side strike count → 2 latches `streaming_off` and the entire session rides the batch path.
+This closes the long-standing "live captions floating on top of the screen but the model can't hear them" issue. `TranscriptDelta.error` rides the same channel; the Panel-side strike count reaching 2 latches the batch path and the entire session rides it.
 
 ---
 
@@ -220,8 +221,13 @@ This closes the long-standing "live captions floating on top of the screen but t
 | `voice.format` | Fast-model speech regularization (display-only, error → raw text passthrough) |
 | `voice.synthesize` | One-shot synthesis (same source as `outbound.rs`) |
 | `voice.record_start` / `voice.record_stop` | macOS native capture (other platforms → `NotImplemented` → Panel browser fallback) |
+| `voice.status` | Live status of the voice provider supervisor (`{enabled, state}`) — the Panel reads it before enabling the microphone |
+| `voice.restart` | Restart the voice provider (Admin); returns the fresh status, or `voice_restart_unavailable` when the provider cannot restart |
+| `voice.stream.finish` | Ask a streaming session to finish by `stream_id` (`accepted` / `unsupported` / `unavailable`) |
 
-`streaming_off` uses a `stream_id: null` latch — the server doesn't pretend to listen after client disconnect.
+The provider itself lives in the `aleph-voice-provider` crate; Core keeps the supervisor that answers `voice.status` and `voice.restart`.
+
+The latched batch path uses a `stream_id: null` latch — the server doesn't pretend to listen after client disconnect.
 
 ### Rate Limiting (`src/gateway/rate_limiter.rs`)
 
@@ -264,36 +270,35 @@ The terminal is a capability in the full sense: the Core owns no pseudo-terminal
 
 ---
 
-## Panel Views (`interfaces/webchat/src/platform/wide/views/voice/`)
+## Panel Views (`interfaces/panel/modules/Voice.tsx`)
 
-10 submodules: `audio.rs` (16 kHz box-average resampling), `caption_state.rs`, `level.rs`, `machine.rs`, `mod.rs`, `orb.rs`, `sentence.rs`, `vad.rs`, `wav.rs`, `voice_playback.rs`.
+The Panel voice surface is three modules: `Voice.tsx` (the view), `voiceTurn.ts` (the capture / transcribe / synthesize / cancel turn), and `voiceHostAudio.ts` (the host-side capture bridge, with a 55-second capture timeout).
 
 - **Two-stage caption reducer** (committed / interim / locked / formatted four-state)
 - **C-wave-wipe lock transition**: committed → locked wipes the screen with animation
 - **`voice.format` quiet swap on utterance-end**: committed segment → fast model polish → silent replace of display text (no visual jump)
 - **Capture tap early-arm + `Capture::pending` buffer**: 200 ms before the user presses record isn't lost
-- **Echo-aware barge-in**: while the reply is speaking, switch to `barge_step()` (skipping listening VAD) and interrupt TTS on detected TTS self-echo
+- **Echo-aware barge-in**: while the reply is speaking, the listening path steps aside (skipping listening VAD) and TTS is interrupted on a detected TTS self-echo
 - **`chat.abort` lifecycle RPC**: barge-in or follow-up utterance sends `chat.abort` so the server-side superseded run is cancelled (avoids burned tokens on an abandoned run)
+- **History**: the Leptos-era voice submodules (`audio.rs`, `caption_state.rs`, `level.rs`, `machine.rs`, `orb.rs`, `sentence.rs`, `vad.rs`, `wav.rs`, `voice_playback.rs`) were removed with the old Panel.
 
 ---
 
 ## API Client
 
-The Panel calls the voice RPCs directly from `interfaces/webchat/src/platform/wide/views/voice/mod.rs` via `rpc_call`:
+The Panel drives a voice turn from `interfaces/panel/modules/voiceTurn.ts` through the SDK's voice channel (`sdk.invokeVoice`):
 
-```rust
-// interfaces/webchat/src/platform/wide/views/voice/mod.rs
-let resp = dash
-    .rpc_call(
-        "voice.stream.start",
-        serde_json::json!({ "language": Option::<String>::None }),
-    )
-    .await;
-// per frame:
-dash.rpc_call("voice.stream.audio", serde_json::json!({ "stream_id": id, "pcm_base64": b64 })).await;
-// on close:
-dash.rpc_call("voice.stream.stop", serde_json::json!({ "stream_id": id })).await;
+```ts
+// interfaces/panel/modules/voiceTurn.ts
+await sdk.invokeVoice("voice.turn.capture", { capture_id });
+await sdk.invokeVoice("voice.turn.capture_ready", { capture_id });
+await sdk.invokeVoice("voice.turn.capture_finish", { capture_id });
+const transcript = await sdk.invokeVoice("voice.turn.transcribe", { turn_id, audio_base64 });
+const speech = await sdk.invokeVoice("voice.turn.synthesize", { turn_id, text });
+await sdk.invokeVoice("voice.turn.cancel", { turn_id });
 ```
+
+The legacy `voice.stream.*` relay (`voice.stream.start` / `voice.stream.audio` / `voice.stream.stop`) is still registered on the Gateway for clients that push their own frames; the Panel uses the turn-scoped methods instead.
 
 The delta text is typed by `aleph_protocol::voice_text` (shared with the Panel caption reducer and the `voice.format` polish pass — both sides agree on the `committed` / `interim` semantics).
 
@@ -310,13 +315,15 @@ The delta text is typed by `aleph_protocol::voice_text` (shared with the Panel c
 - `src/gateway/voice/sanitize.rs` — pre-TTS markdown / think-block / table / URL defensive stripping + 4000-char truncation
 - `src/gateway/voice/local_provider.rs` — `LocalTranscription` + `LocalVoiceProvider` (BYO endpoint, OpenAI-compatible)
 - `src/gateway/voice/hallucination.rs` — re-exports `aleph_protocol::voice_text::filter_transcript`
-- `src/gateway/voice/streaming/{mod,relay,deepgram,whisperlive}.rs` — streaming contract + WS relay + dual-protocol adapters
+- `src/gateway/voice/streaming/{mod,relay}.rs` — streaming contract + WS relay
+- `crates/aleph-voice-provider/src/streaming/{deepgram,whisperlive}.rs` — the dual-protocol cloud adapters, now in the voice provider crate
 - `src/gateway/voice/streaming/relay.rs` — `StreamRegistry` (64-cap / 10-min TTL / FIFO) + `start_stream` + terminal `{closed:true}` event
 - `src/gateway/pty/{mod,types,manager,provider}.rs` — terminal capability on the Core side (parallel to voice, **not** inside voice); the terminal process itself lives in `crates/aleph-terminal-provider/`
 - `src/gateway/handlers/voice.rs` — all voice RPCs (~620 lines)
 - `src/config/types/voice_local.rs` — `[voice]` / `[voice.streaming]` / `[voice.format]` config + `normalize_voice_local` (fill defaults / clear on disable)
-- `interfaces/webchat/src/platform/wide/views/voice/{audio,caption_state,level,machine,mod,orb,sentence,vad,wav,voice_playback}.rs` — 10 Panel submodules
-- `interfaces/webchat/src/platform/wide/views/voice/mod.rs` — Panel-side voice RPC client (`voice.stream.*` / `voice.synthesize` via `rpc_call`)
+- `interfaces/panel/modules/Voice.tsx` — the Panel voice view
+- `interfaces/panel/modules/voiceTurn.ts` — Panel-side voice turn client (`voice.turn.*` via `sdk.invokeVoice`)
+- `interfaces/panel/modules/voiceHostAudio.ts` — the host-side capture bridge and its capture timeout
 
 ---
 

@@ -308,7 +308,7 @@ pub struct GraphSnapshot {
 }
 ```
 
-4-signal 召回加权（`src/memory/notes/graph/community.rs`）：① note hit rate、② skill recall、③ contradiction、④ duplication；Leiden refinement（`leidenalg` 算法包，作为纯 Rust 调入）产出 stable communities；`isolated` / `sparse` / `bridge` / `surprising` 四类洞察写 `notes_graph_insights`，可在 `note_manage` 中查到。
+4-signal 召回加权（`crates/aleph-graph-provider/src/graph/community.rs`）：① note hit rate、② skill recall、③ contradiction、④ duplication；Leiden refinement（`leidenalg` 算法包，作为纯 Rust 调入）产出 stable communities；`isolated` / `sparse` / `bridge` / `surprising` 四类洞察写 `notes_graph_insights`，可在 `note_manage` 中查到。
 
 `note_graph_query` 工具：双向 BFS、typed-relation 边、wikilink 路径上 supersession 强制浮现正确版本（不走老版本）。`memo://note/<path>` URI 走 `notes_sources` 表追到原始 raw 记忆 / 蒸馏笔记，4 级 provenance（`USER.md section / synthesis / distillation / raw`）由 `memory_trace` 工具读 `notes_provenance` 与 `notes_sources` 暴露。
 
@@ -316,7 +316,7 @@ pub struct GraphSnapshot {
 
 ## 笔记层图扩展（§2.16 → §2.17）
 
-- **手写 Louvain 社区检测**（`src/memory/notes/graph/community.rs`）：无外部 crate（满足 R3 轻依赖），`note_hit_rate` / `skill_recall_rate` 4-signal 召回加权
+- **手写 Louvain 社区检测**（`crates/aleph-graph-provider/src/graph/community.rs`）：无外部 crate（满足 R3 轻依赖），`note_hit_rate` / `skill_recall_rate` 4-signal 召回加权
 - **Leiden refinement**：替代早期 Louvain 单层（社区质量提升一层；保持 deterministic seed）
 - **`notes_sources` / `notes_provenance` / `notes_graph_cache` / `notes_graph_insights` 表**
 - **`notes_links` 生命周期**：`resolved_by` / `status` / `label` / `edge confidence`（带 schema + migration + write）
@@ -402,18 +402,20 @@ ScoredFact[]（带 provenance 链）
 - 陈旧笔记归档
 - 默认关闭的治理门（skill_gate L1 校验）
 
-### Vault 面板重构（26.7.27+，13 个 `panel/memory` 提交）
+### 历史：Vault 面板重构（26.7.27+，13 个 `panel/memory` 提交）
+
+Leptos 时代的记忆视图随旧 Panel 在 2026-12-02 一并移除。它当时以宽屏布局下的 11 个子模块加手机布局下的 7 个子模块交付：
 
 `platform/wide/views/memory/` 11 个子模块 + `platform/phone/memory/` 7 个子模块：
 
 - **卡片视图**（`cards.rs`，三态 shell：`Loading` / `Empty` / `Content`）
 - **批量操作栏**（`batch_bar.rs`）：跨多卡批量归档 / 导出 / 加标签
 - **双轨搜索**：`raw` 行 vs `notes` 行；`hits invalidate`；facets chip（`facets.rs`）
-- **Pager + page-size selector**（`pager.rs`）：`locate_note` 页码在切换后正确
+- **Pager + page-size selector**（`pager.rs`）：`NoteFactRetrieval::retrieve` 页码在切换后正确
 - **Loadable**（`data.rs` + `loader.rs`）：所有 4 个 fetch 路由走它，failed fetch 不可表示为空（带回归测试）
 - **Toast**（`toast.rs`）：per-push seq identity（**模块私有 slot**，避免反复 spam）
 - **Stats**（`stats.rs`）：scope 到单一 agent；`raw_rows_total = filtered_count`（带回归测试 pin）
-- **深链 / 锚点**：`locate_note` 页码在 page-size selector 后正确
+- **深链 / 锚点**：`NoteFactRetrieval::retrieve` 页码在 page-size selector 后正确
 - **证据链 / `notes_citing`**：把反链渲染到 drawer
 - **来源**（`provenance.rs`）：writer / timestamp / source event 三元组
 - **跨代理选择**（`selection.rs`）：原子一致性，避免并发选择丢更新
@@ -424,6 +426,8 @@ ScoredFact[]（带 provenance 链）
 - **`memory.search total = filtered count`**（**不是** store total；带回归测试 pin）
 - **`memory.search`** 返回 raw rows only，**永不**返回 notes
 - **`graph.query`** 在 scoped fetch 失败时报告 `null` 而非 `0`
+- **会话级记忆**：`memory.sessions.summary` 压缩一个会话的记忆占用，`memory.sessions.preview` 预览它，`memory.sessions.search_summary` 返回紧凑的检索结果而不是完整行
+- **项目记忆**：`projects.memory.list` 列出挂在当前项目上的记忆
 - **Graph endpoints**：
   - `graph.neighbors` 端点**已退役**（被切掉，`graph.search` 命中携带完整 note 行替代）
 

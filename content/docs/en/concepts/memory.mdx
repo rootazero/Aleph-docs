@@ -310,7 +310,7 @@ pub struct GraphSnapshot {
 }
 ```
 
-4-signal retrieval weighting (`src/memory/notes/graph/community.rs`): ① note hit rate, ② skill recall, ③ contradiction, ④ duplication; Leiden refinement (`leidenalg` crate, pure-Rust binding) produces stable communities. The four insight classes `isolated` / `sparse` / `bridge` / `surprising` are written to `notes_graph_insights` and queryable through `note_manage`.
+4-signal retrieval weighting (`crates/aleph-graph-provider/src/graph/community.rs`): ① note hit rate, ② skill recall, ③ contradiction, ④ duplication; Leiden refinement (`leidenalg` crate, pure-Rust binding) produces stable communities. The four insight classes `isolated` / `sparse` / `bridge` / `surprising` are written to `notes_graph_insights` and queryable through `note_manage`.
 
 The `note_graph_query` tool: bidirectional BFS, typed-relation edges, supersession forced on the wikilink path so an outdated recall surfaces the corrected version, not the old one. The `memo://note/<path>` URI follows `notes_sources` back to the original raw memory / distillation source. The four provenance levels (`USER.md section / synthesis / distillation / raw`) are exposed by the `memory_trace` tool reading `notes_provenance` and `notes_sources`.
 
@@ -318,7 +318,7 @@ The `note_graph_query` tool: bidirectional BFS, typed-relation edges, supersessi
 
 ## Note-Layer Graph Expansion (§2.16 → §2.17)
 
-- **Hand-rolled Louvain community detection** (`src/memory/notes/graph/community.rs`): no external crate (R3 compliance), 4-signal retrieval weighting via `note_hit_rate` / `skill_recall_rate`
+- **Hand-rolled Louvain community detection** (`crates/aleph-graph-provider/src/graph/community.rs`): no external crate (R3 compliance), 4-signal retrieval weighting via `note_hit_rate` / `skill_recall_rate`
 - **Leiden refinement** as a second community-quality pass over Louvain
 - **`notes_sources` / `notes_provenance` / `notes_graph_cache` / `notes_graph_insights` tables**
 - **`notes_links` lifecycle**: `resolved_by` / `status` / `label` / `edge confidence` (with schema + migration + write)
@@ -405,18 +405,20 @@ Before 26.7.x, every `NoteConsolidate` (writing a `NoteConsolidated` event) and 
 - Stale note archival
 - Default-off governance gate (skill_gate L1 validation)
 
-### Vault Panel Refactor (26.7.27+, 13 `panel/memory` commits)
+### History: the Vault Panel refactor (26.7.27+, 13 `panel/memory` commits)
+
+The Leptos-era memory view was removed together with the old Panel on 2026-12-02. It had shipped as eleven submodules under the wide layout plus seven under the phone layout:
 
 `platform/wide/views/memory/` 11 submodules + `platform/phone/memory/` 7 submodules:
 
 - **Card view** (`cards.rs`, three-state shell: `Loading` / `Empty` / `Content`)
 - **Batch action bar** (`batch_bar.rs`): batch archive / export / tag across cards
 - **Dual-track search**: `raw` rows vs `notes` rows; `hits invalidate`; facets chip (`facets.rs`)
-- **Pager + page-size selector** (`pager.rs`): `locate_note` page index correct after switching
+- **Pager + page-size selector** (`pager.rs`): `NoteFactRetrieval::retrieve` page index correct after switching
 - **Loadable** (`data.rs` + `loader.rs`): all 4 fetch routes go through it; failed fetch cannot represent as empty (regression-pinned)
 - **Toast** (`toast.rs`): per-push seq identity (**module-private slot** to avoid spam)
 - **Stats** (`stats.rs`): scoped to a single agent; `raw_rows_total = filtered_count` (regression-pinned)
-- **Deep links / anchors**: `locate_note` page index correct after page-size switch
+- **Deep links / anchors**: `NoteFactRetrieval::retrieve` page index correct after page-size switch
 - **Evidence chain / `notes_citing`**: render backlinks into the drawer
 - **Provenance** (`provenance.rs`): writer / timestamp / source event triple
 - **Cross-agent selection** (`selection.rs`): atomic consistency, no lost updates on race
@@ -427,6 +429,8 @@ Before 26.7.x, every `NoteConsolidate` (writing a `NoteConsolidated` event) and 
 - **`memory.search total = filtered count`** (**not** store total; regression-pinned)
 - **`memory.search`** returns raw rows only, **never** returns notes
 - **`graph.query`** reports `null` (not `0`) on scoped fetch failure
+- **Session-scoped memory**: `memory.sessions.summary` compresses a session's memory footprint, `memory.sessions.preview` previews it, and `memory.sessions.search_summary` returns a compact search result instead of the full rows
+- **Project memory**: `projects.memory.list` lists the memory attached to the current project
 - **Graph endpoints**:
   - `graph.neighbors` endpoint **retired** (cut; `graph.search` returns a full note row on hit instead)
 

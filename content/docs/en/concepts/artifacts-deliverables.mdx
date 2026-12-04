@@ -89,7 +89,7 @@ artifact_store.put(session_key, ArtifactOrigin::Deliverable, spec).await?;
 
 | Channel | Behavior |
 |---------|----------|
-| **Panel** | artifact stored as `ArtifactOrigin::Deliverable` → triggers `unseen_artifacts` badge + auto-opens the browser tab |
+| **Panel** | artifact stored as `ArtifactOrigin::Deliverable` → the conversation's file pane lists it, previews it, and can download it |
 | **Telegram / Discord** | **Cannot auto-open a window** (no "Panel pane" for the user) — degrades to a banner notification + the text itself **carries substance** (not an empty link) |
 | **CLI / TUI** | Written to the local Deliverables list; user prompted to open in Panel |
 
@@ -103,6 +103,7 @@ artifact_store.put(session_key, ArtifactOrigin::Deliverable, spec).await?;
 |--------|---------|
 | `artifacts.list` | list all artifacts of current session (optional origin filter) |
 | `artifacts.read_text` | read text blob (**512 KB cap**, UTF-8 boundary trim, **read-only route** — must not enter Mutate lane) |
+| `artifacts.read_chunk` | read one byte chunk of an artifact by `offset` — the scoped byte read behind desktop *Save As* |
 | `session.export_html` | export the session transcript as self-contained HTML (see the next section) |
 
 **Gateway capability byte route** (`src/gateway/server/artifact_route.rs`):
@@ -119,24 +120,25 @@ The capability is in the path (`/artifact/{cap}/{id}/{filename}`), **never in a 
 
 `artifacts.read_text` is a **read-only route** — the `Mutate lane` does not see it (Panel doesn't use the `apply_layer_two` path to read), keeping artifact flow's "read-only + disk-isolated" purity.
 
+`artifacts.read_chunk` returns `DOWNLOAD_CHUNK_BYTES` (700 KiB) of base64 per call, so the decoded payload stays inside a one-megabyte transport frame. Canvas assets move the same way through `canvas.asset.read_chunk` and `canvas.asset.put_chunk`, with 48 KiB chunks — Web v1 carries at most 65,536 bytes in one JSON string.
+
 ## Panel "Deliverables" Pane
 
-`interfaces/webchat/src/components/artifacts/` (5 submodules: deliverable / files / mod / preview / row):
+`interfaces/panel/modules/chat/ConversationFiles.tsx` owns the file pane:
 
-- **Replaces the old inspector** — Deliverable is now a first-class pane citizen
-- **Text preview** + **artifact-driven badge** + **visible fallbacks** (round-3 review: 4 defects + 1 capability gap fixed)
-- **Pin + Open in browser**: newest Deliverable opened in browser; pinned to pane top
-- **`unseen_artifacts` badge** stays in sync with listing diff (rename / refactor-safe)
-- `deliverable.rs`: single-card render + `is_deliverable` priority sort
-- `files.rs`: project tree folded into a secondary section of the artifact pane
-- `preview.rs`: in-pane text preview (without leaving the session)
+- **Replaces the old inspector** — a Deliverable is now a first-class pane citizen
+- **Text and image preview** + **download** + **visible fallbacks** (round-3 review: 4 defects + 1 capability gap fixed)
+- **The listing** comes from `artifacts.summary`, so it stays in sync with the listing diff (rename / refactor-safe)
+- **Export**: the pane can export the session as a self-contained HTML document
 
-`interfaces/webchat/src/api/artifacts.rs` provides the Panel-side typed RPC client (`ArtifactsApi`):
+**History**: the Leptos-era submodules `deliverable.rs`, `files.rs`, and `preview.rs` were removed with the old Panel, together with the `unseen_artifacts` badge and the `is_deliverable` sort.
 
-```rust
-let items = ArtifactsApi::list(&state, session_key).await?;
-let preview = ArtifactsApi::read_text(&state, session_key, id).await?;
-let exported = ArtifactsApi::export_html(&state, session_key).await?;
+The Panel calls the Gateway through the shell SDK (`interfaces/panel/shell/sdk.ts`):
+
+```ts
+const items = await sdk.invoke("artifacts.summary", { session_key });
+const preview = await sdk.invoke("artifacts.read_text", { session_key, id });
+const exported = await sdk.invoke("session.export_html", { session_key });
 ```
 
 ## Session HTML Export
@@ -173,8 +175,8 @@ pub enum ArtifactError {
 - `src/export/{mod,collect,document,page,markdown,session_html,export}.rs` — HTML / Markdown render
 - `src/gateway/handlers/artifacts.rs` — 3 RPCs (~650 lines)
 - `src/gateway/server/artifact_route.rs` — `ArtifactRouteState` + `artifact_routes()` + capability decoding (prevents cap holders from enumerating other people's ids)
-- `interfaces/webchat/src/components/artifacts/{mod,deliverable,files,preview,row}.rs` — Panel 5 submodules
-- `interfaces/webchat/src/api/artifacts.rs` — Panel-side typed RPC client
+- `interfaces/panel/modules/chat/CanvasEditor.tsx{mod,deliverable,files,preview,row}.rs` — Panel 5 submodules
+- `src/gateway/handlers/artifacts.rs` — Panel-side typed RPC client
 
 ## Key Constraints & Contracts
 
@@ -190,7 +192,7 @@ pub enum ArtifactError {
 
 ### Round 3 Review (4 defects + 1 capability gap fixed)
 
-`artifacts.list` / pane render / `unseen_artifacts` badge stay in sync with the listing diff (rename / refactor-safe). The 4 Panel defects + 1 capability gap were fixed in one batch in Round 3.
+`artifacts.summary` / pane render stay in sync with the listing diff (rename / refactor-safe). The 4 Panel defects + 1 capability gap were fixed in one batch in Round 3.
 
 ### Relationship to `Loop / Goal / Strategy`
 

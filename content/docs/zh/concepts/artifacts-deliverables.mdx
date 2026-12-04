@@ -89,7 +89,7 @@ artifact_store.put(session_key, ArtifactOrigin::Deliverable, spec).await?;
 
 | 通道 | 行为 |
 |------|------|
-| **Panel** | artifact 落 `ArtifactOrigin::Deliverable` → 触发 `unseen_artifacts` badge + 自动开窗 |
+| **Panel** | artifact 落 `ArtifactOrigin::Deliverable` → 会话文件面板列出它，可预览、可下载 |
 | **Telegram / Discord** | **不能自动开窗**（用户没有「Panel pane」），降级为 banner 通知 + 文本内携带**实质内容**（不是空 link） |
 | **CLI / TUI** | 写到本地 Deliverable 列表，提示用户用 Panel 打开 |
 
@@ -103,6 +103,7 @@ artifact_store.put(session_key, ArtifactOrigin::Deliverable, spec).await?;
 |------|------|
 | `artifacts.list` | 列出当前会话的所有 artifact（按 `origin` 过滤可选） |
 | `artifacts.read_text` | 读取文本 blob（**512 KB cap**，UTF-8 边界裁剪，**纯读路由**——不应进 Mutate lane） |
+| `artifacts.read_chunk` | 按 `offset` 读取 artifact 的一段字节 —— 桌面端 *另存为* 用的作用域字节读 |
 | `session.export_html` | 把会话转写导出为自包含 HTML（详见下节「Session HTML 导出」） |
 
 **Gateway capability byte route**（`src/gateway/server/artifact_route.rs`）让远端客户端经认证 WS 也能读取——
@@ -119,24 +120,25 @@ capability 在 path 上：路径 `/artifact/{cap}/{id}/{filename}`，**绝不在
 
 `artifacts.read_text` 是个**纯读路由**——`Mutate lane` 不接这条 RPC（Panel 端不会用 `apply_layer_two` 路径来读），保持 artifact 流的「只读 + 落盘分离」纯洁度。
 
+`artifacts.read_chunk` 每次返回 `DOWNLOAD_CHUNK_BYTES`（700 KiB）的 base64，让解码后的载荷仍落在一个一兆的传输帧内。Canvas 资产走同一条路：`canvas.asset.read_chunk` 与 `canvas.asset.put_chunk`，分块大小 48 KiB —— Web v1 一个 JSON 字符串最多只带 65,536 字节。
+
 ## Panel "Deliverables" 面板
 
-`interfaces/webchat/src/components/artifacts/`（5 个子模块：deliverable / files / mod / preview / row）：
+`interfaces/panel/modules/chat/ConversationFiles.tsx` 负责文件面板：
 
 - **替代原 inspector**——Deliverable 现在是面板的一等公民
-- **Text preview** + **artifact-driven badge** + **可见回退**（round-3 review：4 缺陷 + 1 capability gap 已修）
-- **Pin + Open in browser**：最新一份 Deliverable 在浏览器里打开；钉到 pane 顶部
-- **`unseen_artifacts` badge** 与 listing diff 同步（rename / 重构后保持一致）
-- **deliverable.rs**：单卡片渲染 + 标记 `is_deliverable` 优先排序
-- **files.rs**：项目树折叠成 artifact 面板的二级 section
-- **preview.rs**：in-pane 文本预览（不离开会话）
+- **文本与图片预览** + **下载** + **可见回退**（round-3 review：4 缺陷 + 1 capability gap 已修）
+- **列表**来自 `artifacts.summary`，因此始终与 listing diff 同步（rename / 重构后保持一致）
+- **导出**：面板可以把会话导出成自包含的 HTML 文档
 
-`interfaces/webchat/src/api/artifacts.rs` 提供 Panel 端类型化 RPC 客户端（`ArtifactsApi`）：
+**历史**：Leptos 时代的 `deliverable.rs`、`files.rs`、`preview.rs` 子模块已移除（随旧 Panel 一并退役），`unseen_artifacts` badge 与 `is_deliverable` 排序也已移除。
 
-```rust
-let items = ArtifactsApi::list(&state, session_key).await?;
-let preview = ArtifactsApi::read_text(&state, session_key, id).await?;
-let exported = ArtifactsApi::export_html(&state, session_key).await?;
+Panel 通过 shell SDK（`interfaces/panel/shell/sdk.ts`）调用 Gateway：
+
+```ts
+const items = await sdk.invoke("artifacts.summary", { session_key });
+const preview = await sdk.invoke("artifacts.read_text", { session_key, id });
+const exported = await sdk.invoke("session.export_html", { session_key });
 ```
 
 ## Session HTML 导出
@@ -173,8 +175,8 @@ pub enum ArtifactError {
 - `src/export/{mod,collect,document,page,markdown,session_html,export}.rs` — HTML / Markdown 渲染
 - `src/gateway/handlers/artifacts.rs` — 3 个 RPC（~650 行）
 - `src/gateway/server/artifact_route.rs` — `ArtifactRouteState` + `artifact_routes()` + capability 解码（防 cap 持有者枚举别人的 id）
-- `interfaces/webchat/src/components/artifacts/{mod,deliverable,files,preview,row}.rs` — Panel 5 个子模块
-- `interfaces/webchat/src/api/artifacts.rs` — Panel 端类型化 RPC 客户端
+- `interfaces/panel/modules/chat/CanvasEditor.tsx{mod,deliverable,files,preview,row}.rs` — Panel 5 个子模块
+- `src/gateway/handlers/artifacts.rs` — Panel 端类型化 RPC 客户端
 
 ## 关键约束与契约
 
@@ -190,7 +192,7 @@ pub enum ArtifactError {
 
 ### Round 3 review（4 缺陷 + 1 capability gap 已修）
 
-`artifacts.list` / 面板渲染 / `unseen_artifacts` badge 与 listing diff 同步（rename / 重构后保持一致）。Panel 4 缺陷 + 1 capability gap 在 Round 3 一次性修完。
+`artifacts.summary` / 面板渲染与 listing diff 同步（rename / 重构后保持一致）。Panel 4 缺陷 + 1 capability gap 在 Round 3 一次性修完。
 
 ### 与 `Loop / Goal / Strategy` 的关系
 
