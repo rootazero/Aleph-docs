@@ -1,6 +1,8 @@
 # Aleph 文档站对齐路线图（2026-12 pass8）
 
-基线：Aleph `8acf824cb`（`Merge origin/main and reconcile desktop Panel documentation`），相对上一轮基线 `e9c68d3fa` 前进了 **57 个提交**。
+基线：Aleph `d1db4300b`（`Merge remote-tracking branch 'origin/main'`），相对上一轮基线 `e9c68d3fa` 前进了 **60 个提交**。
+
+> **勘误（pass9 补记）**：本文件初稿写的基线是 `8acf824cb`（57 个提交）。那是本轮开工时的 `HEAD`，但能力启停的三个提交 `1c5ed34f7`、`d8f664e2e`、`d1db4300b` 是在 2026-12-04 23:40 的一次 `merge origin/main` 快进之后才进入工作树的——本轮实际查证的代码是 `d1db4300b`。基线与提交数在此更正。
 上一轮成果见 [pass7 路线图](./ROADMAP-2026-12-pass7.md) 与 [pass7 终验报告](./VERIFICATION-2026-12-pass7.md)。
 
 ---
@@ -21,7 +23,7 @@
 
 | 层级 | 权威来源 | 本轮的用法 |
 |---|---|---|
-| T1 | 代码 | 一切"已实现"的判定以 HEAD `8acf824cb` 的源码为准 |
+| T1 | 代码 | 一切"已实现"的判定以 HEAD `d1db4300b` 的源码为准 |
 | T2 | 仓库文档 | `docs/reference/*` 作为解释层；与代码冲突时以代码为准并记录漂移 |
 | T3 | 站点 | 本轮的产出 |
 | T4 | 记忆 | 只用于定位，不作为断言来源 |
@@ -121,7 +123,7 @@ S0 路线图
 
 下一轮的入口：
 
-1. 基线推进到 `8acf824cb` 之后的上游提交；先重跑九道门确认没有漂移。
+1. 基线推进到 `d1db4300b` 之后的上游提交；先重跑九道门确认没有漂移。
 2. 观察上游是否把 `browser.workspace` 推广到 Remote 或 Web，以及 `capabilities.settings.*` 是否引入新的行类型。
 3. 观察 `shared/ui_logic` 的呈现模型是否继续扩展（新的行类型或新的分组规则），必要时扩写 `concepts/conversation-presentation.mdx`。
 4. 观察 Panel 与 TUI 的能力是否继续收敛到同一套模型；若上游引入第三个客户端，这一页要补。
