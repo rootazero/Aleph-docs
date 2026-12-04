@@ -49,6 +49,14 @@ Aleph 现在有三个客户端面：桌面应用（NSH 原生 + TSX Panel）、W
 
 本轮的做法是：修链接，并把绝对链接纳入 G3 结构门（门数不变，覆盖变严）。
 
+修完绝对链接之后，用跑起来的站点做实测，又挖出三族同类缺陷：
+
+1. **相对链接按文件解析、按路由不成立**。G3 此前把相对链接解析成文件系统路径，于是 `../tools` 因为「目录存在」而通过——但站点没有 `/tools` 这个路由（那里只有 `/tools/overview`）；`../gateway/methods/index` 因为「`index.mdx` 存在」而通过——但站点路由是 `/gateway/methods`。相对链接现在也按路由解析。
+2. **跨页片段指向已改名的标题**。19 处片段失效，例如 `#chat-send`（真实 id 是 `#chatsend`）、`#r1-brain-limb-separation`（真实 id 是 `#r1-brainlimb-separation`，标题里的连接符被 slug 规则吃掉）、`#fail-closed`（那一节根本没有这个标题，正确的落点是 `/security/exec-approval` 的 fail-closed 小节）。实测方式：构建后起服务，把渲染出来的 HTML 里的 `id` 抓下来逐一比对。
+3. **英文 API Reference 整页不可达**。`/api` 是 Next.js 的路由段（搜索接口 `src/app/api/search/route.ts` 住在这里），`[lang]/[[...slug]]` 因此永远接不到 `/api/rust` 与 `/api/jsonrpc`；英文站又不带 `/en` 前缀，于是这两页 404，而中文站 `/zh/api/rust` 正常。修法是在 `next.config.ts` 里把 `/api/*` 改写到英文 locale 的真实路由，`/api/search` 命中真实路由不受影响。
+
+修完之后，用构建产物实测：**171 个英文路由 + 171 个中文路由、132 组「路由 + 片段」全部可达，0 条死链、0 个失效片段**。验证脚本放在 `.pi/verify_links.py`（不进仓库），因为它依赖起服务。
+
 ## 二、真值分层
 
 | 层级 | 权威来源 | 本轮的用法 |
@@ -86,7 +94,9 @@ Aleph 现在有三个客户端面：桌面应用（NSH 原生 + TSX Panel）、W
 
 九道门在本轮开工时全绿，`scripts/baseline.json` 十二段仍全零。本轮**不放宽任何门**、**不新增门**；新增内容必须自己过门。
 
-G3 结构门的覆盖本轮被扩展（不是新增一道门）：此前它只校验相对链接，现在同时校验绝对站内链接、中文页的 `/zh` 前缀与跨语言串链。理由见「一、5」。
+G3 结构门的覆盖本轮被扩展（不是新增一道门）：此前它只校验相对链接，且把相对链接解析成文件路径；现在它同时校验绝对站内链接、中文页的 `/zh` 前缀、跨语言串链，并把相对链接按路由解析（目录 index 折叠成目录本身）。理由见「一、5」。
+
+片段（`#anchor`）的校验没有进 G3：站点的标题 id 由 fumadocs 的 slug 规则生成（中文标题保留中文、连接符被吃掉、括号变 `-`），离线复刻这套规则只会制造误报。本轮改用实测——构建后起服务，把渲染 HTML 里的 `id` 抓下来比对，脚本留在 `.pi/verify_links.py`。
 
 ## 五、分阶段路线
 
@@ -95,7 +105,7 @@ G3 结构门的覆盖本轮被扩展（不是新增一道门）：此前它只�
 | S0 | 勘误与路线图 | `docs/ROADMAP-2026-12-pass8.md`、`docs/VERIFICATION-2026-12-pass8.md` 的基线更正；`docs/ROADMAP-2026-12-pass9.md` |
 | S1 | 复核上一轮的三张新页面 | `capabilities/activation.mdx`、`concepts/browser-workspace.mdx`、`concepts/conversation-presentation.mdx`（en+zh） |
 | S2 | 补上终端客户端 | `interfaces/tui.mdx`（en+zh） |
-| S3 | 修复站内链接并接线 | 831 条绝对链接去掉 `/docs` 前缀；23 个死目标重定向到真实页面；G3 结构门扩展到绝对链接；新客户端页接入架构总览与 CLI 页 |
+| S3 | 修复站内链接并接线 | 831 条绝对链接去掉 `/docs` 前缀；23 个死目标重定向到真实页面；G3 结构门扩展到绝对链接并按路由解析相对链接；19 处失效片段修正；`/api` 段与英文 API Reference 不可达问题修复；新客户端页接入架构总览与 CLI 页 |
 | S4 | 更新日志、终验报告与推门 | `changelog.mdx`、`docs/VERIFICATION-2026-12-pass9.md`、九道门与构建门 |
 
 解锁关系：
@@ -129,18 +139,29 @@ S1、S2、S3 三段之间没有依赖关系，各自独立成立；S4 依赖全�
 
 | 阶段 | 提交 | 状态 |
 |---|---|---|
-| S0 | 待填 | 进行中 |
-| S1 | 待填 | 未开始 |
-| S2 | 待填 | 未开始 |
-| S3 | 待填 | 未开始 |
-| S4 | 待填 | 未开始 |
+| S0 | `33cc868` | 完成：pass8 基线标签勘误（`8acf824cb` → `d1db4300b`，57 → 60 个提交），本路线图成文。 |
+| S1 | `4b6ccef`、`a64605b` | 完成：三张新页面逐条对回代码；`a64605b` 补上 S1 引入的 MDX 表达式错误（正文里的 `{id}` 被 MDX 当成 JS 表达式，页面在预渲染期崩溃）。 |
+| S2 | `3f9cf9e` | 完成：`interfaces/tui.mdx`（en+zh）成页，接入 `interfaces/meta.json` 与 `interfaces/overview.mdx`。 |
+| S3 | `e162be2`、`5b3ee53`、`f080d2d` | 完成：831 条绝对链接去掉 `/docs` 前缀；23 个死目标重定向；19 处片段修正；英文 API Reference 修复；G3 结构门扩展（绝对链接 + 相对链接按路由解析）。 |
+| S4 | 本笔提交 | 完成：终验报告 `docs/VERIFICATION-2026-12-pass9.md`，九道门与构建门全绿，推送到 `origin/main`。 |
+
+> 中间提交不是逐笔过门的：G3 结构门在本轮被扩展两次，扩展后的门与内容修复落在同一批提交里，因此逐笔检出的结果并不代表最终状态。**本轮的验收对象是最终树**（九道门 + 构建门 + 构建产物实测全绿）。
 
 ## 八、遗留状态与下一轮的入口
 
 | 遗留项 | 状态 | 说明 |
 |---|---|---|
 | `scripts/baseline.json` | 全零 | 本轮没有放宽任何门，基线十二段仍为空。 |
-| 上一轮基线标签 | 待填 | 勘误写入 `ROADMAP-2026-12-pass8.md` 与 `VERIFICATION-2026-12-pass8.md`，并同步记忆。 |
+| 上一轮基线标签 | 已勘误 | 勘误写入 `ROADMAP-2026-12-pass8.md` 与 `VERIFICATION-2026-12-pass8.md`，并同步记忆。 |
+| 站内片段没有门禁覆盖 | 未覆盖 | 片段 id 由 fumadocs 的 slug 规则生成，离线复刻会误报；本轮改用构建产物实测（`.pi/verify_links.py`，不进仓库）。下一轮若要进 G3，需要先拿到可复用的 slug 实现。 |
+| 英文 API Reference 的路由 | 已修 | 修法是 `next.config.ts` 的改写，不是改目录名；如果将来新增 `api/` 下的文档页，改写规则（`/api/*` → `/en/api/*`）仍然生效，但若 `/api` 下再出现真实路由，需要把它排在改写之前。 |
 | TUI 浏览器查看器 | 默认禁用 | `ViewerLauncherConfig::default()` 关闭，缺可证明的远程 User 发行方认证；站点写"默认关闭"，不写"已支持"。 |
 | 终端拖选与剪贴板 | 平台验收不齐 | README 记录 Windows Terminal 已用真实 `user32.SendInput` 验证，legacy conhost / macOS / Linux 仍需人工验收。 |
-| 其余客户端面 | 待填 | 下一轮入口。 |
+| 其余客户端面 | 下一轮入口 | 站点仍没有 Remote / Web 专页，也没有 `interfaces/tui` 之外的第二个 CLI 类客户端；下一轮可从「客户端面是否齐了」这条线继续。 |
+
+下一轮的入口：
+
+1. 先用 `git merge-base --is-ancestor` 与 reflog 时间戳核对上游基线（上一轮就是在这里写错的），再动手写路线图；
+2. 复查 `capabilities/providers.mdx`、`concepts/session-recovery.mdx` 这两张以"能力"为轴的页面：它们把 provider crate 化与工具重放讲成两条独立线，值得再确认这两条线在代码里是不是真的解耦；
+3. 把「客户端面」列成一张表（桌面 / Web / 终端 / CLI / 消息平台），逐个对到专页，缺的就补，多的就合并；
+4. 门禁侧只做一件事：把站点实测脚本（链接 + 片段）收进仓库，接进 G3 前先解决 slug 复刻问题。
