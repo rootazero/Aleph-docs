@@ -173,6 +173,18 @@ Gateway RPC (session.append, session.get, …) ──► SessionManager ◄─�
 
 ---
 
+## Recovery after a crash
+
+Two different recoveries meet at the session event log, and this site keeps them apart.
+
+**Run resume** rebuilds the interrupted run. `src/session/reduction.rs` reduces the log into a `RunReduction` — the open run, its anchor, the dangling calls, the recovery cut, the progress counters and any contradictions — and `src/session/boundary_repair.rs` answers the dangling calls, the `tool_use` blocks that never received a `tool_result`. The repair is a pure derivation over the reduction plus two store calls, so it is idempotent and needs no Gateway state.
+
+**Tool replay** goes further: a call that was admitted, dispatched and then lost its answer can be sent again. `src/session/replay.rs` defines the evidence (`ReplayCandidate`) and the single-use permit (`ReplayPermit`), `src/session/tool_execution.rs` records the admission evidence (`ReplayAttestation`, `ToolExecutionInputEvidence`), `src/gateway/resume_coordinator.rs` authorizes each candidate against the current registry, the current Zahir lease and the current Gateway permissions, and `src/orchestrator/harness_bridge/replay_adapter.rs` is the production `ReplayPreparer`. The store hands out one claim per candidate (`ReplayClaim`), and the first invocation spends it.
+
+Exactly one built-in tool is replay-safe today: `memory_runtime_status`. See [Session recovery](../concepts/session-recovery) for the full contract and its limits.
+
+---
+
 ## Consumer Migration Status
 
 | Consumer | Status | Notes |
@@ -192,6 +204,11 @@ Gateway RPC (session.append, session.get, …) ──► SessionManager ◄─�
 | `src/session/in_process.rs` | `InProcessActorSessionService` implementation |
 | `src/session/actor.rs` | `SessionActor` — per-session tokio task |
 | `src/session/reduction.rs` | Pure reduction of the event log (`RunDisposition`, `RunProgress`, dangling-call detection) |
+| `src/session/boundary_repair.rs` | Answers the dangling calls of an interrupted run |
+| `src/session/replay.rs` | Replay evidence and the single-use permit (`ReplayPreparer`, `ReplayCandidate`, `ReplayPermit`) |
+| `src/session/tool_execution.rs` | Tool execution evidence (`ReplayAttestation`, `ToolExecutionInputEvidence`, `ToolExecutionSettlement`) |
+| `src/gateway/resume_coordinator.rs` | Run resume and replay authorization (`authorize_replay`) |
+| `src/orchestrator/harness_bridge/replay_adapter.rs` | The production `ReplayPreparer` and its sealed admission token |
 | `src/session/events.rs` | `SessionEvent` enum and helper types |
 | `src/session/store.rs` | SQLite schema and `SessionEventStore` trait |
 | `src/session/projection.rs` | `project_row` and other read-side projections |
@@ -208,6 +225,7 @@ Commit `01ba2bd2f` removed `SessionCreated`, `SessionDetached`, and `BudgetUpdat
 - [Gateway Architecture](./gateway) — RPC layer and session routing
 - [Agent Harness](./harness) — How the agent consumes session events
 - [Memory System](./memory) — Memory tools and persistence
+- [Session Recovery](../concepts/session-recovery) — Crash recovery and the tool replay contract
 
 ---
 

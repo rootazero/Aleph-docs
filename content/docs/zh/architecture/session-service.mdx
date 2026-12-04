@@ -173,6 +173,29 @@ agent_loop / AgentHarness ──► SessionService ──► session_events 表
 
 ---
 
+## 崩溃后的恢复
+
+两种不同的恢复都落在会话事件日志上，本文档把它们分开描述。
+
+**运行续跑**重建被中断的运行。`src/session/reduction.rs` 把日志归约成 `RunReduction`
+—— 未结束的运行、它的锚点、悬空调用、恢复切点、进度计数以及日志中的矛盾 ——
+`src/session/boundary_repair.rs` 负责回答那些悬空调用，也就是只发出 `tool_use` 而没有
+收到 `tool_result` 的调用块。这个修复是对归约结果加两次存储调用的纯推导，因此是幂等的，
+且不依赖网关状态。
+
+**工具重放**走得更远：一次已被准入、已派发但结果丢失的调用可以再发一次。
+`src/session/replay.rs` 定义证据（`ReplayCandidate`）与一次性许可（`ReplayPermit`），
+`src/session/tool_execution.rs` 记录准入证据（`ReplayAttestation`、
+`ToolExecutionInputEvidence`），`src/gateway/resume_coordinator.rs` 用当前注册表、当前
+Zahir 租约与当前网关权限逐个授权候选，`src/orchestrator/harness_bridge/replay_adapter.rs`
+是生产用的 `ReplayPreparer`。存储层为每个候选发出一份声明（`ReplayClaim`），第一次调用
+即把它用尽。
+
+今天只有恰好一个内置工具是重放安全的：`memory_runtime_status`。完整契约与限制见
+[会话恢复](../concepts/session-recovery)。
+
+---
+
 ## 消费者迁移状态
 
 | 消费者 | 状态 | 备注 |
@@ -192,6 +215,11 @@ agent_loop / AgentHarness ──► SessionService ──► session_events 表
 | `src/session/in_process.rs` | `InProcessActorSessionService` 实现 |
 | `src/session/actor.rs` | `SessionActor` —— 每会话 tokio 任务 |
 | `src/session/reduction.rs` | 事件日志的纯归约（`RunDisposition`、`RunProgress`、悬空调用检测） |
+| `src/session/boundary_repair.rs` | 回答被中断运行的悬空调用 |
+| `src/session/replay.rs` | 重放证据与一次性许可（`ReplayPreparer`、`ReplayCandidate`、`ReplayPermit`） |
+| `src/session/tool_execution.rs` | 工具执行证据（`ReplayAttestation`、`ToolExecutionInputEvidence`、`ToolExecutionSettlement`） |
+| `src/gateway/resume_coordinator.rs` | 运行续跑与重放授权（`authorize_replay`） |
+| `src/orchestrator/harness_bridge/replay_adapter.rs` | 生产用的 `ReplayPreparer` 及其封存准入令牌 |
 | `src/session/events.rs` | `SessionEvent` 枚举与辅助类型 |
 | `src/session/store.rs` | SQLite schema 与 `SessionEventStore` trait |
 | `src/session/projection.rs` | `project_row` 等读侧投影 |
@@ -208,6 +236,7 @@ agent_loop / AgentHarness ──► SessionService ──► session_events 表
 - [网关架构](./gateway) —— RPC 层与会话路由
 - [智能体工具链](./harness) —— 智能体如何消费会话事件
 - [记忆系统](./memory) —— 记忆工具与持久化
+- [会话恢复](../concepts/session-recovery) —— 崩溃恢复与工具重放契约
 
 ---
 
