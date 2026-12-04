@@ -31,8 +31,8 @@ Only one surface is live at a time. A second surface does not load the Panel.
 | Feature | Default | What it does |
 |---|---|---|
 | `embedded-core` | on | The shell can start and supervise its own `aleph-server`. |
-| `tsx-panel` | off | Pulls in the Panel crate and the platform bindings, and enables the `aleph/panel-surface` surface. |
-| `packaged-tsx-panel` | off | Adds the `aleph-packaged-panel` crate, which activates the packaged Panel instead of the WebView. |
+| `tsx-panel` | off | Pulls in the Panel crate and the platform bindings, and enables the `aleph/panel-surface` surface. In such a build the native surface is the default. |
+| `packaged-tsx-panel` | off | Adds the `aleph-packaged-panel` crate, which mounts the packaged Panel as the app's surface. |
 
 With `tsx-panel` enabled, the build fails when the bundle or the capability manifest is missing, and tells you to build the bundle first (`desktop/nsh-shell/build.rs`). `just panel-tsx-bundle` writes it; `just shell-build` packages the app together with `aleph-server` and the provider binaries.
 
@@ -53,7 +53,7 @@ The host also pushes events to the Panel:
 
 | Event | What it carries |
 |---|---|
-| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`. |
+| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`. On a Desktop IPC target it also carries `native_browser_workspace`; a Remote target always carries `token_authorization` and a `browser_origin`; a bundled Core carries `browser_origin` too. |
 | `aleph.voice.visibility` | `{visible}`. |
 | `aleph.event` | A live Gateway event under a negotiated topic, or the host's own `connection.stale` when the client dropped frames — the Panel then refetches instead of trusting its own view. |
 
@@ -67,7 +67,7 @@ The desktop host resolves a target before it does anything (`desktop/nsh-shell/s
 
 | Target | When |
 |---|---|
-| `Remote` | A remote Gateway was given. The Panel's token authorization is used over the Gateway WebSocket. |
+| `Remote` | A remote Gateway was given. The Panel's token authorization is used over the Gateway WebSocket, and the connection state reports the browser origin of that Gateway. |
 | `Local` | Desktop IPC is supported and an absolute socket path was supplied. |
 | `Bundled` | Desktop IPC is supported, no socket path was supplied, and the shell can run its own Core. |
 | `Unavailable` | Neither applies. The reason is carried with it. |
@@ -96,7 +96,9 @@ A definite connection refusal is what permits the host to start the sibling serv
 
 ## Choosing a renderer
 
-In a build that supports `tsx-panel`, set `ALEPH_SHELL_PANEL=tsx` for a non-QA launch to mount `aleph/panel-surface`. Leaving it unset mounts the WebView instead. The two never run at the same time. An invalid or unsupported explicit selection makes the shell refuse to start rather than silently fall back (`desktop/nsh-shell/src/cli.rs`).
+In a build with `tsx-panel`, the native surface is the default. `ALEPH_SHELL_PANEL` may be unset or set to `tsx`, and the shell registers `aleph/panel-surface` for a non-QA launch (`desktop/nsh-shell/src/cli.rs`). Any other value makes the shell refuse to start rather than silently fall back.
+
+A build without `tsx-panel` has no Panel surface at all: the shell shows "Native Panel is unavailable in this build." The WebView path survives only for a QA launch, which loads the page over the local service's legacy `web_view` shape and bridges it with the JSON protocol described in the history section below (`desktop/nsh-shell/src/app.rs`).
 
 To run the shell against a local Gateway over Desktop IPC:
 
@@ -109,13 +111,13 @@ The recipe rebuilds the bundle, launches the shell with `tsx-panel`, and points 
 ## Known limits
 
 - The desktop host reaches local Desktop IPC only. A WebSocket target set with `--connect` reports `unavailable` instead of falling back to a WebSocket.
-- Desktop IPC is Unix-only today: the availability gate is `cfg!(unix)`, so a Windows bundle keeps the WebView transport for its bundled local Gateway (`shared/client/src/local_ipc.rs`).
-- The Windows named-pipe implementation is complete, but its production entry point stays closed until the independent-account authorization evidence is in place.
+- Desktop IPC is Unix-only today: the availability gate is `aleph_client::local_ipc::AVAILABLE` (`shared/client/src/local_ipc.rs`), whose value is `cfg!(unix)`. A Windows bundle therefore offers the Remote target and leaves Local to the Named Pipe work.
+- The Windows named-pipe implementation is complete and its endpoint is validated (`shared/client/src/local_ipc/windows.rs`), but the production entry point stays closed until the Named Pipe verification lands.
 - The layout storage key always uses `desktop-ipc` as the endpoint segment, even when the socket path differs (`shared/ui_logic/src/panel/layout.rs`).
 
 ## History: the WebView bridge
 
-Before the TSX Panel, the shell mounted a WebView and bridged it to the host with a JSON protocol: the host posted messages with `window.nsh.postMessage`, and the page answered over the same channel (`desktop/nsh-shell/src/panel_bridge.rs`, `desktop/nsh-shell/src/panel_bridge.js`). The typed contract for that bridge — `ShellRequest` and `PanelReply` — still lives in `shared/protocol/src/panel_shell.rs`, and the bridge is still in the tree for the WebView path. The NSH path does not use it: there, the Panel talks to the host through the `aleph.*` functions above.
+Before the TSX Panel, the shell mounted a WebView and bridged it to the host with a JSON protocol: the host posted messages with `window.nsh.postMessage`, and the page answered over the same channel (`desktop/nsh-shell/src/panel_bridge.rs`, `desktop/nsh-shell/src/panel_bridge.js`). The typed contract for that bridge — `ShellRequest` and `PanelReply` — still lives in `shared/protocol/src/panel_shell.rs`, and the bridge is still in the tree for the QA WebView path. The NSH path does not use it: there, the Panel talks to the host through the `aleph.*` functions above. Commit `ac4651eb7` removed the `webview` capability block from `desktop/nsh-shell/nsh.json`, so the packaged app declares no WebView at all.
 
 ## Further reading
 

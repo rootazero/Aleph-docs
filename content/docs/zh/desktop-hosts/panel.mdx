@@ -31,8 +31,8 @@ Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capabil
 | Feature | 默认 | 作用 |
 |---|---|---|
 | `embedded-core` | 开启 | shell 可以自己启动并看护一个 `aleph-server`。 |
-| `tsx-panel` | 关闭 | 引入 Panel crate 与各平台绑定，并启用 `aleph/panel-surface` surface。 |
-| `packaged-tsx-panel` | 关闭 | 引入 `aleph-packaged-panel` crate，用打包好的 Panel 取代 WebView。 |
+| `tsx-panel` | 关闭 | 引入 Panel crate 与各平台绑定，并启用 `aleph/panel-surface` surface；在这样的构建里原生 surface 是默认形态。 |
+| `packaged-tsx-panel` | 关闭 | 引入 `aleph-packaged-panel` crate，把打包好的 Panel 作为应用 surface 挂载。 |
 
 打开 `tsx-panel` 后，缺少 bundle 或 capability 清单会让构建失败，并提示先构建 bundle（`desktop/nsh-shell/build.rs`）。`just panel-tsx-bundle` 负责写出它；`just shell-build` 把应用连同 `aleph-server` 与各 provider 二进制一起打包。
 
@@ -53,7 +53,7 @@ Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capabil
 
 | 事件 | 携带什么 |
 |---|---|
-| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`。 |
+| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`。Desktop IPC 目标还带 `native_browser_workspace`；Remote 目标始终带 `token_authorization` 与 `browser_origin`；自带 Core 的目标也带 `browser_origin`。 |
 | `aleph.voice.visibility` | `{visible}`。 |
 | `aleph.event` | 协商出的 topic 下的实时 Gateway 事件；或者宿主自己的 `connection.stale`——客户端丢了帧，此时 Panel 应当重新取数，而不是相信自己的视图。 |
 
@@ -67,7 +67,7 @@ Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capabil
 
 | 目标 | 何时 |
 |---|---|
-| `Remote` | 给了远端 Gateway。通过 Gateway WebSocket 使用 Panel 的令牌授权。 |
+| `Remote` | 给了远端 Gateway。通过 Gateway WebSocket 使用 Panel 的令牌授权，连接状态里也会报告该 Gateway 的浏览器 origin。 |
 | `Local` | 支持 Desktop IPC，且给了绝对 socket 路径。 |
 | `Bundled` | 支持 Desktop IPC，没给 socket 路径，且 shell 能跑自己的 Core。 |
 | `Unavailable` | 都不满足。附带具体原因。 |
@@ -96,7 +96,9 @@ shell 判断候选目标上有没有 Aleph Gateway 在应答，靠的是请求 `
 
 ## 选择渲染器
 
-在支持 `tsx-panel` 的构建里，非 QA 启动时设置 `ALEPH_SHELL_PANEL=tsx` 就挂载 `aleph/panel-surface`；不设则挂载 WebView。两者不会同时运行。显式选择非法或不受支持时，shell 拒绝启动，而不是悄悄回退（`desktop/nsh-shell/src/cli.rs`）。
+在启用了 `tsx-panel` 的构建里，原生 surface 是默认形态。`ALEPH_SHELL_PANEL` 可以不设，也可以设为 `tsx`，非 QA 启动时 shell 会注册 `aleph/panel-surface`（`desktop/nsh-shell/src/cli.rs`）。其他取值会让 shell 拒绝启动，而不是悄悄回退。
+
+没有 `tsx-panel` 的构建根本没有 Panel surface：shell 会显示 "Native Panel is unavailable in this build."。WebView 路径只留给 QA 启动，它通过本地服务的旧 `web_view` 形态加载页面，并用下文历史章节里的 JSON 协议做桥接（`desktop/nsh-shell/src/app.rs`）。
 
 要让 shell 通过 Desktop IPC 连本地 Gateway：
 
@@ -109,13 +111,14 @@ just shell-tsx-dev /absolute/path/to/socket
 ## 已知限制
 
 - 桌面宿主只能连本地 Desktop IPC。用 `--connect` 设置的 WebSocket 目标会报 `unavailable`，不会回退到 WebSocket。
-- Desktop IPC 目前仅限 Unix：可用性判定是 `cfg!(unix)`，所以 Windows 包给它自带的本地 Gateway 保留 WebView 传输（`shared/client/src/local_ipc.rs`）。
+- Desktop IPC 目前仅限 Unix：可用性判定是 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`），其值就是 `cfg!(unix)`。因此 Windows 包提供 Remote 目标，Local 留给 Named Pipe 工作。
+- Windows 命名管道实现已经完整，端点也会校验（`shared/client/src/local_ipc/windows.rs`），但在 Named Pipe 验收落地之前，生产入口仍然关闭。
 - Windows 命名管道实现已经完成，但它的生产入口要等独立账户授权的证据到位后才开放。
 - 布局存储键的 endpoint 段始终是 `desktop-ipc`，即使 socket 路径不同（`shared/ui_logic/src/panel/layout.rs`）。
 
 ## 历史：WebView 桥接
 
-在 TSX Panel 之前，shell 挂载的是 WebView，并用一套 JSON 协议把它与宿主连起来：宿主用 `window.nsh.postMessage` 发消息，页面在同一通道上回应（`desktop/nsh-shell/src/panel_bridge.rs`、`desktop/nsh-shell/src/panel_bridge.js`）。那套桥接的类型化契约——`ShellRequest` 与 `PanelReply`——至今还在 `shared/protocol/src/panel_shell.rs` 里，桥接本身也仍在树中，服务于 WebView 路径。NSH 路径不用它：那里 Panel 通过上面那批 `aleph.*` 函数与宿主对话。
+在 TSX Panel 之前，shell 挂载的是 WebView，并用一套 JSON 协议把它与宿主连起来：宿主用 `window.nsh.postMessage` 发消息，页面在同一通道上回应（`desktop/nsh-shell/src/panel_bridge.rs`、`desktop/nsh-shell/src/panel_bridge.js`）。那套桥接的类型化契约——`ShellRequest` 与 `PanelReply`——至今还在 `shared/protocol/src/panel_shell.rs` 里，桥接本身也仍在树中，服务于 QA 的 WebView 路径。NSH 路径不用它：那里 Panel 通过上面那批 `aleph.*` 函数与宿主对话。提交 `ac4651eb7` 从 `desktop/nsh-shell/nsh.json` 里删掉了 `webview` 能力块，因此打包应用完全不声明 WebView。
 
 ## 延伸阅读
 
