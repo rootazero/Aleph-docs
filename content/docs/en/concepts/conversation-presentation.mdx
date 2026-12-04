@@ -1,0 +1,73 @@
+---
+title: "Conversation Presentation"
+description: "How a conversation is presented: one shared Rust model behind the Panel and the TUI, with grouped tool calls, a unified diff gutter, a session plan, child activity, and a reading position that survives history."
+---
+
+A conversation is not a list of strings. It is a stream of tool calls, file edits, plans, background agents, and partial answers — and the reader has to be able to look at any of it without losing their place. That job belongs to one shared Rust model, `shared/ui_logic/src/transcript/`, which both the Panel and the TUI paint.
+
+The model is pure data → data. It decides what folds, what groups, which line numbers a diff shows, and which rows a surface should draw. It never draws. Two clients therefore cannot disagree about a fold, a summary, a hunk, or a colour role.
+
+## The row model
+
+The unit is a `TranscriptEntry`. A tool call is a `ToolRow`; a merged run of read-only calls is a `ToolGroup`; what a row shows is a `RowBody`; its state is a `RowStatus`. A turn summary is a `TurnSummaryEntry`, and a TUI-only attachment is a `TuiAttachment`.
+
+History and the live stream enter through the same reducer, `merge_history_tool_calls`. A page that was re-fetched after a reconnect is therefore laid out exactly like the page that was streamed.
+
+## Tool groups
+
+`group_entries` merges consecutive read-only tool rows into one *Explored N calls* group. The rules are deliberately narrow:
+
+- Only read-only rows group. An edit, a write, or a shell command never groups, and always breaks a run.
+- Up to `MAX_GAP_TEXT` (3) blank assistant texts between two read-only rows are tolerated; the gap is swallowed into the group's position.
+- A group of one dissolves back into a plain row — grouping never hides a single call.
+
+The Panel applies the same rule per run: `groupToolCalls` in `interfaces/panel/modules/chat/toolGroups.ts` keys the grouping by the run id, so a group can never span two runs. The expansion state lives outside the group, so regrouping a live list keeps an already open reader open.
+
+## The unified diff gutter
+
+`diff_rows(change, expanded)` returns a `DiffView`, which is a sum type with a paintable arm and an unavailable arm. A diff the server withheld and a diff that genuinely changed nothing therefore cannot look the same: the caller cannot reach rows without matching the other arm.
+
+A collapsed diff shows `COLLAPSED_DIFF_ROWS` (2) rows; an expanded one shows up to `EXPANDED_DIFF_ROWS` (400). Word-level highlighting comes from `word_spans`, an LCS over token runs. Over the cell budget — `LCS_CELL_BUDGET_COLLAPSED` (200,000) or `LCS_CELL_BUDGET_EXPANDED` (1,000,000) — it falls back to plain spans, and a line longer than `MAX_INLINE_LINE_CHARS` (700) gets no inline spans at all. `stats_label` renders the summary as `+12 -3`, or the reason the hunks are unavailable.
+
+Both clients derive the line-number gutter from the same typed rows: a deletion shows its old line number, an addition or a context row its new one. The TUI and the Panel therefore agree on what a diff looks like line by line.
+
+## Reading position
+
+The list keeps the reader's anchor while older messages are prepended. Only confirmed new entries count as new: a row that has not arrived yet does not move the position.
+
+## Returning to the latest
+
+The list counts newly appended live entries, and when the reader has scrolled away a jump control appears. The keyboard shortcut `ctrl+end` returns to the newest row, and an acknowledged local send resumes following. Returning to the latest is session-aware: it follows the session the reader is actually in.
+
+## The session plan
+
+`chat.history` returns the session's plan next to its messages. The plan is a `PlanSnapshot` with an optional objective and items whose status is a `PlanItemStatus` — `Pending`, `InProgress`, or `Completed`. The scratchpad tool attaches the plan to its result, and `RunSummary.plan` carries the terminal one, so the plan survives both a live turn and a later re-fetch.
+
+The Panel renders it as *Plan · 2/5 completed* in `interfaces/panel/modules/chat/Activity.tsx`.
+
+## Child activity
+
+Background agents show up through the shared scoped child projection in `shared/ui_logic/src/subagent_tree.rs`: `SubagentActivity`, `arrange`, `SortMode`, and `FilterMode`. It is fed by the `subagent.tree` and `run.subagent_tree` events.
+
+Each node carries its lifecycle — running, completed, failed, cancelled, or timed out — the number of tool calls it made, and a result preview. A settled event that arrives while an older snapshot is being applied is still applied, so a finished background agent does not stay "running" in the list.
+
+## Opening a child session
+
+The Panel switches to a child only after `chat.history` authorizes it and returns its history. A missing child session projection leaves the parent visible, and a new send or a draft edit invalidates a pending child navigation.
+
+The authorization itself was repaired upstream. `materialize_child` in `src/gateway/session_projector/child_relations.rs` reads every durable `SubagentRelation` before granting any visibility and refuses a child whose relations disagree — "conflicting durable parents or ACL" — because a retired spawn event still establishes identity while transcript retirement never transfers ownership. `child_metadata` in `src/gateway/session_store/child.rs` then derives the child's owner and scope from that relation's attribution: a project's roster governs visibility, and its next speaker need not be the same owner. A group parent without trustworthy durable attribution stays denied, because group bindings can move.
+
+## Older messages
+
+*Load older messages* prepends up to `SCROLLBACK_MAX_ROWS` (200) projected rows by stable id, and the reader's anchor survives the prepend.
+
+## Known limits
+
+A cold attach that happens before the first committed assistant row can lack the tool prefix of a turn that is already running. The background tree events do not identify a coordination task or a specific delegation tool, so the tree shows activity, not intent.
+
+## Further reading
+
+- [Panel](../interfaces/panel) — the TSX surface that paints this model
+- [Session Service](../architecture/session-service) — the durable session behind a transcript
+- [Chat Methods](../gateway/methods/chat) — `chat.history`, `chat.send`, and the live feed
+- [Browser Workspace](./browser-workspace) — the owner-scoped tabs behind the Panel browser

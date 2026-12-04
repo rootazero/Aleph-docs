@@ -1,0 +1,73 @@
+---
+title: "会话呈现"
+description: "一段对话是怎么被呈现的：Panel 与 TUI 背后同一个共享 Rust 模型，含工具分组、统一 diff 行号槽、会话计划、子代理活动，以及在翻阅历史后依然成立的阅读位置。"
+---
+
+一段对话不是一串字符串。它是一股工具调用、文件修改、计划、后台 agent 与未完成答案组成的流，而读者必须能随时查看其中任何一部分，又不丢掉自己的位置。这件事属于一个共享的 Rust 模型 `shared/ui_logic/src/transcript/`，Panel 与 TUI 都只是照它绘制。
+
+这个模型是纯粹的 data → data：它决定什么折叠、什么分组、diff 显示哪些行号，以及某个界面该画哪些行。它自己不画。两个客户端因此不可能在折叠、摘要、hunk 或颜色角色上产生分歧。
+
+## 行模型
+
+基本单位是 `TranscriptEntry`。一次工具调用是 `ToolRow`；一串只读调用合并成的组是 `ToolGroup`；一行显示的内容是 `RowBody`；它的状态是 `RowStatus`。回合摘要是 `TurnSummaryEntry`，TUI 专有的附件是 `TuiAttachment`。
+
+历史与实时流经由同一个 reducer `merge_history_tool_calls` 进入模型。因此断线重连后重新取回的那一页，与当初流式送出的那一页，排版完全一致。
+
+## 工具分组
+
+`group_entries` 把连续的只读工具行合并成一个 *Explored N calls* 组。规则刻意收得很窄：
+
+- 只有只读行会分组。编辑、写入与 shell 命令永不分组，并且总是打断一段连续区间。
+- 两个只读行之间最多容忍 `MAX_GAP_TEXT`（3）条空白 assistant 文本；这些空行被吞进组所在的位置。
+- 只有一行的组会化回普通行——分组永远不会藏起单独一次调用。
+
+Panel 应用同一条规则，但按轮次来：`interfaces/panel/modules/chat/toolGroups.ts` 里的 `groupToolCalls` 以轮次 id 作为分组键，因此一个组绝不会横跨两轮。展开状态存放在组之外，所以实时列表重新分组时，已经展开的阅读器仍然保持展开。
+
+## 统一 diff 行号槽
+
+`diff_rows(change, expanded)` 返回 `DiffView`，它是一个和类型：一支可绘制，一支不可用。于是「服务器隐去内容」与「这次修改确实没动任何行」不可能长得一样——调用方不可能不匹配另一支就取到行。
+
+折叠的 diff 显示 `COLLAPSED_DIFF_ROWS`（2）行；展开的最多显示 `EXPANDED_DIFF_ROWS`（400）行。词级高亮来自 `word_spans`，它对 token 串做 LCS。超出单元格预算时——`LCS_CELL_BUDGET_COLLAPSED`（200,000）或 `LCS_CELL_BUDGET_EXPANDED`（1,000,000）——它退回为纯文本 span；长度超过 `MAX_INLINE_LINE_CHARS`（700）的行则完全不做行内 span。`stats_label` 把摘要渲染成 `+12 -3`，或者渲染成「hunk 不可用」的原因。
+
+两端都从同一批带类型的行推导出行号槽：删除行显示它原来的行号，新增行与上下文行显示新的行号。于是 TUI 与 Panel 对一个 diff 逐行的样子完全一致。
+
+## 阅读位置
+
+翻入更早的消息时，列表会保住读者的锚点。只有确认到达的新条目才算新增：还没到的行不会移动位置。
+
+## 回到最新
+
+列表统计新追加的实时条目；当读者已经滚开时会出现一个跳转控件。键盘快捷键 `ctrl+end` 回到最新一行，被确认的本地发送会恢复跟随。回到最新是会话感知的：它跟随的是读者当前所在的那个会话。
+
+## 会话计划
+
+`chat.history` 在返回消息的同时返回会话的计划。计划是一个 `PlanSnapshot`，带可选的目标，以及状态为 `PlanItemStatus` 的条目——`Pending`、`InProgress` 或 `Completed`。scratchpad 工具把计划挂在自己的结果上，`RunSummary.plan` 则携带终态版本，因此计划在一轮实时对话之后、在之后重新取回之后都还在。
+
+Panel 把它渲染成 *Plan · 2/5 completed*，见 `interfaces/panel/modules/chat/Activity.tsx`。
+
+## 子代理活动
+
+后台 agent 通过 `shared/ui_logic/src/subagent_tree.rs` 里共用的受限子投影出现：`SubagentActivity`、`arrange`、`SortMode` 与 `FilterMode`。它由 `subagent.tree` 与 `run.subagent_tree` 事件喂给。
+
+每个节点带上自己的生命周期——running、completed、failed、cancelled 或 timed out——它做过的工具调用次数，以及一段结果预览。在应用较旧快照时到达的「已结束」事件仍然会被应用，因此一个已经结束的后台 agent 不会在列表里一直显示为 running。
+
+## 打开子会话
+
+只有当 `chat.history` 授权并且返回了它的历史，Panel 才会切到子会话。子会话投影缺失时父会话仍然可见；新的发送或草稿编辑会让待执行的子会话跳转失效。
+
+授权本身在上游被修好了。`src/gateway/session_projector/child_relations.rs` 里的 `materialize_child` 在授予任何可见性之前，先读完每一条持久化的 `SubagentRelation`，并拒绝关系彼此矛盾的子会话——「conflicting durable parents or ACL」——因为已退役的 spawn 事件仍确立身份，而转录退役从不转移所有权。随后 `src/gateway/session_store/child.rs` 里的 `child_metadata` 从这条关系的归属推导子会话的所有者与 scope：项目的名册决定可见性，而它的下一位发言者不必是同一个所有者。缺少可信持久化归属的 group 父会话仍然被拒绝，因为 group 绑定会移动。
+
+## 更早的消息
+
+*Load older messages* 按稳定 id 前插最多 `SCROLLBACK_MAX_ROWS`（200）行投影内容，读者锚点在前插之后依然保持。
+
+## 已知限制
+
+在第一条 assistant 行落库之前进行的冷连接，可能缺少一轮已经在运行的对话的工具前缀。后台树事件不会标出哪个是协调任务、也不会标出具体用了哪个委派工具，因此这棵树展示的是活动，而不是意图。
+
+## 延伸阅读
+
+- [Panel](../interfaces/panel)——绘制这个模型的 TSX 界面
+- [会话服务](../architecture/session-service)——转录背后的持久会话
+- [Chat 方法](../gateway/methods/chat)——`chat.history`、`chat.send` 与实时流
+- [浏览工作区](./browser-workspace)——Panel 浏览器背后按所有者限定的标签页
