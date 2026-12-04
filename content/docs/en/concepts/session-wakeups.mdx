@@ -1,0 +1,173 @@
+---
+title: "Session Wakeups"
+description: "A durable, capability-scoped wakeup that continues one conversation on a schedule or on an event: the loop capability, its eight trigger kinds, its safety caps, the loop.wakeup.manage RPC, and the Panel editor that manages it."
+---
+
+> **Current state (2026-12-03+).** A session wakeup is a first-class capability, not a cron job.
+> It wakes **the conversation that created it**, inherits that creator's verified permissions, and
+> keeps its own state in Core. The design landed in `333775e3f` (design), `6b20330fd` (runtime),
+> and `e9d787be5` (Panel).
+
+## What a session wakeup is
+
+A session wakeup is a persistent instruction to continue one objective inside one conversation:
+wake this session later, re-run this prompt, and let the model decide when it is done.
+It differs from a background job in three ways that matter:
+
+- **It reuses the conversation.** The wake continues the session it was created in, so the model
+  keeps the context, the tool results and the running permissions it already had.
+- **It is scoped to the creator.** Mutations require current session ownership; an operator can
+  read the status and stop a wakeup inside their scope, but cannot silently rewrite it.
+- **Its state survives a restart.** Instances, deadlines and pending wakes live in a SQLite
+  database, not in the memory of the process that created them.
+
+## Choosing a scheduling entry point
+
+Aleph has three scheduling mechanisms, and they are not interchangeable.
+
+| Entry point | Execution context | Recovery |
+|---|---|---|
+| `/loop`, the `loop` tool, Scheduled Jobs → Session wakeups | Wakes the originating conversation with the verified creator's permissions and conversation context | No wakes while the Gateway is offline. Fixed and calendar schedules advance to the next slot; a model-paced deadline missed offline pauses instead of firing late |
+| `/cron manage`, the CLI `cron` command, Scheduled Jobs → Gateway jobs | The Gateway starts an independent job with either a stable job session or a separate session per run | The Gateway applies the job's catch-up settings and records run history |
+| OS cron | The operating system launches the command | Determined by the operating system and the invoked command |
+
+All three Cron forms use one canonical Cron service; the wakeup path is a different service with
+a different authority model. If you want "keep doing X in this conversation", use a wakeup. If you
+want "run this prompt on a schedule, conversation irrelevant", use Cron.
+
+## The capability boundary
+
+The Gateway owns the wakeup capability; nothing else may keep its own copy of the state.
+
+- The capability is named `session_wakeup` (`src/looping/control.rs`), it is a **Task** capability,
+  and its tool schema is generated from the wire type `LoopOperation`.
+- A second capability, `session_wakeup_task_settlement`, is the event source that lets a wakeup
+  wait for an authorised coordination task to settle.
+- The handler registry and the ownership tree hold the handler and its lease. Slash commands, the
+  agent tool and the RPC all resolve through the same authorised path, so the three entry points
+  cannot drift apart.
+- The registry is a process-global singleton (`src/looping/mod.rs`), backed by a SQLite store
+  (`src/looping/store.rs`) whose database lives in the data directory as `loops.db`.
+
+The design is written down in `docs/superpowers/specs/2026-12-03-loop-capability-design.md` and the
+upstream reference page is `docs/reference/SESSION_WAKEUPS.md`.
+
+## Triggers
+
+A wakeup carries one typed trigger. The wire type `LoopTrigger`
+(`shared/protocol/src/loop_wakeups.rs`) defines eight kinds:
+
+| Trigger | Fires when |
+|---|---|
+| `fixed` | The interval has elapsed (`interval_ms`) |
+| `adaptive` | The model chooses the pace: the wakeup turn sets the next delay with `next_wake`; the fallback delay is ten minutes |
+| `calendar` | The cron expression matches, evaluated in the configured time zone |
+| `event` | A subscribed event source reports a settlement |
+| `clock_and_task` | Both the clock trigger and the selected task outcomes are satisfied |
+| `process` | A managed background process is idle for `idle_ms`, or reports a terminal status |
+| `workflow` | A team run, a registered workflow definition, or an ordered stage list settles |
+| `batch` | A set of independent subagent items settles |
+
+Internally the same distinction is the `Cadence` enum in `src/looping/types.rs`
+(`Fixed`, `ModelPaced`, `Calendar`, `Event`, `Process`, `Workflow`, `Batch`).
+
+A batch accepts **one to 32** independent items (`MAX_BATCH_ITEMS` in `src/looping/batch.rs`) and
+runs at most **eight** of them concurrently (`MAX_IN_FLIGHT`). Batch dispatch needs the Subagents
+Provider in a trusted installation and a tool policy that permits unattended dispatch.
+
+## Actions
+
+The `loop` tool (`src/builtin_tools/loop_manage.rs`) and the `loop.wakeup.manage` RPC share the
+same eight actions, defined as `LoopAction`:
+
+`start`, `stop`, `status`, `update`, `list`, `pause`, `resume`, `stop_all`.
+
+`start` requires the objective in `prompt`. `update` may set `next_wake` during an admitted wake
+turn. `stop` ends the wakeup and cancels the work it owns; `stop_all` is the operator-scoped
+sweep. Intervals are written in human form — `30s`, `5m`, `2h` — and a fixed interval below one
+second is rejected.
+
+## Safety caps
+
+Every wakeup can be bounded on three axes, and the caps are part of the operation, not a
+suggestion:
+
+- `max_iterations` — stop after this many ticks.
+- `timeout_minutes` — stop after this much wall-clock time.
+- `token_budget` — a soft budget; a wakeup whose usage cannot be verified stays **paused** until
+  its creator confirms the budget.
+
+The default soft iteration cap is 500 (`DEFAULT_SOFT_MAX_ITERATIONS` in
+`src/builtin_tools/loop_manage.rs`), and the model-paced fallback delay is ten minutes
+(`MODEL_PACED_FALLBACK_MS`).
+
+## State and recovery
+
+The SQLite row stores the instance, its deadlines, the pending wake and the correlation IDs.
+Admission is ordered: the wakeup first acquires the session's run slot and a concurrency permit,
+and only then records the wake. A busy session coalesces matching signals into a single pending
+wake, while a queued human message still enters through the ordinary queue.
+
+Settlement is read from the session log by wake run ID, both while live and after a restart.
+Each admitted wake is charged exactly once for its verified input and output tokens; manual
+turns in the same conversation are accounted separately. A wake whose settlement cannot be
+proven is marked interrupted, and native task and subagent records are used to reconcile work
+that already started.
+
+Task notifications revalidate the captured event-source lease before a wake is recorded. If the
+Gateway observes that the lease was withdrawn, the subscription is persisted as closed with the
+reason `source_withdrawn` and stays closed after a restart.
+
+## Gateway surface
+
+- **RPC** — `loop.wakeup.manage` carries a `LoopOperation` and returns a `LoopOperationResult`
+  (`Row` for a single wakeup, `Rows` for a list). It is registered in
+  `src/gateway/handlers/mod.rs` and resolves to `crate::looping::control::invoke_rpc`.
+  Mutations require a verified person and ownership of the target session; `status` and `stop`
+  are additionally available to an operator inside their scope.
+- **Event** — `loop.wakeup.changed` announces that a wakeup changed. The event is scoped to the
+  session key (`src/gateway/event_visibility.rs`), so a client only sees the wakes of sessions it
+  may see.
+- **Projection** — `LoopView` is the read model: key, revision, prompt, status, cadence, trigger,
+  allowed actions, cleanup state, last and next wake, iterations used, deadline, token budget,
+  stop reason and scope.
+
+## The Panel editor
+
+The Panel renders the projection and owns no state of its own — that rule is written into the
+code as well (`interfaces/panel/modules/sessionWakeupFields.ts`):
+
+- `interfaces/panel/modules/SessionWakeups.tsx` lists the wakeups, next to the Gateway jobs in
+  the Scheduled Jobs view.
+- `interfaces/panel/modules/SessionWakeupEditor.tsx` edits one wakeup: target session, trigger,
+  next deadline, safety caps.
+- `interfaces/panel/modules/sessionWakeupFields.ts` holds the shared shapes and the read helpers,
+  so the list and the editor agree on how a row is read.
+
+The Gateway performs the authorisation, validation and state derivation; the Panel sends the
+operation and re-reads the snapshot when it receives `loop.wakeup.changed`. State is persisted
+before the notification is emitted, and the Panel re-reads after a reconnect or a missed
+notification.
+
+## Known limits
+
+- A wakeup needs an existing session that the caller owns and may send turns to; creation does
+  not create the conversation.
+- Observation is not ownership: subscribing to a task or a process leaves that work owned by the
+  task or process that started it.
+- Replacing a wakeup waits for admitted wakes and owned work to settle.
+- The wakeup capability is in Core. It is not one of the provider crates, and the provider
+  architecture does not change its authority model.
+
+## History
+
+Before 2026-12-03 the middle ground was missing: cron was persistent but conversation-independent,
+and the heartbeat was a short-interval pulse. The wakeup capability was designed in
+`333775e3f`, wired into the runtime in `6b20330fd`, and given a Panel surface in `e9d787be5`.
+The obsolete timer path in the execution engine was removed in `e3dbdd0cc`.
+
+## Further reading
+
+- [Loop / Goal / Strategy](./looping-goal-strategy) — the three sibling subsystems and where a wakeup stops and the goal pursuit begins.
+- [Task Scheduling](./task-scheduling) — the Gateway's job model.
+- [Arena](./arena) — the scoped task surface the task-settlement trigger waits on.

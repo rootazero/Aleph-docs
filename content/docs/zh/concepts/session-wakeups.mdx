@@ -1,0 +1,147 @@
+---
+title: "会话唤醒"
+description: "一种持久、面向能力作用域的唤醒：在排程或事件到来时继续同一个会话——loop 能力、八种触发器、安全上限、loop.wakeup.manage RPC，以及管理它的 Panel 编辑器。"
+---
+
+> **当前状态（2026-12-03 起）。** 会话唤醒是一等能力，不是 cron 作业。
+> 它唤醒**创建它的那个会话**，继承该创建者已验证的权限，并把自己的状态留在 Core 里。
+> 设计见 `333775e3f`，运行时接线见 `6b20330fd`，Panel 界面见 `e9d787be5`。
+
+## 会话唤醒是什么
+
+会话唤醒是一条持久指令：在稍后的某个时刻继续**这一个会话里的这一个目标**——
+唤醒这个会话，重跑这段提示词，然后由模型判断何时算完成。
+它与后台作业有三点实质区别：
+
+- **它复用那个会话。** 唤醒在创建它的会话里继续，因此模型保留了已有的上下文、工具结果和运行中的权限。
+- **它按创建者授权。** 变更操作要求当前会话所有权；操作员可以在自己作用域内查看状态并停止唤醒，但不能悄悄改写它。
+- **它的状态能跨重启存活。** 实例、到期时间与待唤醒记录存在 SQLite 数据库里，而不是创建它的进程内存中。
+
+## 三种排程入口的分工
+
+Aleph 有三套排程机制，彼此不可互换。
+
+| 入口 | 执行位置 | 恢复规则 |
+|---|---|---|
+| `/loop`、`loop` 工具、Scheduled Jobs → 会话唤醒 | 以创建者已验证的权限和会话上下文唤醒原会话 | Gateway 离线期间不唤醒。固定间隔与日历排程推进到下一个时点；模型节奏的截止时间在离线期间错过则暂停，而不是迟到补跑 |
+| `/cron manage`、CLI `cron`、Scheduled Jobs → Gateway 作业 | Gateway 起一个独立作业，使用稳定作业会话或每次运行独立会话 | Gateway 按作业的补跑策略处理，并记录运行历史 |
+| 操作系统 cron | 由操作系统拉起命令行 | 由操作系统与被调用的命令决定 |
+
+三种 Cron 形式使用同一个 Cron 服务；唤醒是另一套服务、另一套权威模型。
+想要「在这个会话里持续做 X」就用唤醒；想要「按排程跑这段提示词，与会话无关」就用 Cron。
+
+## 能力边界
+
+唤醒能力归 Gateway 所有；其它任何地方都不能自己留一份状态。
+
+- 能力名为 `session_wakeup`（`src/looping/control.rs`），是一个 **Task** 能力，
+  其工具 schema 由线上类型 `LoopOperation` 生成。
+- 第二个能力 `session_wakeup_task_settlement` 是事件源，让唤醒可以等待某个已授权的协调任务结算。
+- handler 注册表与所有权树持有 handler 与它的租约。斜杠命令、Agent 工具与 RPC
+  都经同一条被授权的路径解析，三个入口不会各自漂移。
+- 注册表是进程级全局单例（`src/looping/mod.rs`），由 SQLite 存储支撑
+  （`src/looping/store.rs`），数据库位于数据目录下的 `loops.db`。
+
+设计写在 `docs/superpowers/specs/2026-12-03-loop-capability-design.md`，
+上游参考页是 `docs/reference/SESSION_WAKEUPS.md`。
+
+## 触发器
+
+一个唤醒带一个带类型的触发器。线上类型 `LoopTrigger`
+（`shared/protocol/src/loop_wakeups.rs`）定义了八种：
+
+| 触发器 | 触发时机 |
+|---|---|
+| `fixed` | 间隔已到（`interval_ms`） |
+| `adaptive` | 由模型决定节奏：唤醒回合用 `next_wake` 指定下一次延迟；兜底延迟为十分钟 |
+| `calendar` | cron 表达式命中，按配置时区求值 |
+| `event` | 订阅的事件源报告了一次结算 |
+| `clock_and_task` | 时钟触发与指定的任务终态同时满足 |
+| `process` | 受管后台进程空闲 `idle_ms`，或报告终态 |
+| `workflow` | 团队运行、已注册的工作流定义或有序阶段列表结算 |
+| `batch` | 一组独立子 Agent 工作项结算 |
+
+内部对应 `src/looping/types.rs` 里的 `Cadence` 枚举
+（`Fixed`、`ModelPaced`、`Calendar`、`Event`、`Process`、`Workflow`、`Batch`）。
+
+一个批次接受 **1 到 32** 个独立工作项（`src/looping/batch.rs` 的 `MAX_BATCH_ITEMS`），
+最多并发 **8** 个（`MAX_IN_FLIGHT`）。批次派发需要可信安装中的 Subagents Provider，
+以及允许无人值守派发的工具策略。
+
+## 操作
+
+`loop` 工具（`src/builtin_tools/loop_manage.rs`）与 `loop.wakeup.manage` RPC
+共用同一组操作，定义为 `LoopAction`：
+
+`start`、`stop`、`status`、`update`、`list`、`pause`、`resume`、`stop_all`。
+
+`start` 必须在 `prompt` 里给出目标。`update` 可以在已准入的唤醒回合里设置 `next_wake`。
+`stop` 结束唤醒并取消它拥有的工作；`stop_all` 是操作员作用域的清扫。
+间隔用人类可读形式书写——`30s`、`5m`、`2h`——固定间隔低于一秒会被拒绝。
+
+## 安全上限
+
+每个唤醒都可以在三个轴上设限，而且这些上限是操作的一部分，不是建议：
+
+- `max_iterations` —— 到这么多次 tick 后停止。
+- `timeout_minutes` —— 到这么多墙钟时间后停止。
+- `token_budget` —— 软预算；用量无法核实的唤醒保持**暂停**，直到创建者确认预算。
+
+默认软迭代上限是 500（`src/builtin_tools/loop_manage.rs` 的 `DEFAULT_SOFT_MAX_ITERATIONS`），
+模型节奏的兜底延迟是十分钟（`MODEL_PACED_FALLBACK_MS`）。
+
+## 状态与恢复
+
+SQLite 行保存实例、到期时间、待唤醒与关联 ID。
+准入是有序的：唤醒先取得会话的运行位与并发名额，然后才记账。
+会话繁忙时，匹配到的信号合并为一次待唤醒，而排队的人的消息仍走原来的入口。
+
+结算按唤醒 run ID 从会话日志里读取，在线与重启后都是如此。
+每次准入的唤醒只计入一次已核实的输入与输出令牌；同一会话里的人工回合单独计账。
+结算无法证实的唤醒标记为中断；原生任务库与子 Agent 记录用于核对已经启动的工作。
+
+任务通知在记录唤醒前会重新校验捕获的事件源租约。
+若 Gateway 观察到租约已被撤销，订阅会以 `source_withdrawn` 持久结算，并在重启后保持关闭。
+
+## Gateway 接口
+
+- **RPC** —— `loop.wakeup.manage` 携带一个 `LoopOperation`，返回 `LoopOperationResult`
+  （`Row` 表示单个唤醒，`Rows` 表示列表）。它在 `src/gateway/handlers/mod.rs` 注册，
+  最终解析到 `crate::looping::control::invoke_rpc`。
+  变更操作要求已验证的人身份与目标会话所有权；`status` 与 `stop` 对作用域内的操作员额外开放。
+- **事件** —— `loop.wakeup.changed` 通报唤醒发生变化。事件按会话键作用域化
+  （`src/gateway/event_visibility.rs`），客户端只会看到它有权看到的会话的唤醒。
+- **投影** —— `LoopView` 是读模型：key、revision、prompt、status、cadence、trigger、
+  允许的操作、清理状态、上次与下次唤醒、已用迭代数、截止时间、令牌预算、停止原因与作用域。
+
+## Panel 编辑器
+
+Panel 只渲染投影，不持有任何自己的状态——这条规则也写在代码里
+（`interfaces/panel/modules/sessionWakeupFields.ts`）：
+
+- `interfaces/panel/modules/SessionWakeups.tsx` 列出唤醒，与 Gateway 作业并排显示在 Scheduled Jobs 视图里。
+- `interfaces/panel/modules/SessionWakeupEditor.tsx` 编辑单个唤醒：目标会话、触发器、下次截止时间、安全上限。
+- `interfaces/panel/modules/sessionWakeupFields.ts` 保存共享形状与读取辅助函数，
+  让列表与编辑器对「一行怎么读」保持一致。
+
+鉴权、校验与状态推导由 Gateway 完成；Panel 发出操作，并在收到 `loop.wakeup.changed` 时重新读取快照。
+状态先落盘再发通知，Panel 在重连或漏掉通知后重新读取。
+
+## 已知限制
+
+- 唤醒需要一个调用者拥有、且当前能发消息的已有会话；创建不会顺带创建会话。
+- 观察不等于拥有：订阅某个任务或进程，所有权仍留在启动它的一方。
+- 替换一个唤醒要等已准入的唤醒与它拥有的工作结算完。
+- 唤醒能力在 Core 里，不属于 provider crate，provider 架构不改变它的权威模型。
+
+## 历史
+
+在 2026-12-03 之前，中间的地带是缺的：cron 持久但与会话无关，heartbeat 只是短间隔脉冲。
+唤醒能力在 `333775e3f` 设计、`6b20330fd` 接入运行时、`e9d787be5` 拿到 Panel 界面。
+执行引擎里过时的定时路径在 `e3dbdd0cc` 被删除。
+
+## 与其它页的关系
+
+- [Loop / Goal / Strategy](./looping-goal-strategy) —— 三个兄弟子系统，以及唤醒在哪里让位给目标追逐。
+- [Task Scheduling](./task-scheduling) —— Gateway 的作业模型。
+- [Arena](./arena) —— 任务结算触发器所等待的作用域化任务界面。

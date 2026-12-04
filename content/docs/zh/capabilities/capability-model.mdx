@@ -387,6 +387,18 @@ pub struct BackendLease {
 
 注册表的广播是实时通知的 tap（256 槽，滞后会丢），不是持久恢复来源。`subscribe` 把广播同步排空成纯 `CapabilityChangeStream`；滞后的接收方从新快照重同步并发出 `CapabilityChange::Invalidated`，而不是假装投递了每个事件。该广播不支持持久恢复（`src/capability/zahir_facade.rs`）；会话事件存储是独立的接口（`src/session/store.rs` 的 `SessionEventStore`）。
 
+### 工具投影在构造描述符之前先过滤
+
+`ToolBackendAdapter::tool_in_scope` 是工具条目的唯一判定：kind 为 `Tool`、工具命名空间，以及作用域要求的行为 facet（`src/capability/backend.rs`）。工具列表先用这个判定过滤注册表条目，之后才把条目转成运行时描述符，因此范围外的工具不会被构造出描述符。注册表描述符本身保持身份级；facade 在此之后才把返回的描述符绑定到请求的可见性作用域（`src/capability/zahir_facade.rs`）。
+
+### facet 成员关系在游标处跟踪
+
+只订阅某个 facet 的订阅方过去会不断收到它早已见过的 id。投影宿主现在按消费者跟踪这份成员关系（`QueueState` 里的 `facet_members`，`src/capability/projection_host.rs`）：离开作用域的工具以 `Unregistered` 投递，重新进入的工具以 `Registered` 投递，而从未属于该作用域的工具的变化被丢弃。成员关系随溢出后的替换快照一起重置；每个消费者队列上限为 64 条待处理项（`DEFAULT_PENDING_CAPACITY`），位于 256 槽位的注册表广播之下。
+
+### 发布游标只属于一个修订域
+
+发布游标就是工具注册表自身的修订号（`src/capability/zahir_facade.rs`）。它过去取工具注册表修订号与 special 能力注册表修订号的最大值，混了两个独立修订域，可能掩盖一次工具发布。现在 facade 只发布工具修订号；special 记录仍搭在同一份发布切面里。
+
 ## 进程级能力句柄
 
 裸 `OnceLock<Arc<T>>` 加安装函数与 getter 时，如果 getter 回退到默认值，读取方无法区分「启动时没安装」与「安装的就是这个值」。`CapabilitySlot::install` 将写值和记录安装结果封装为一步（`MetaGuard` 模式：先写值再盖戳）。条件安装的 `else` 分支可调用 `CapabilitySlot::decline`，应传入缺失的输入，而不是症状，因为 `because` 会原样显示给运维（`src/capability/mod.rs`）。
@@ -464,5 +476,9 @@ pub struct BackendLease {
 | **协议即投影**：一份描述，多个出口；新协议只是新增一个 adapter，不动 Core | 第十二节「协议是投影」 | `TransportTarget`（`Mcp` / `AcpJson` / `StateDatabase`）与 `Zahir::project`（`src/capability/facade.rs`），但 `Projection` 只带能力 id 列表，而活实现返回默认 `ProjectionMetadata`（`src/capability/zahir_facade.rs`） |
 | **可逆 / 持久效果分类**：owner 释放时统一撤销；跨不可逆边界的 effect 走「落盘意图 → 执行 → 落盘结果」三明治 | 第九节「Reversible Effects 与 Durable Effects」，9.4 | `CapabilityFacet::ExternalEffect`（`src/capability/descriptor.rs`）、`EffectClaim` 与 `OwnershipTree::dispose`（`src/capability/ownership.rs`）；reducer `src/capability/effect_claim.rs` 尚未接线 |
 | **依赖图**：声明依赖，用于装配顺序、撤销顺序与 `doctor` 诊断；依赖不可用时返回结构化「暂不可用」错误 | 第十节「Dependency Graph」，10.2 | `Service` 关系边（`requires` / `provides` / `conflicts`，`crates/aleph-slot-api/src/capability.rs`）与 `BackendLease` 的 `required_resources`（`src/capability/facade.rs`）；没有独立的依赖图，也没有 `doctor` 诊断 |
+
+> **状态：已设计，尚未落地** — 有界生产重放写在 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` 里：它提出一个经明确审计的只读重放试点，并与持久准入、当前授权和 SQLite claim 事务绑定。今天的活路径仍是「快照 + 通知」：落后的订阅方从新快照重同步，并收到 `CapabilityChange::Invalidated`。
+
+> **状态：已设计，尚未落地** — 有界生产重放写在 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` 里：它提出一个经明确审计的只读重放试点，并与持久准入、当前授权和 SQLite claim 事务绑定。今天的活路径仍是「快照 + 通知」：落后的订阅方从新快照重同步，并收到 `CapabilityChange::Invalidated`。
 
 > **状态：规划中** — 槽位目录、替换机制与统一分发注册表是另一份蓝图 `docs/research/aleph_modularization_plan.md`（第 3、4、8 节）的设计。参见[槽位与替换](./slots-and-replacement)。

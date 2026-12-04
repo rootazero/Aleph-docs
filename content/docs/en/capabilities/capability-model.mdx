@@ -387,6 +387,18 @@ The struct also holds a provider adapter, an optional `MemoryRuntime`, a `Policy
 
 The registry broadcast is a live notification tap (256 slots, lag can drop), not a durable recovery source. `subscribe` drains it synchronously into a pure `CapabilityChangeStream`; a lagged receiver resyncs from a fresh snapshot and emits `CapabilityChange::Invalidated` rather than pretending it delivered every event. The broadcast does not support durable recovery (`src/capability/zahir_facade.rs`); session event storage is a separate interface (`SessionEventStore` in `src/session/store.rs`).
 
+### Tool projections are filtered before construction
+
+`ToolBackendAdapter::tool_in_scope` is the single predicate for a tool entry: kind `Tool`, the tool namespace, and the behavior facet the scope asked for (`src/capability/backend.rs`). Tool listings apply that predicate to the registry entries and only then turn an entry into a runtime descriptor, so a descriptor is never built for a tool that is out of scope. The registry descriptor itself stays identity-level; the facade binds the returned descriptor to the requested visibility scope afterwards (`src/capability/zahir_facade.rs`).
+
+### Facet membership is tracked at the cursor
+
+A subscriber that asked for one facet used to keep receiving ids it had already seen. The projection host now tracks that membership per consumer (`facet_members` in `QueueState`, `src/capability/projection_host.rs`): a tool that leaves the scope is delivered as `Unregistered`, a tool that re-enters it as `Registered`, and a change about a tool that never belonged to the scope is dropped. The membership resets together with the replacement snapshot that follows an overflow, and each consumer queue is bounded at 64 pending items (`DEFAULT_PENDING_CAPACITY`) under the 256-slot registry broadcast.
+
+### The publication cursor belongs to one revision domain
+
+The publication cursor is the tool registry's own revision (`src/capability/zahir_facade.rs`). It used to be the maximum of the tool registry revision and the special-capability registry revision, which mixed two independent domains and could hide a tool publication. The facade now publishes the tool revision alone; the special records ride along in the same publication cut.
+
 ## Process-wide capability handles
 
 With a bare `OnceLock<Arc<T>>`, an install function, and a getter that falls back to a default, readers cannot tell “startup never installed it” from “startup installed this very value.” `CapabilitySlot::install` encapsulates writing the value and recording the outcome in one operation, writing first and then stamping the outcome in the `MetaGuard` pattern. The `else` branch of a conditional installation can call `CapabilitySlot::decline`. Name the missing input rather than the symptom: operators see `because` verbatim (`src/capability/mod.rs`).
@@ -464,5 +476,7 @@ To recover the old implementation, use git: `git log --diff-filter=D -- src/capa
 | **Protocol as projection**: one description, many exits; a new protocol is just a new adapter, with no change to Core | Section 12, "协议是投影" (protocols are projections) | `TransportTarget` (`Mcp` / `AcpJson` / `StateDatabase`) and `Zahir::project` (`src/capability/facade.rs`), but `Projection` carries only a list of capability ids and the live implementation returns default `ProjectionMetadata` (`src/capability/zahir_facade.rs`) |
 | **Reversible / durable effect classification**: uniform undo on owner release; effects that cross an irreversible boundary follow an "intent → execute → result" sandwich | Section 9, "Reversible Effects 与 Durable Effects", subsection 9.4 | `CapabilityFacet::ExternalEffect` (`src/capability/descriptor.rs`), `EffectClaim`, and `OwnershipTree::dispose` (`src/capability/ownership.rs`); the reducer `src/capability/effect_claim.rs` is not wired yet |
 | **Dependency graph**: declared dependencies drive assembly order, revocation order, and `doctor` diagnostics; an unavailable dependency returns a structured "temporarily unavailable" error | Section 10, "Dependency Graph", subsection 10.2 | `Service` relation edges (`requires` / `provides` / `conflicts`, `crates/aleph-slot-api/src/capability.rs`) and `BackendLease`'s `required_resources` (`src/capability/facade.rs`); there is no separate dependency graph and no `doctor` diagnostic |
+
+> **Status: designed, not shipped** — the bounded production replay is specified in `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md`: it proposes one explicitly audited read-only replay pilot, tied to durable admission, current authorization, and the SQLite claim transaction. The live path today is still snapshot plus notification: a subscriber that lagged resyncs from a fresh snapshot and receives `CapabilityChange::Invalidated`.
 
 > **Status: planned** — the slot catalog, replacement mechanism, and unified dispatch registry come from a separate blueprint, `docs/research/aleph_modularization_plan.md` (sections 3, 4, and 8). See [Slots and Replacement](./slots-and-replacement).
