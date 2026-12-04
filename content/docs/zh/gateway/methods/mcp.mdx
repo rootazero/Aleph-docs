@@ -3,9 +3,9 @@ title: "mcp.*"
 description: "MCP 服务器管理 RPC 方法"
 ---
 
-`mcp.*` 是 MCP 插件宿主的运行时接口。处理模块位于 `src/gateway/handlers/mcp.rs`,九个核心方法通过 `register_mcp_handlers` 在 `McpManagerActor` 启动后连接。在模拟模式(没有 MCP actor)中,命名空间不存在,任何 `mcp.*` 调用返回 `Method not found`。三个审批方法在 `HandlerRegistry::new()` 中以 stub 形式直接注册——它们当前只记录日志并返回成功。
+`mcp.list` 是唯一有客户端的服务器管理动词：CLI 的 `doctor`。它由 `src/bin/aleph-server/commands/start/builder/handlers/mcp.rs` 中的 `register_mcp_handlers` 接线，且只在 MCP manager 成功接入时注册；若未接入，该方法保持未注册，Gateway 返回标准的 method-not-found 错误。
 
-`mcp_config.*` 是 MCP 服务器的设置页 CRUD 接口;它与运行时方法并列注册,仅在 MCP manager 存在时连接。
+`mcp_config.*` 是 MCP 服务器的设置页 CRUD 接口。它由 `register_mcp_config_handlers` 在同一个条件下与运行时方法一起注册。
 
 ## 方法
 
@@ -39,7 +39,7 @@ description: "MCP 服务器管理 RPC 方法"
 
 **响应:** 成功时 `{ "ok": true }`。
 
-### mcp.delete
+### mcp_config.delete
 
 删除 MCP 服务器配置。
 
@@ -49,96 +49,13 @@ description: "MCP 服务器管理 RPC 方法"
 
 **响应:** `{ "ok": true }`。
 
-### mcp.status
+### 2026-09-20 已移除
 
-获取单个 MCP 服务器的详细状态,包括实时 `pid`、`uptime_seconds` 和 `restart_count`。
+十一个 `mcp.*` 动词在 2026-09-20 被移除：`mcp.add`、`mcp.update`、`mcp.delete`、`mcp.status`、`mcp.logs`、`mcp.start`、`mcp.stop`、`mcp.restart`、`mcp.tools`、`mcp.resources` 和 `mcp.prompts`。它们没有任何客户端。持久化 CRUD 归 `mcp_config.*`；模型通过 `mcp_list_prompts` 与 `mcp_list_resources` 工具看到 prompts 与 resources，工具则来自目录。
 
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `id` | string | 是 | 服务器 id |
+### 2026-12-02 已移除
 
-**响应:** 完整的 `ServerStatus` 对象,或 `RESOURCE_NOT_FOUND`(`-32004`)。
-
-### mcp.logs
-
-获取一个服务器的最近日志。MCP actor **不**保留日志缓冲;此处理函数返回空列表加 `implemented: false`,让客户端能区分"无日志"与"实现缺失"。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `id` | string | 是 | 服务器 id |
-| `max_lines` | number | 否 | 默认为 100 |
-
-**响应:** `{ "logs": [], "implemented": false }`。
-
-### mcp.start
-
-启动已停止的 MCP 服务器。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `id` | string | 是 | 服务器 id |
-
-**响应:** `{ "ok": true }`。
-
-### mcp.stop
-
-停止运行中的 MCP 服务器。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `id` | string | 是 | 服务器 id |
-
-**响应:** `{ "ok": true }`。
-
-### mcp.restart
-
-停止再启动 MCP 服务器。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `id` | string | 是 | 服务器 id |
-
-**响应:** `{ "ok": true }`。
-
-### mcp.tools
-
-列出所有健康 MCP 服务器对外公布的工具(聚合视图)。**请求:** 无参数。**响应:** `{ "tools": [ ...Tool... ] }`。每行包含 `name`、`description`、`server`。
-
-### mcp.resources
-
-列出所有健康 MCP 服务器对外公布的资源。**响应:** `{ "resources": [ ...Resource... ] }`。
-
-### mcp.prompts
-
-列出所有健康 MCP 服务器对外公布的 prompts。**响应:** `{ "prompts": [ ...Prompt... ] }`。
-
-### mcp.list_pending_approvals
-
-列出所有等待用户响应的审批请求。Stub 实现;返回空数组,因为审批处理函数尚未接入。在 `HandlerRegistry::new()` 中直接注册,因此无论 MCP actor 是否启动,始终存在。
-
-**响应:** `{ "result": [] }`。
-
-### mcp.respond_approval
-
-提交用户对审批请求的响应。Stub 实现;只记录日志并返回成功。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `request_id` | string | 是 | 审批请求 id |
-| `approved` | boolean | 是 | 用户是否批准 |
-| `reason` | string | 否 | 自由文本原因 |
-
-**响应:** `{ "success": true }`。
-
-### mcp.cancel_approval
-
-取消待处理的审批请求。Stub 实现;只记录日志并返回成功。
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `request_id` | string | 是 | 审批请求 id |
-
-**响应:** `{ "success": true }`。
+三个审批动词随 `0cb025e55` 的受监督能力绑定一起移除：`mcp.list_pending_approvals`、`mcp.respond_approval` 和 `mcp.cancel_approval`。它们是只记录日志并返回成功的 stub。
 
 ## Config 字段
 
@@ -165,6 +82,9 @@ description: "MCP 服务器管理 RPC 方法"
 | `mcp_config.create` | 新增配置行,API 密钥入 vault |
 | `mcp_config.update` | 更新配置行 |
 | `mcp_config.delete` | 删除配置行 |
+| `mcp_config.provider_status` | 报告受监督 MCP provider 的状态 |
+| `mcp_config.provider_start` | 启动受监督 MCP provider |
+| `mcp_config.provider_stop` | 停止受监督 MCP provider |
 
 设置页通过 `mcp_config.*` 编辑;运行时的 `mcp.*` 接口反映最终的实时状态。
 

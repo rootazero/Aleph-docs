@@ -38,8 +38,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gate_baseline import load_baseline, split_violations, update_section  # noqa: E402
+from gate_exempt import exempt_lines  # noqa: E402
 
-CENSUS_RE = re.compile(r'\(\s*"([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)"\s*,\s*Class::(Admin|Open)')
+# 方法名的段允许驼峰：代码里真实存在 `plugins.callAgent`、`providers.setDefault`
+# 这类注册名。只认小写段的门会让它们同时从「已注册」和「已文档化」两侧消失，
+# 于是既不判幽灵也不判缺失——注册了却永远看不见。
+CENSUS_RE = re.compile(r'\(\s*"([a-z][a-z0-9_]*(?:\.[A-Za-z0-9_]+)+)"\s*,\s*Class::(Admin|Open)')
 # 部分 census 条目不是字面量，而是协议 crate 里的常量，例如
 # `aleph_protocol::chat_transcript::CHAT_TRANSCRIPT_DETAILS_METHOD`。
 # 只认字面量的门会让这类方法凭空消失：注册了，却永远不会被判成「已注册未文档化」。
@@ -48,7 +52,11 @@ CENSUS_CONST_RE = re.compile(
     re.S,
 )
 CONST_VALUE_RE = re.compile(r'pub\s+const\s+([A-Z][A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"')
-DOC_TOKEN_RE = re.compile(r"`([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)`")
+DOC_TOKEN_RE = re.compile(r"`([a-z][a-z0-9_]*(?:\.[A-Za-z0-9_]+)+)`")
+# 标题里的方法名常常不加反引号（`### plugins.callTool`）。只看反引号的话，
+# 这些名字对方法册是不可见的——既不判幽灵，也不判缺失。
+HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+HEADING_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])([a-z][a-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?![A-Za-z0-9_.])")
 NON_METHOD_SUFFIXES = (".rs", ".toml", ".md", ".mdx", ".json", ".js", ".ts", ".tsx", ".yml", ".yaml")
 # 这些前缀是**源码/文档路径**，不是 RPC 方法名。注意 `config.` 不在此列：
 # `config.get` / `config.schema` / `config.reload` 是真实的方法命名空间。
@@ -120,10 +128,27 @@ CONFIG_NON_METHODS = {
     "config.policies",
 }
 
+# **ACP 客户端能力名**，不是 Gateway RPC 方法。`initialize` 请求里宣告的
+# `capabilities` 块描述的是「本客户端能代劳什么」，由
+# `crate::acp::incoming::IncomingHandler` 处理（`src/acp/protocol.rs`）。
+# 它们与 Gateway 的 `fs.*` / `session.*` 方法命名空间同名但不是同一层协议，
+# 因此逐个列出，而不是整体豁免 `fs.` / `session.` 前缀。
+ACP_CLIENT_CAPABILITIES = {
+    "fs.readTextFile",
+    "fs.writeTextFile",
+    "session.requestPermission",
+}
+
+# **文件名**，不是方法名。命名空间前缀与某个方法命名空间同名时最容易撞车：
+# `chat.db` 是 iMessage 的聊天数据库文件，不是 `chat.*` 命名空间下的方法。
+FILE_NAME_TOKENS = {
+    "chat.db",
+}
+
 
 def code_literals(repo: Path) -> set[str]:
     """Every dotted string literal in the workspace: topics, events, method names."""
-    literal_re = re.compile(r'"([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)"')
+    literal_re = re.compile(r'"([a-z][a-z0-9_]*(?:\.[A-Za-z0-9_]+)+)"')
     found: set[str] = set()
     for root in ("src", "shared", "interfaces", "desktop", "crates"):
         base = repo / root
@@ -195,11 +220,20 @@ def doc_methods(docs: Path, only: set[str] | None = None, namespaces: set[str] |
         if only is not None and str(path.relative_to(docs)) not in only:
             continue
         text = path.read_text(encoding="utf-8")
-        for line in text.splitlines():
+        # 历史 / 规划中小节里的旧方法名是**记录**，不是「站点提供了这个方法」，
+        # 与锚点门、符号门共用同一套小节级免检规则。
+        exempt = exempt_lines(text)
+        for index, line in enumerate(text.splitlines()):
+            if index < len(exempt) and exempt[index]:
+                continue
             low = line.lower()
             if any(marker in low for marker in NEGATION_MARKERS):
                 continue
-            for token in DOC_TOKEN_RE.findall(line):
+            tokens = list(DOC_TOKEN_RE.findall(line))
+            heading = HEADING_RE.match(line)
+            if heading is not None:
+                tokens.extend(HEADING_TOKEN_RE.findall(heading.group(1)))
+            for token in tokens:
                 if token.endswith(NON_METHOD_SUFFIXES):
                     continue
                 if token.startswith(NON_METHOD_PREFIXES):
@@ -211,6 +245,10 @@ def doc_methods(docs: Path, only: set[str] | None = None, namespaces: set[str] |
                 if token.startswith(BROWSER_GLOBAL_PREFIXES):
                     continue
                 if token in CONFIG_NON_METHODS:
+                    continue
+                if token in ACP_CLIENT_CAPABILITIES:
+                    continue
+                if token in FILE_NAME_TOKENS:
                     continue
                 if namespaces is not None and token.split(".", 1)[0] not in namespaces:
                     continue

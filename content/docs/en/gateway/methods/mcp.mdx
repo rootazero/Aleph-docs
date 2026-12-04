@@ -3,9 +3,9 @@ title: "mcp.*"
 description: "MCP server management RPC methods"
 ---
 
-`mcp.*` is the runtime surface for the MCP plugin host. The handler module is `src/gateway/handlers/mcp.rs`, and the nine core methods are wired by `register_mcp_handlers` only when the `McpManagerActor` starts up. In simulated mode (no MCP actor), the namespace is absent and every `mcp.*` call returns `Method not found`. The three approval methods are registered directly inside `HandlerRegistry::new()` as stubs — they currently log a marker and return success.
+`mcp.list` is the only server-management verb with a client: the CLI's `doctor`. It is wired by `register_mcp_handlers` in `src/bin/aleph-server/commands/start/builder/handlers/mcp.rs`, only when the MCP manager attaches successfully. If it did not, the method stays unregistered and the Gateway returns a standard method-not-found error.
 
-`mcp_config.*` is the Settings-page CRUD surface for MCP servers; it lives alongside the runtime methods and is registered only when the MCP manager exists.
+`mcp_config.*` is the Settings-page CRUD surface for MCP servers. It is registered next to the runtime method by `register_mcp_config_handlers`, under the same condition.
 
 ## Methods
 
@@ -39,7 +39,7 @@ Update an existing server and restart it. See `src/gateway/handlers/mcp_config.r
 
 **Response:** `{ "ok": true }` on success.
 
-### mcp.delete
+### mcp_config.delete
 
 Delete an MCP server configuration.
 
@@ -49,96 +49,13 @@ Delete an MCP server configuration.
 
 **Response:** `{ "ok": true }`.
 
-### mcp.status
+### Removed in 2026-09-20
 
-Detailed status of a single MCP server, including live `pid`, `uptime_seconds`, and `restart_count`.
+Eleven `mcp.*` verbs were removed on 2026-09-20: `mcp.add`, `mcp.update`, `mcp.delete`, `mcp.status`, `mcp.logs`, `mcp.start`, `mcp.stop`, `mcp.restart`, `mcp.tools`, `mcp.resources`, and `mcp.prompts`. They had zero clients. Persistent CRUD lives on `mcp_config.*`, the model already sees prompts and resources through the `mcp_list_prompts` and `mcp_list_resources` tools, and tools through the catalog.
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | string | yes | Server id |
+### Removed in 2026-12-02
 
-**Response:** the full `ServerStatus` object, or `RESOURCE_NOT_FOUND` (`-32004`) when the id is unknown.
-
-### mcp.logs
-
-Tail the most recent logs for a server. The MCP actor does **not** keep a log buffer; this handler returns an empty list with `implemented: false` so a client can distinguish "no logs" from "the implementation is missing".
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | string | yes | Server id |
-| `max_lines` | number | no | Defaults to 100 |
-
-**Response:** `{ "logs": [], "implemented": false }`.
-
-### mcp.start
-
-Start a stopped MCP server.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | string | yes | Server id |
-
-**Response:** `{ "ok": true }`.
-
-### mcp.stop
-
-Stop a running MCP server.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | string | yes | Server id |
-
-**Response:** `{ "ok": true }`.
-
-### mcp.restart
-
-Stop, then start, an MCP server.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | string | yes | Server id |
-
-**Response:** `{ "ok": true }`.
-
-### mcp.tools
-
-List the tools advertised by every healthy MCP server, aggregated across the host. **Request:** no params. **Response:** `{ "tools": [ ...Tool... ] }`. Each row carries `name`, `description`, and `server`.
-
-### mcp.resources
-
-List the resources advertised by every healthy MCP server. **Response:** `{ "resources": [ ...Resource... ] }`.
-
-### mcp.prompts
-
-List the prompts advertised by every healthy MCP server. **Response:** `{ "prompts": [ ...Prompt... ] }`.
-
-### mcp.list_pending_approvals
-
-List every approval request still awaiting a user response. Stub implementation; returns an empty array because the approval handler integration is pending. Registered directly inside `HandlerRegistry::new()` so it is always present, regardless of whether the MCP actor is up.
-
-**Response:** `{ "result": [] }`.
-
-### mcp.respond_approval
-
-Submit a user's response to an approval request. Stub implementation; logs a marker and returns success.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `request_id` | string | yes | Approval request id |
-| `approved` | boolean | yes | Whether the user approved |
-| `reason` | string | no | Free-text reason |
-
-**Response:** `{ "success": true }`.
-
-### mcp.cancel_approval
-
-Cancel a pending approval request. Stub implementation; logs a marker and returns success.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `request_id` | string | yes | Approval request id |
-
-**Response:** `{ "success": true }`.
+The three approval verbs went with the supervised capability bindings in `0cb025e55`: `mcp.list_pending_approvals`, `mcp.respond_approval`, and `mcp.cancel_approval`. They were stubs that logged a marker and returned success.
 
 ## Config Fields
 
@@ -165,6 +82,9 @@ The `config` parameter of `mcp_config.create` and `mcp_config.update` is `McpSer
 | `mcp_config.create` | Add a new config row, with API-key secrets written to the vault |
 | `mcp_config.update` | Update an existing config row |
 | `mcp_config.delete` | Delete a config row |
+| `mcp_config.provider_status` | Report the supervised MCP provider's status |
+| `mcp_config.provider_start` | Start the supervised MCP provider |
+| `mcp_config.provider_stop` | Stop the supervised MCP provider |
 
 The Settings page edits through `mcp_config.*`; the runtime `mcp.*` surface reflects the resulting live state.
 

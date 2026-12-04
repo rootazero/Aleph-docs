@@ -69,6 +69,25 @@ The format adapters in `src/extension/manifest/adapters/` normalize supported pa
 
 The owning plugin row reports skipped resources in `import_diagnostics`, including Pi executable extensions or themes and DeepSeek Harness runtime nodes or dynamic YAML. Enabled MCP contributions use the normal readiness, trust, and network policies. The accepted import formats are documented in `docs/reference/PLUGIN_SYSTEM.md`.
 
+## Native plugin hosts
+
+A plugin can run inside an external agent host instead of inside Core. The package declares the host in `alephNative`, and the operator points Aleph at the executables that host needs.
+
+| Host | Declaration | What Aleph publishes |
+|---|---|---|
+| Pi | `{"host":"pi","entry":"extension.mjs","commands":["example"]}` | One Tool Capability carrying the approved command list. `plugins.callTool` takes the exact `selector`, the command `handler`, and `args` of the form `{"args":"..."}`. The extension answers with `ctx.ui.notify` carrying the same `alephCallId` plus `text`. |
+| DeepSeek Harness | `{"host":"dsh","bundle":"lib/bundle.mjs","tools":["example"]}` | One Agent Capability backed by a DeepSeek Harness ACP session. `plugins.callAgent` takes the exact `selector` and a `prompt`, and returns the session ID, the stop reason, the assistant text, and the terminal outcomes keyed by ACP tool-call ID. |
+
+The declaration has to live in a package whose format matches the host: a Pi package for Pi, a DeepSeek Harness package for DeepSeek Harness. The package is prepared offline with its dependencies, and the snapshot accepts regular files and directories inside the package.
+
+The operator configures the hosts in `plugins.toml` in the Aleph data directory. `[native_hosts.pi]` and `[native_hosts.dsh]` carry the absolute paths of the Node `executable` and the upstream JavaScript `entrypoint`; `[native_hosts.dsh_model]` adds `base_url`, `model`, and `api_key_env`, and the daemon hands that environment variable's credential to the dedicated process.
+
+Approval is bound to bytes. `aleph plugin info '<selector>' --native` previews the proposed approval and its digest, and `aleph plugin enable '<selector>' --native-digest '<digest>'` approves it. Core binds the approval to the exact scope, the package location, the offline snapshot, and the Node executable and upstream entrypoint bytes used at launch, so changing the package contents means disabling it, updating it, and approving a new digest. The same plugin in two projects needs two approvals.
+
+Limits and safety: startup is bounded to 20 s and a JSONL frame to 256 KiB. Pi allows 25 s per call and 8 KiB of arguments; DeepSeek Harness allows 60 s per call, a 16 KiB prompt, and at most 128 updates totalling 64 KiB. Both hosts check the provider generation before returning results. Native code runs with the daemon's operating-system user privileges, and an approved DeepSeek Harness plugin can read the model credential.
+
+Verification runs through `bash qa/plugins/run.sh native-approval`, which needs `ALEPH_QA_NODE` and `ALEPH_QA_PI`, and `bash qa/plugins/run.sh native-dsh`, which needs `ALEPH_QA_NODE`, `ALEPH_QA_DSH`, and Bun. See `src/extension/native.rs` for the declaration, `src/extension/native_runtime.rs` for the lifecycle, and `src/gateway/native_plugin/` for the process adapters.
+
 ## Distributions, marketplaces, and observability
 
 The current marketplace supports GitHub and local sources and uses the marketplace installer for installation (`src/extension/marketplace/mod.rs`, `src/extension/marketplace/github_source.rs`, `src/extension/marketplace/local_source.rs`, `src/extension/marketplace/installer.rs`). See [Extensions](../concepts/extensions) and [Plugin Methods](../gateway/methods/plugins) for marketplace usage and management.

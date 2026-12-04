@@ -25,7 +25,7 @@ import re
 # 中英文必须对称：英文页用 "History:" / "Planned:" / "Deprecated ..."，
 # 只豁免中文会让英文侧的同一段历史叙述被误判成现状腐化。
 EXEMPT_HEADING_RE = re.compile(
-    r"历史|规划中|已废弃|历史记录"
+    r"历史|规划中|已废弃|历史记录|已移除|已删除|已下线|已撤回"
     r"|Historical|History|Superseded|Deprecated|Planned|Planning|Retracted|Removed"
 )
 
@@ -55,8 +55,20 @@ def exempt_lines(text: str) -> list[bool]:
             level = len(heading.group(1))
             if exempt_level is not None and level <= exempt_level:
                 exempt_level = None
-            if exempt_level is None and EXEMPT_HEADING_RE.search(line):
+            if exempt_level is not None:
+                # 免检小节内部的子标题：它仍然是这段历史 / 规划的一部分。
+                # 之前这里落到下面的 else 分支被记成「不免检」，
+                # 于是「## History: removed memory methods」下面的
+                # 「### memory.appList」被当成在宣称站点提供这个方法。
+                exempt.append(True)
+                continue
+            if EXEMPT_HEADING_RE.search(line):
                 exempt_level = level
+                # 小节标题本身就是这段历史 / 规划的一部分：标题里出现的旧名字
+                # （例如「### History: the removed `memory.appList` RPC」）描述的是
+                # 当时，不是在说现在还提供它。
+                exempt.append(True)
+                continue
             exempt.append(False)
             continue
         exempt.append(exempt_level is not None or is_removed_line(line))

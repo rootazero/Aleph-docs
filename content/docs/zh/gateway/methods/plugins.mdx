@@ -5,8 +5,8 @@ description: "插件管理 RPC 方法"
 
 `plugins.*` 和规范的单数 `plugin.*` 命名空间是运行时插件宿主的两个面。两者都在 `HandlerRegistry::new()`(`src/gateway/handlers/mod.rs`)中注册,因此无论 MCP manager 是否启动都存在。
 
-- `plugins.*` 是**遗留**命名空间,为向后兼容旧客户端保留。
-- `plugin.*` 是**规范**的单数命名空间;`plugin.install` 在服务端对来源分类(市场 / git URL / 本地路径 / `.zip`)并相应路由。
+- `plugins.*` 是客户端真正调用的命名空间。单数 `plugin.*` 命名空间曾被描述为“规范”,实际上没人调用它,因此现在只保留四个有客户端的动词——`plugin.install`、`plugin.uninstall`、`plugin.update`、`plugin.reload`——以及 `plugin.marketplace.*`。
+- `plugin.install` 在服务端对来源分类(市场 / git URL / 本地路径 / `.zip`)并相应路由。
 
 日常使用中,推荐统一的 `extensions.*` 门面。`plugins.*` / `plugin.*` 是底层的插件后端(`extensions` 目录中 kind `Plugin`)。
 
@@ -94,33 +94,35 @@ description: "插件管理 RPC 方法"
 
 ### plugins.callTool
 
-调用由已加载插件注册的工具。
+调用由已加载插件注册的工具,或由已批准的原生 Pi 宿主发布的命令。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `pluginId` | string | 是 | 注册该工具的插件 |
-| `handler` | string | 是 | 处理函数名 |
+| `selector` | string | 否 | 插件清单中的精确实例选择器;匹配到多个实例时必填 |
+| `handler` | string | 是 | 处理函数名,或已批准的 Pi 宿主发布的命令名 |
 | `args` | object | 否 | 传给处理函数的 JSON 参数 |
 
 **响应:** 成功时 `{ "result": <插件自定义 JSON> }`;若未找到 `-32001: Command not found` 或命令属于其他插件,同样返回 `-32001`。
 
-### plugins.executeCommand
+当插件声明了原生 Pi 宿主时,调用会先路由到该宿主:已批准的命令列表会发布为一个 Tool Capability,`selector` 用于选择精确实例。参见[插件包](/zh/capabilities/plugin-package#原生插件宿主)。
 
-执行由插件注册的斜杠命令。处理函数在插件的 `commands/` 目录中查找命令(以 `SkillRegistration` 形式存储,`skill_type = Command`)。
+### plugins.callAgent
+
+通过已批准的原生 DeepSeek Harness 智能体运行一个提示词。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `pluginId` | string | 是 | 注册该命令的插件 |
-| `commandName` | string | 是 | 命令名(不带前导斜杠) |
-| `args` | object | 否 | 传给处理函数的 JSON 参数 |
+| `selector` | string | 是 | 插件清单中的精确实例选择器 |
+| `prompt` | string | 是 | 发送给智能体的提示词 |
 
-**响应:** 序列化为 JSON 的 `DirectCommandResult`(`content`、`data`、`success`)。
+**响应:** `{ "result": <智能体结果> }`——会话 ID、停止原因、智能体文本,以及按 ACP 工具调用 ID 索引的终态结果。
 
-## `plugin.*` 方法(规范单数)
+### 2026-09-20 已移除
 
-### plugin.list
+`plugins.executeCommand` 与 `plugins.load`、`plugins.unload` 一同移除:它们唯一的方法体是被生命周期原语取代的懒加载与卸载路径,而且没有任何客户端调用过它们。插件命令改由斜杠命令效果调用。
 
-与 `plugins.list` 相同。**响应:** `{ "plugins": [ ...PluginInfo... ] }`。
+## `plugin.*` 方法(单数)
 
 ### plugin.install
 
@@ -157,10 +159,6 @@ description: "插件管理 RPC 方法"
 
 **响应:** `{ "ok": true }`。
 
-### plugin.enable / plugin.disable
-
-与 `plugins.enable` / `plugins.disable` 同形。**响应:** `{ "ok": true }`。
-
 ### plugin.reload（运行时重载）
 
 当前 census 只提供 `plugin.reload` 作为运行时重载入口;首次安装使用 `plugin.install`,停用使用 `plugins.disable`,删除使用 `plugin.uninstall`。它们不是等价操作。
@@ -168,10 +166,6 @@ description: "插件管理 RPC 方法"
 | 方法 | 参数 | 说明 |
 |------|------|------|
 | `plugin.reload` | `pluginId` | 重新加载已安装插件;返回 `{ "ok": true, "pluginId", "status" }` |
-
-### plugin.callTool / plugin.executeCommand
-
-与 `plugins.callTool` / `plugins.executeCommand` 同形(`pluginId`、`handler` / `commandName`、`args`)。
 
 ### plugin.marketplace.*
 
@@ -184,6 +178,10 @@ description: "插件管理 RPC 方法"
 | `plugin.marketplace.update` | `name`(可选) | 刷新一个或所有市场的索引缓存 |
 | `plugin.marketplace.remove` | `name`(必填) | 移除一个市场并持久化 |
 | `plugin.marketplace.install` | `name`(必填),`marketplace`(可选),`scope`(可选) | 从具名市场安装一个插件 |
+
+### 2026-09-20 已移除
+
+`plugin.list`、`plugin.enable`、`plugin.disable`、`plugin.callTool` 与 `plugin.executeCommand` 没有任何客户端,已移除。注册了却没人调用的方法不是兼容性,只是多余的表面积。请改用 `plugins.list`、`plugins.enable`、`plugins.disable` 与 `plugins.callTool`。
 
 ## 另请参阅
 

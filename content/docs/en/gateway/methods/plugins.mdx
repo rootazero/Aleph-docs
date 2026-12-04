@@ -5,8 +5,8 @@ description: "Plugin host RPC methods"
 
 `plugins.*` and the canonical `plugin.*` namespace are the two surfaces of the runtime plugin host. Both are registered in `HandlerRegistry::new()` (lines 287-310 of `src/gateway/handlers/mod.rs`), so they are always present regardless of whether the MCP manager is up.
 
-- `plugins.*` is the **legacy** namespace — kept for backward compatibility with older clients.
-- `plugin.*` is the **canonical** singular namespace; `plugin.install` classifies its source server-side (marketplace / git URL / local path / `.zip`) and routes accordingly.
+- `plugins.*` is the namespace every client actually calls. The singular `plugin.*` namespace was described as "canonical" while nobody called it, so it now keeps only the four verbs that have a client — `plugin.install`, `plugin.uninstall`, `plugin.update`, `plugin.reload` — plus `plugin.marketplace.*`.
+- `plugin.install` classifies its source server-side (marketplace / git URL / local path / `.zip`) and routes accordingly.
 
 For everyday users, the unified `extensions.*` façade is preferred. `plugins.*` / `plugin.*` are the underlying plugin backends (kind `Plugin` in the extensions catalog).
 
@@ -94,33 +94,35 @@ Create the `.disabled` marker and tear down the runtime (services + transient MC
 
 ### plugins.callTool
 
-Invoke a tool that was registered by a loaded plugin.
+Invoke a tool that was registered by a loaded plugin, or a command that an approved native Pi host published.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `pluginId` | string | yes | Plugin that registered the tool |
-| `handler` | string | yes | Handler function name |
+| `selector` | string | no | Exact instance selector from the plugin inventory; required when more than one instance matches |
+| `handler` | string | yes | Handler function name, or the command name an approved Pi host published |
 | `args` | object | no | JSON arguments forwarded to the handler |
 
 **Response:** `{ "result": <plugin-defined JSON> }` on success; `-32001` (`Command not found`) if no plugin-registered command with `handler` exists, or the call belongs to a different plugin.
 
-### plugins.executeCommand
+When the plugin declares a native Pi host, the call is routed to that host first: the approved command list is published as one Tool Capability, and `selector` selects the exact instance. See [Plugin Packages](/capabilities/plugin-package#native-plugin-hosts).
 
-Execute a slash command that was registered by a plugin. The handler looks up the command in the plugin's `commands/` markdown (stored as a `SkillRegistration` with `skill_type = Command`).
+### plugins.callAgent
+
+Run a prompt through an approved native DeepSeek Harness agent.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `pluginId` | string | yes | Plugin that registered the command |
-| `commandName` | string | yes | Command name (no leading slash) |
-| `args` | object | no | JSON arguments forwarded to the handler |
+| `selector` | string | yes | Exact instance selector from the plugin inventory |
+| `prompt` | string | yes | Prompt sent to the agent |
 
-**Response:** the `DirectCommandResult` (`content`, `data`, `success`) serialised as JSON.
+**Response:** `{ "result": <agent result> }` — the session ID, the stop reason, the assistant text, and the terminal outcomes keyed by ACP tool-call ID.
 
-## `plugin.*` Methods (canonical, singular)
+### Removed in 2026-09-20
 
-### plugin.list
+`plugins.executeCommand` was removed together with `plugins.load` and `plugins.unload`: their only bodies were the lazy-load and unload paths that the lifecycle primitives replaced, and no client ever called them. Plugin commands are invoked through the slash-command effect instead.
 
-Same as `plugins.list`. **Response:** `{ "plugins": [ ...PluginInfo... ] }`.
+## `plugin.*` Methods (singular)
 
 ### plugin.install
 
@@ -157,10 +159,6 @@ Same shape as `plugins.uninstall` (legacy plural form is also available).
 
 **Response:** `{ "ok": true }`.
 
-### plugin.enable / plugin.disable
-
-Same shapes as `plugins.enable` / `plugins.disable`. **Response:** `{ "ok": true }`.
-
 ### plugin.reload (runtime reload)
 
 The current census exposes `plugin.reload` for runtime reload; use `plugin.install` for initial installation, `plugins.disable` to disable, and `plugin.uninstall` to remove. These are distinct operations.
@@ -168,10 +166,6 @@ The current census exposes `plugin.reload` for runtime reload; use `plugin.insta
 | Method | Parameters | Description |
 |--------|------------|-------------|
 | `plugin.reload` | `pluginId` | Reload an installed plugin; returns `{ "ok": true, "pluginId", "status" }` |
-
-### plugin.callTool / plugin.executeCommand
-
-Same shapes as `plugins.callTool` / `plugins.executeCommand` (`pluginId`, `handler` / `commandName`, `args`).
 
 ### plugin.marketplace.*
 
@@ -184,6 +178,10 @@ Marketplace source management. All four methods registered.
 | `plugin.marketplace.update` | `name` (optional) | Refresh the index cache for one or all marketplaces |
 | `plugin.marketplace.remove` | `name` (required) | Remove a marketplace and persist |
 | `plugin.marketplace.install` | `name` (required), `marketplace` (optional), `scope` (optional) | Install a plugin from a named marketplace |
+
+### Removed in 2026-09-20
+
+`plugin.list`, `plugin.enable`, `plugin.disable`, `plugin.callTool` and `plugin.executeCommand` had zero clients and were removed. A method that is registered but never called is not compatibility, it is surface. Use `plugins.list`, `plugins.enable`, `plugins.disable` and `plugins.callTool` instead.
 
 ## See Also
 

@@ -69,6 +69,25 @@ description: "查阅插件目录的清单格式、归一化字段与加载边界
 
 插件行通过 `import_diagnostics` 报告跳过的资源，包括 Pi 的可执行扩展或主题，以及 DeepSeek Harness 的运行时节点或动态 YAML。启用的 MCP 贡献遵守既有的就绪、信任和网络策略。支持的导入格式见 `docs/reference/PLUGIN_SYSTEM.md`。
 
+## 原生插件宿主
+
+插件不必跑在 Core 内部，也可以跑在外部智能体宿主里。插件包在 `alephNative` 中声明宿主，操作员再告诉 Aleph 该宿主需要哪些可执行文件。
+
+| 宿主 | 声明 | Aleph 发布什么 |
+|---|---|---|
+| Pi | `{"host":"pi","entry":"extension.mjs","commands":["example"]}` | 一个携带已批准命令列表的 Tool Capability。`plugins.callTool` 接受精确的 `selector`、命令 `handler`，以及形如 `{"args":"..."}` 的 `args`。扩展用 `ctx.ui.notify` 回传同一个 `alephCallId` 和 `text`。 |
+| DeepSeek Harness | `{"host":"dsh","bundle":"lib/bundle.mjs","tools":["example"]}` | 一个由 DeepSeek Harness ACP 会话支撑的 Agent Capability。`plugins.callAgent` 接受精确的 `selector` 和一个 `prompt`，返回会话 ID、停止原因、智能体文本，以及按 ACP 工具调用 ID 索引的终态结果。 |
+
+声明必须放在与宿主匹配的插件包里：Pi 宿主用 Pi 包，DeepSeek Harness 宿主用 DeepSeek Harness 包。插件包会连同依赖在离线状态下准备就绪，快照接受包内的普通文件与目录。
+
+操作员在 Aleph 数据目录的 `plugins.toml` 中配置宿主。`[native_hosts.pi]` 与 `[native_hosts.dsh]` 给出 Node `executable` 和上游 JavaScript `entrypoint` 的绝对路径；`[native_hosts.dsh_model]` 补充 `base_url`、`model` 与 `api_key_env`，守护进程把该环境变量中的凭据交给专用进程。
+
+审批绑定到字节。`aleph plugin info '<selector>' --native` 预览拟议的审批及其摘要，`aleph plugin enable '<selector>' --native-digest '<digest>'` 完成审批。Core 把审批绑定到确切的作用域、插件包位置、离线快照，以及启动时使用的 Node 可执行文件与上游入口字节，因此改动包内容意味着先停用、再更新、再审批一个新摘要。同一个插件出现在两个项目里需要两次审批。
+
+上限与安全性：启动上限 20 秒，单个 JSONL 帧上限 256 KiB。Pi 每次调用 25 秒、参数 8 KiB；DeepSeek Harness 每次调用 60 秒、提示词 16 KiB，最多 128 条更新、合计 64 KiB。两个宿主在返回结果前都会检查 provider 世代。原生代码以守护进程所属的操作系统用户权限运行，已批准的 DeepSeek Harness 插件可以读到模型凭据。
+
+验证脚本是 `bash qa/plugins/run.sh native-approval`（需要 `ALEPH_QA_NODE` 与 `ALEPH_QA_PI`）和 `bash qa/plugins/run.sh native-dsh`（需要 `ALEPH_QA_NODE`、`ALEPH_QA_DSH` 与 Bun）。声明见 `src/extension/native.rs`，生命周期见 `src/extension/native_runtime.rs`，进程适配器见 `src/gateway/native_plugin/`。
+
 ## 发行、市场与可观测性
 
 目前插件市场支持 GitHub 与本地来源，安装逻辑由市场安装器处理（`src/extension/marketplace/mod.rs`、`src/extension/marketplace/github_source.rs`、`src/extension/marketplace/local_source.rs`、`src/extension/marketplace/installer.rs`）。市场使用与管理见[扩展](../concepts/extensions)和[插件方法](../gateway/methods/plugins)。
