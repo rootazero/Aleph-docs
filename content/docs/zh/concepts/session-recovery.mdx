@@ -1,0 +1,136 @@
+---
+title: "会话恢复"
+description: "Aleph 在崩溃或重启后如何恢复会话：持久事件日志、恢复运行与重放工具调用的区别、决定哪些调用可以重放的重放契约，以及只为一个内置工具落地的那次有界生产重放。"
+---
+
+> **现状（2026-12-04 起）。** 一次恢复有两半，它们不是同一件事。
+> Gateway 会从持久事件日志**恢复运行**，并且——只针对一个内置工具——现在能**重放**一次在崩溃中丢失结果的工具调用。
+> 这条有界重放由 `da4f986e5` 落地，经 `e9c68d3fa` 合入 main。
+
+## 恢复覆盖什么
+
+Gateway 重启可能正好落在一个工具调用中间：模型发起调用、工具已经启动，进程却在结果回来之前死掉了。
+对话里于是留下一个没有结果的请求。下一次启动要做的第一件事，就是决定拿它怎么办。
+
+Aleph 分两个阶段回答这个问题，把它们分开看很重要：
+
+| 阶段 | 问题 | Aleph 的答案 |
+|---|---|---|
+| 恢复运行 | 「对话在轮次中间停住了，能继续吗？」 | 能。Gateway 读取持久事件日志，修复崩溃边界，然后恢复运行 |
+| 重放工具调用 | 「这一个工具调用没有产出结果，能再跑一次吗？」 | 只在很窄的契约下可以。目前恰好只有一个内置工具符合条件 |
+
+恢复运行是通用机制，已经运行了一段时间。工具重放是新的，刻意做得很小，而且不是「什么都重试」的通用机制。
+
+## 持久事件日志
+
+两半读的是同一份底座：`src/session/store.rs` 里那份只追加的会话事件日志。
+
+- `session_events` 表每行一个事件。`(session_id, seq)` 主键保证每个会话内的单调顺序，因此这份日志是全序，而不是一堆散行。
+- 两个二级索引承担主要的检查查询：`(session_id, turn_id)` 用于按轮次重放与裁剪，`(session_id, event_type)` 用于按类型过滤扫描。
+- `payload_json` 是事件自身的对象再加上一层信封：`v`，即写入该行时所用的 `SESSION_EVENT_SCHEMA_VERSION`（当前为 `1`）；以及 `ignorable: true`，标记在旧版本构建可以跳过不读的那些行上。
+- `encode_row` 是这层信封的唯一写入方，`decode_row` 是唯一读取方。本构建无法还原成事件的行会被解码为 `DecodedRow::Undecodable`，它只拒绝持有它的那一个会话，不影响别的；写入方标记为可忽略的未知事件类型行则解码为 `DecodedRow::Skipped`。
+- `SqliteEventStore` 把一个 `rusqlite::Connection` 包在 `Arc<tokio::sync::Mutex<_>>` 里。查询都很短且用预编译语句，互斥锁持有时间有限。
+
+因为日志只追加且全序，重启不会丢掉对话，最多多丢运行尾部那一段。
+
+## 两种不同的恢复
+
+**恢复运行**是 Gateway 的事。启动时，恢复协调器把事件日志归约成一个 `RunReduction`（`src/session/reduction.rs`）：打开的运行、它的锚点、悬空调用、恢复切点、进度计数，以及日志里的任何矛盾。一个**悬空调用**是指已经发起但从未被回答、且不是子调用的工具派发——工具要过了，什么都没回来。
+
+随后协调器修复崩溃边界。`src/session/boundary_repair.rs` 是悬空调用唯一被回答的地方，它的模块头说明了为什么这不是 Gateway 的事：一次在请求与回执之间死掉的运行会留下一个没有 `tool_result` 的 `tool_use` 块，而提示词重放会丢掉这样的孤儿——于是模型不再看得见这次调用发生过，而它的副作用可能仍然在磁盘上。这个修复是对一个 `RunReduction` 加两次存储调用的纯推导，并且是幂等的：写回之前 SQLite 会重新核对执行分类。
+
+**工具重放**范围窄得多。它问的是某一个丢失的调用能否再跑一次，答案来自三个彼此独立的角色：持久证据决定这次调用是否具备资格，重放契约决定这个工具是否允许被重放，而当前授权决定它是否**此刻**允许被重放。
+
+## 什么会成为重放候选
+
+并不是每个悬空调用都是候选。`src/session/reduction.rs` 只把满足这些条件的悬空调用交给重放路径：它属于**本次**重启（在打开的运行开始之后派发）、没有被拒绝、没有被 park，并且持久证据能产出候选。
+
+如果归约在日志里发现任何矛盾，候选列表在离开归约器之前就会被清空。这就是 fail-closed 的方向：一份自相矛盾的日志不会产生任何重放。
+
+接着 `src/session/tool_execution.rs` 施加第二道过滤。证据在以下情况下拒绝产出候选：调用已被 retire、已冲突、已投递、已 park 或已被拒绝，或者它仍带着 legacy 的 effective input。候选需要：
+
+- 一个被跟踪的根 key，以及携带工具调用身份标识的原始请求事件；
+- 一次入参证据为 `ToolExecutionInputEvidence::PublicJson` 的尝试——被withheld的入参不可重放；
+- 一份 `ReplayAttestation::V1`，记录这次调用被准入时的 owner、作用域与项目；
+- 一个 `replay_policy` 为 `ReplayPolicy::Safe` 的身份标识；
+- 一个与凭证指纹相等的 `replay_contract_fingerprint`；
+- 一次目标与所请求工具相同的尝试，带上 owner generation，且作用域归属仍能解析。
+
+其中任何一条都是拒绝的理由。产出的结果是 `ReplayCandidate`：派发、恢复切点、一次 attempt id、工具名、入参、身份标识与凭证。
+
+## 重放契约
+
+哪些工具可以被重放，由描述符上的元数据决定，不是启发式判断。
+
+`crates/aleph-slot-api/src/descriptor.rs` 定义了这套词汇：
+
+- `ReplayPolicy` 有两个变体。`Unsafe` 是默认值。`Safe` 意味着只有当调用时的描述符与当前解析出的描述符都明确允许时，才允许自动重放。
+- `ImplementationContract` 是 `Safe` 工具的审计契约：一个 id 与一个版本。当 `replay_policy` 为 `Safe` 时它是必需的，且 id 与版本都不能为空；`Unsafe` 描述符则没有它。它是 owner 提供的审计元数据——刻意不取 handler 代码的哈希。
+- `ReplayContractFingerprint` 把一次调用绑定到该契约。它的线上形式是 `v{version}:{64 位小写十六进制}`，其中 `REPLAY_CONTRACT_FINGERPRINT_VERSION` 当前为 `1`，`REPLAY_CONTRACT_DIGEST_LEN` 为 `32`。
+
+可重放性永远不会被推断出来。`ToolCapabilityDescriptor::from_definition` 把 `replay_policy` 固定为 `Unsafe`，它的文档说明了原因：一次调用的安全性必须来自显式的协议元数据或后续审计，绝不能来自工具的身份，也不能因为它恰好幂等。外部来源——MCP 或 ACP 服务器——同样不能自我提权。
+
+指纹正是让旧证据过期的东西。实现契约一变，指纹就变，旧的调用记录便不再匹配当前解析出的描述符。这个调用不会被重放。
+
+## 授权闸门
+
+具备资格不等于被允许。`src/gateway/resume_coordinator.rs` 在每次重放之前会**再次**授权候选，任何一项检查不过就拒绝：
+
+- 凭证是 `ReplayAttestation::V1`；
+- 记录的 owner 就是被恢复请求作用域的 owner；
+- 记录的作用域就是该请求的作用域；
+- 记录的项目根就是该请求的 workspace 路径；
+- 请求的 author 元数据仍然指向那个 owner；
+- 并且执行适配器的 `allows_recovery_tool` 仍然允许该工具。
+
+`allows_recovery_tool` 的默认实现拒绝一切，这对一个不了解恢复的适配器来说正是正确的默认值。生产实现位于 `src/gateway/execution_engine/adapter.rs`：当有扩展 hook 执行器接管工具执行时拒绝；要求当前轮次的 builtin 权限是放行；要求 slash-skill 作用域准入；对需要 operator 角色的工具要求该角色；并且当该工具所属能力上配置了能力策略时拒绝。
+
+这正是让重放保持诚实的那一环：起作用的是**当下**的轮次策略，而不是调用发生时的策略。
+
+## 一次调用，一次尝试
+
+重放不能发生两次，两个 Gateway 也不能同时重放同一次调用。存储层同时保证这两件事。
+
+`claim_replay_call` 返回 `ReplayClaimResult`：`Claimed`、`StaleCut`、`Ineligible`、`LeaseHeld` 或 `Spent`。被认领的调用带一个 token 和一个单次使用的调用标志——`take_invocation` 会拒绝不匹配的会话或候选，因此一次认领最多授权一次调用。`commit_replay_outcome` 用 `ReplayOutcomeResult` 的 `Committed` 或 `ClaimLost` 收尾；`release_replay_claim` 在重放被拒绝时交还认领，协调器随后尝试下一个候选。
+
+协调器的循环刻意谨慎。持有中的 lease，或第二次出现的 stale cut，都会把这次恢复标记为 busy 并停止；一次提交成功的结果会让恢复报告上的 `replayed` 计数加一。该字段自己的文档仍把这个计数描述为惰性的——那是 Gateway 接上 preparer 之前的遗留说法——所以要读代码，不要读注释。
+
+## 已落地的试点
+
+今天只有一个工具可以重放：`memory_runtime_status`，那个「报告 Memory 运行时状态、但不会启动它」的内置工具。
+
+契约由 `src/builtin_tools/runtime_control.rs` 持有。它的 `REPLAY_CONTRACT_ID` 是 `aleph.builtin.memory_runtime_status`，版本 `1`。只有当描述符恰好是那个内置工具、实现契约匹配、且入参是空对象时，这个工具才认领该契约——该工具不接受任何参数，因此携带了内容的入参就不是同一次调用的证据。
+
+生产接线是 `src/orchestrator/harness_bridge/replay_adapter.rs` 里的 `ReplayAdapter`。它针对活的工具注册表与 Zahir facade 实现 `ReplayPreparer` 特征，并且在给出许可之前需要规范条目租约、后端租约、可见性作用域、工具调用身份与重放策略。它的准入 token 是密封的：没有公开构造器、没有可变字段、没有 `Clone`、没有 `Default`、不支持 serde。Gateway 在 `src/bin/aleph-server/commands/start/mod.rs` 里用 `with_replay_preparer` 把它接上。
+
+因为这个工具只是一个只读的状态探针，重放它在契约所定义的意义上是安全的：它不改变进程之外的任何东西。
+
+## 尚未构建的部分
+
+试点就是已落地重放面的全部。尚未构建的有：
+
+- 通用重放——除试点之外的任何工具；
+- 外部副作用的 exactly-once——那些在进程之外改变了世界的工具；
+- 通用持久调度；
+- 完整的 ACP server gate；
+- 其余 kind backend。
+
+它们每一项都需要回答试点当初狭窄地回答过的同一个问题：什么证据能证明再跑一次就是同一次调用。
+
+## 已知限制
+
+- 一个工具。其他一律拒绝——这是设计，不是巧合。
+- 记录的入参必须是公开 JSON。入参被 withheld 的调用不可重放。
+- 实现契约由 owner 自证，因此不诚信的 owner 可以谎报工具。指纹让这份声明**有版本**，而不是**被验证**。
+- 重放会重新运行工具，而不会把新结果并进旧结果。结果会作为新事件追加。
+
+## 历史
+
+持久底座先来：会话事件存储、把日志归约成 `RunReduction` 的归约器，以及回答悬空调用的边界修复。重放路径是在这套底座之上加的：设计批准在 `059ca9712`，计划在 `2d9818d4a`，接线在 `da4f986e5`，行为与证据记录在 `d5806f544`，Gateway 进程内验证在 `084ed1c88`，同版本对比测量在 `3f6c70181` 与 `638b5c752`，合入 main 在 `e9c68d3fa`。设计与测量都在 Aleph 仓库里，位于 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` 与 `docs/superpowers/runs/2026-12-04-zahir-production-replay.md`。
+
+## 延伸阅读
+
+- [会话服务](../architecture/session-service)——会话 actor、它的事件模式与投影。
+- [韧性系统](../architecture/resilience)——恢复路径继承的 fail-closed 纪律。
+- [会话唤醒](../concepts/session-wakeups)——一种按计划继续对话的能力，权威模型不同。
+- [能力模型](../capabilities/capability-model)——描述符、门面，以及重放策略在能力系统中的位置。

@@ -1,0 +1,226 @@
+---
+title: "Session Recovery"
+description: "How Aleph recovers a session after a crash or restart: the durable event log, the difference between resuming a run and replaying a tool call, the replay contract that decides which calls may be replayed, and the scoped production replay that shipped for one builtin tool."
+---
+
+> **Current state (2026-12-04+).** A recovery has two halves, and they are not the same thing.
+> The Gateway **resumes a run** from the durable event log, and — for one builtin tool —
+> it can now **replay a single tool call** whose result was lost in the crash.
+> The scoped replay landed in `da4f986e5` and reached `main` through `e9c68d3fa`.
+
+## What recovery covers
+
+A Gateway restart can land in the middle of a tool call. The model asked for a tool, the tool
+started, and the process died before the answer came back. The conversation now holds a request
+with no result, and the question is what the next boot does with it.
+
+Aleph answers that question in two stages, and it is worth keeping them apart:
+
+| Stage | Question | Answer in Aleph |
+|---|---|---|
+| Run resume | "The conversation stopped mid-turn. Can it continue?" | Yes. The Gateway reads the durable event log, repairs the crash boundary, and resumes the run |
+| Tool replay | "This one tool call never produced a result. Can it be run again?" | Only under a narrow contract. Today exactly one builtin tool qualifies |
+
+Run resume is the general mechanism and it has been in place for a while. Tool replay is new, it
+is deliberately small, and it is not a general "retry everything" mechanism.
+
+## The durable event log
+
+Both halves read the same substrate: the append-only session event log in `src/session/store.rs`.
+
+- The `session_events` table holds one row per event. The `(session_id, seq)` primary key enforces
+  monotonic ordering per session, so the log is a total order, not a bag of rows.
+- Two secondary indexes carry the inspection queries: `(session_id, turn_id)` for replay and trim
+  by turn, and `(session_id, event_type)` for type-filtered scans.
+- `payload_json` is the event's own object plus an envelope: `v`, the `SESSION_EVENT_SCHEMA_VERSION`
+  the row was written under (currently `1`), and `ignorable: true` on the rows an older build may
+  skip unread.
+- `encode_row` is the single writer of that envelope and `decode_row` the single reader. A row this
+  build cannot turn into an event decodes as `DecodedRow::Undecodable`, which refuses the session
+  that holds it and no other; an unknown event type on a row its writer marked ignorable decodes as
+  `DecodedRow::Skipped`.
+- `SqliteEventStore` wraps a `rusqlite::Connection` in `Arc<tokio::sync::Mutex<_>>`. The queries are
+  short and use prepared statements, so the mutex is held briefly.
+
+Because the log is append-only and totally ordered, a restart does not lose the conversation. It
+loses at most the tail of the run.
+
+## Two different recoveries
+
+**Run resume** is a Gateway concern. On boot, the resume coordinator reduces the event log into a
+`RunReduction` (`src/session/reduction.rs`): the open run, its anchor, the dangling calls, the
+recovery cut, the progress counters and any contradictions in the log. A **dangling call** is a tool
+dispatch that was never answered and is not a child call — the tool asked for, nothing came back.
+
+The coordinator then repairs the crash boundary. `src/session/boundary_repair.rs` is the one place
+where a dangling call gets answered, and its module header explains why it is not a Gateway
+concern: a run that died between the request and its receipt leaves a `tool_use` block with no
+`tool_result`, and the prompt replay drops such an orphan — so the model would stop seeing that the
+call ever happened, while its side effects may still be on disk. The repair is a pure derivation
+over a `RunReduction` plus two store calls, and it is idempotent: SQLite rechecks the execution
+classification before it writes.
+
+**Tool replay** is narrower. It asks whether one specific lost call may run again, and the answer
+comes from three separate parties: the durable evidence decides whether a call is eligible at all,
+the replay contract decides whether the tool may be replayed, and the current authorization decides
+whether it may be replayed *now*.
+
+## What becomes a replay candidate
+
+Not every dangling call is a candidate. `src/session/reduction.rs` only offers a dangling call to
+the replay path when it belongs to *this* restart (a call dispatched after the open run began),
+when it was not denied, when it was not parked, and when the durable evidence can produce a
+candidate.
+
+If the reduction finds any contradiction in the log, the candidate list is cleared before it leaves
+the reducer. That is the fail-closed direction: a log that disagrees with itself produces no
+replay.
+
+`src/session/tool_execution.rs` then applies the second filter. The evidence refuses to build a
+candidate when the call was retired, conflicted, delivered, parked, or denied, or when it still
+carries a legacy effective input. A candidate needs:
+
+- a tracked root key and the original request event carrying a tool call identity;
+- an attempt whose input evidence is `ToolExecutionInputEvidence::PublicJson` — a withheld input
+  is not replayable;
+- a `ReplayAttestation::V1` recording the owner, the scope and the project the call was admitted
+  under;
+- an identity whose `replay_policy` is `ReplayPolicy::Safe`;
+- a `replay_contract_fingerprint` equal to the attested fingerprint;
+- an attempt whose target is the same tool that was requested, with an owner generation present and
+  a scope attribution that still resolves.
+
+Every one of those is a reason to refuse. The result is a `ReplayCandidate`: the dispatch, the
+recovery cut, an attempt id, the tool name, the input, the identity and the attestation.
+
+## The replay contract
+
+Which tools may be replayed is decided by metadata on the descriptor, not by a heuristic.
+
+`crates/aleph-slot-api/src/descriptor.rs` defines the vocabulary:
+
+- `ReplayPolicy` has two variants. `Unsafe` is the default. `Safe` means auto-replay is allowed
+  only when both the call-time descriptor and the currently resolved descriptor explicitly permit
+  it.
+- `ImplementationContract` is the audited contract for a `Safe` tool: an id and a version. It is
+  required, with a non-empty id and version, whenever `replay_policy` is `Safe`, and it is absent
+  for `Unsafe` descriptors. It is owner-supplied audit metadata — deliberately not a hash of the
+  handler code.
+- `ReplayContractFingerprint` binds a call to that contract. Its wire form is
+  `v{version}:{64 lowercase hex}`, with `REPLAY_CONTRACT_FINGERPRINT_VERSION` currently `1` and
+  `REPLAY_CONTRACT_DIGEST_LEN` `32`.
+
+Replay safety is never inferred. `ToolCapabilityDescriptor::from_definition` fixes `replay_policy`
+to `Unsafe`, and its documentation says why: the safety of a call must come from explicit protocol
+metadata or a later audit, never from the tool's identity or from the fact that it happens to be
+idempotent. An external source — an MCP or ACP server — cannot promote itself either.
+
+The fingerprint is what makes an old piece of evidence expire. If the implementation contract
+changes, the fingerprint changes, and the recorded call no longer matches the currently resolved
+descriptor. The call stays unreplayed.
+
+## The authorization gate
+
+Eligibility is not permission. `src/gateway/resume_coordinator.rs` authorizes each candidate
+again, immediately before it runs, and it refuses unless every check passes:
+
+- the attestation is a `ReplayAttestation::V1`;
+- the recorded owner is the owner of the request scope being resumed;
+- the recorded scope is the scope of that request;
+- the recorded project root is the workspace path of that request;
+- the request's author metadata still names that owner;
+- and `allows_recovery_tool` — the execution adapter — still allows the tool.
+
+`allows_recovery_tool` has a default implementation that refuses everything, and that is the
+correct default for an adapter that knows nothing about recovery. The production implementation in
+`src/gateway/execution_engine/adapter.rs` refuses when an extension hook executor governs tool
+execution, requires the current turn's builtin permission to be an allow, requires the slash-skill
+scope to admit the call, requires the operator role for tools that need it, and refuses when a
+capability policy is configured for the tool's capability.
+
+This is the part that keeps replay honest: the turn policy that is in force *now* decides, not the
+policy that was in force when the call was made.
+
+## One call, one attempt
+
+A replay must not happen twice, and two Gateways must not replay the same call at the same time.
+The store enforces both.
+
+`claim_replay_call` returns a `ReplayClaimResult`: `Claimed`, `StaleCut`, `Ineligible`, `LeaseHeld`
+or `Spent`. A claimed call carries a token and a single-use invocation flag — `take_invocation`
+refuses a mismatched session or candidate, so a claim can authorize exactly one invocation.
+`commit_replay_outcome` finishes the claim with a `ReplayOutcomeResult` of `Committed` or
+`ClaimLost`; `release_replay_claim` hands the claim back when the replay is refused and the
+coordinator tries the next candidate.
+
+The coordinator's loop is deliberately cautious. A held lease, or a second stale cut, marks the
+resume busy and stops; a committed outcome increments the `replayed` counter on the resume report.
+The field's own documentation still describes that counter as inert — a leftover from before the
+Gateway wired a preparer — so read the code, not the comment.
+
+## The shipped pilot
+
+Exactly one tool is replayable today: `memory_runtime_status`, the builtin that reports the Memory
+runtime state without starting it.
+
+`src/builtin_tools/runtime_control.rs` owns the contract. Its `REPLAY_CONTRACT_ID` is
+`aleph.builtin.memory_runtime_status`, version `1`. The tool claims the contract only when the
+descriptor is that exact builtin, when the implementation contract matches, and when the input is
+the empty object — the tool takes no arguments, so an input that carries anything is not evidence
+of the same call.
+
+The production wiring is the `ReplayAdapter` in
+`src/orchestrator/harness_bridge/replay_adapter.rs`. It implements the `ReplayPreparer` trait
+against the live tool registry and the Zahir facade, and it needs the canonical entry lease, the
+backend lease, the visibility scope, the tool call identity and the replay policy before it will
+hand out a permit. Its admission token is sealed: no public constructor, no mutable fields, no
+`Clone`, no `Default`, no serde support. The Gateway wires it in
+`src/bin/aleph-server/commands/start/mod.rs` with `with_replay_preparer`.
+
+Because the tool is a read-only status probe, replaying it is safe in the sense the contract
+means: it changes nothing outside the process.
+
+## What is not built yet
+
+The pilot is the whole of the shipped replay surface. Not built:
+
+- general replay, for any tool that is not the pilot;
+- exactly-once for external effects — a tool that changed the world outside the process;
+- a universal durable scheduler;
+- the full ACP server gate;
+- the remaining kind backends.
+
+Each of those needs an answer to the same question the pilot answered narrowly: what evidence
+proves that running the call again is the same call.
+
+## Known limits
+
+- One tool. Anything else is refused, by design rather than by accident.
+- The recorded input must have been public JSON. A call whose input was withheld is not
+  replayable.
+- The implementation contract is owner-attested, so a dishonest owner can misdeclare a tool. The
+  fingerprint makes the declaration *versioned*, not *verified*.
+- Replay re-runs the tool; it does not merge a new result into an old one. The result is appended
+  as a new event.
+
+## History
+
+The durable substrate came first: the session event store, the reduction that turns a log into a
+`RunReduction`, and the boundary repair that answers a dangling call. The replay path was added on
+top of that substrate: the design approval in `059ca9712`, the plan in `2d9818d4a`, the wiring in
+`da4f986e5`, the behaviour and evidence notes in `d5806f544`, the Gateway-process verification in
+`084ed1c88`, the matched-release measurements in `3f6c70181` and `638b5c752`, and the merge into
+`main` in `e9c68d3fa`. The design and the measurements live in the Aleph repository, under
+`docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` and
+`docs/superpowers/runs/2026-12-04-zahir-production-replay.md`.
+
+## Further reading
+
+- [Session Service](../architecture/session-service) — the session actor, its event schema and its
+  projection.
+- [Resilience System](../architecture/resilience) — the fail-closed discipline the recovery path
+  inherits.
+- [Session Wakeups](../concepts/session-wakeups) — a capability that continues a conversation on a
+  schedule, with a different authority model.
+- [Capability Model](../capabilities/capability-model) — the descriptor, the facade and the replay
+  policy's place in the capability system.
