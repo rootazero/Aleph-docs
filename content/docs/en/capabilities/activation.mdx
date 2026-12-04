@@ -1,0 +1,113 @@
+---
+title: "Capability Activation"
+description: "One switchboard for the durable activation settings of every capability: the two RPCs, the catalog, the CLI, and what each switch means at runtime"
+---
+
+# Capability Activation
+
+Every capability in Aleph can be switched off. Until December 2026 those switches lived in different corners of the configuration — `policies.browser.enabled`, `memory.enabled`, `sandbox.enabled`, `a2a.enabled`, `channels.<instance>.enabled`, the plugins file, the skills file, the MCP server map, and the built-in command catalog. Commit `d8f664e2e` ("unify capability activation across Aleph settings") put them behind one catalog with one API, so the CLI, the Panel settings screens and the slash-command dispatcher all ask the same question in the same way.
+
+## The two RPCs
+
+| Method | Class | What it does |
+|---|---|---|
+| `capabilities.settings.list` | Admin | Returns every activation row the caller may see. |
+| `capabilities.settings.set` | Admin | Changes one row and returns a receipt. |
+
+Both are registered in the method census as `Admin` (`src/gateway/method_census.rs`) and handled by `src/gateway/handlers/capability_settings.rs`. The list is filtered by the connection's project visibility, so a scoped resource the caller cannot see is not listed at all.
+
+`capabilities.settings.set` takes `{id, enabled, revision}` — the `SetCapabilitySetting` type in `shared/protocol/src/capability_settings.rs`.
+
+## One row per switch
+
+Each row is a `CapabilitySetting`:
+
+| Field | Meaning |
+|---|---|
+| `id` | The stable ID of the switch. It is what you write in TOML and what you pass to `--set`. |
+| `kind` | The family the switch belongs to: `terminal`, `memory`, `sandbox`, `browser`, `computer-use`, `a2a`, `acp`, `subagents`, `voice`, `builtin`, `plugin`, `skill`, `mcp`, `channel`, `group`. |
+| `category` | The settings area the row is shown under. |
+| `label` | The human name. |
+| `origin` | Where the durable intent lives — the main configuration, the plugins file, the skills file, or the owner of that subsystem. |
+| `scope` | Present for scoped resources, such as a plugin instance or a project-scoped MCP server. |
+| `aliases` | Other names that resolve to the same row, so an operator can search by what they know. |
+| `configured_enabled` | The **durable intent**: what the configuration says. |
+| `effective_enabled` | The **observation**: what the runtime actually admitted. |
+| `runtime_state` | The owner's own words for the current state, such as whether a provider is running. |
+| `blocked_reason` | Why the row is not running, when the intent and the observation disagree. |
+| `editable` | Whether this row may be changed from here. |
+| `revision` | An opaque revision of the row. |
+
+The distinction between `configured_enabled` and `effective_enabled` is the point of the design. A member of a disabled capability group is configured on but effectively off, and `blocked_reason` says which group blocked it.
+
+## The catalog
+
+| Capability | Durable configuration | Runtime handling | ID |
+|---|---|---|---|
+| Terminal | `policies.terminal.enabled` | The Terminal owner applies the policy and reports its observed state. | `terminal:native` |
+| Memory and Nebula | `memory.enabled` | The Memory owner and its capability group decide effective admission. | `memory:native` |
+| Sandbox | `sandbox.enabled` | The receipt reports whether the selected sandbox needs to start. | `sandbox:native` |
+| Browser | `policies.browser.enabled` | Core reports the observed policy and the provider state. | `browser:native` |
+| Computer Use | `policies.computer_use.enabled` | Core reports the observed policy and the provider state. | `computer-use:native` |
+| A2A | `a2a.enabled` | The routes mount at startup, so a saved change needs a restart. | `a2a:native` |
+| ACP | `acp.enabled` | The routes mount at startup, so a saved change needs a restart. | `acp:native` |
+| Subagents | `execution.subagents_enabled` | The Core owner applies the change at runtime. | `subagents:native` |
+| Voice | `voice.enabled` | The Core owner applies the change at runtime. | `voice:native` |
+| Built-in slash commands | `commands.builtin_enabled.<catalog-id>` | A missing entry means enabled. | `builtin:<catalog-id>` |
+| MCP servers | `mcp.server_enabled.<server-id>` | A missing entry means enabled. `auto_start` still governs eager startup, and a disabled server rejects demand startup. | `mcp:<server-id>` |
+| Plugins | `data/plugins.toml` — `entries.<plugin-id>.enabled` or `instances.<scoped-key>.enabled` | The owner applies UI and CLI changes during the session. Restart the Gateway after editing the file directly. | `plugin:<selector>` |
+| Skills | `data/skills.toml` — `entries.<skill-id>.enabled` | The owner applies UI and CLI changes during the session. Restart the Gateway after editing the file directly. | `skill:<id>` |
+| Channels | `channels.<instance>.enabled` | Feishu and the generic Webhook reconcile through the registry. Other channel providers may need a restart to enable. | `channel:<instance>` |
+| Capability groups | `capability_groups.<group>.enabled` | A member needs both its own switch and its group's switch enabled. | `group:<group>` |
+
+The catalog is built in `src/capability/settings.rs`. It is not the old `src/capability/activation.rs`, which the 2026-11-25 capability convergence removed. In the table `data/` is relative to `ALEPH_HOME`; the other fields live in the main `config.toml` and are applied with `aleph config reload`. Quote a table name that contains a dot, for example `[channels."web.1"]`.
+
+## The receipt
+
+A change returns a `CapabilitySettingReceipt`: the updated row, an outcome and an optional message. There are four outcomes:
+
+| Outcome | Meaning |
+|---|---|
+| `applied` | The change took effect. |
+| `restart_required` | The change was saved, but the subsystem mounts at startup and needs a restart. |
+| `apply_failed` | The change was saved, but the owner could not apply it. |
+| `unchanged` | The row already had the requested state. |
+
+Two failures are distinguished by their error data. An unknown ID answers `RESOURCE_NOT_FOUND` with `{"kind": "unknown_setting"}`. A stale revision answers `REVISION_CONFLICT` with `{"kind": "revision_conflict"}` and the message "Capability setting has changed. Refresh it before trying again." — the client is expected to refresh and let the operator look at the current value rather than overwrite it.
+
+## The CLI
+
+```sh
+aleph config capabilities
+aleph config capabilities --list
+aleph config capabilities --set terminal:native false
+```
+
+Without `--list` or `--set`, the command draws checkboxes, which needs a terminal. In a pipe or a script it refuses with "Capability checkboxes require a terminal. Use --list or --set ID true|false." The `--json` flag prints the raw rows or receipt instead.
+
+The `--set` form sends the revision the client last observed, so a script that races another operator gets a revision conflict rather than a silent overwrite.
+
+## The Panel and the TUI
+
+The shared NSH settings screens read the same catalog (`interfaces/panel/shell/Settings.tsx`, `interfaces/panel/shell/capabilitySettings.ts`). The browser section carries the Browser switch, the execution section carries Sandbox, Computer Use, Terminal, Subagents, Voice and A2A, the memory section carries Memory, and the `commands` and `capability-groups` sections carry the built-in command catalog and the groups. The MCP, skills, plugins and channels sections filter the same list by `kind` (`interfaces/panel/shell/CapabilityActivation.tsx`).
+
+The interactive component behind the CLI lives in `interfaces/tui/src/capability_settings.rs`, so the terminal checkboxes and the Panel switches are the same code with two front ends.
+
+## Slash commands and dispatch
+
+The same scope and activation rules govern slash suggestions and dispatch. `/mcp:<server-id>` lists the tools a server offers, and an operator may pick one explicitly; `/cron` and `/loop` resolve through the built-in command catalog. The canonical ID is what belongs in the configuration file, so disabling `/cron` means:
+
+```toml
+[commands.builtin_enabled]
+"builtin:cron_manage" = false
+```
+
+The recovery commands `/help`, `/stop` and `/abort` keep their existing permissions regardless of the catalog.
+
+## Further reading
+
+- [Capability Model](./capability-model) — the descriptor, the projection host and the trust rules.
+- [Capability Providers](./providers) — the provider crates behind these switches.
+- [CLI](../cli/commands) — the other `aleph config` subcommands.
+- [Session Wakeups](../concepts/session-wakeups) — a capability whose schedule is durable state of its own.
+- The upstream design note is `docs/superpowers/specs/2026-12-04-capability-activation-design.md`.

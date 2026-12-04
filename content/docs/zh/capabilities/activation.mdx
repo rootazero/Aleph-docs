@@ -1,0 +1,113 @@
+---
+title: "能力启停"
+description: "所有能力持久启停开关的统一入口：两个 RPC、能力目录、CLI，以及每个开关在运行时的含义"
+---
+
+# 能力启停
+
+Aleph 的每个能力都可以被关掉。2026 年 12 月之前，这些开关散落在配置的不同角落：`policies.browser.enabled`、`memory.enabled`、`sandbox.enabled`、`a2a.enabled`、`channels.<instance>.enabled`、插件文件、技能文件、MCP 服务表，以及内置命令目录。提交 `d8f664e2e`（"unify capability activation across Aleph settings"）把它们收进同一份目录、同一套 API，于是 CLI、Panel 设置页与斜杠命令分流都用同一种方式问同一个问题。
+
+## 两个 RPC
+
+| 方法 | 类别 | 作用 |
+|---|---|---|
+| `capabilities.settings.list` | Admin | 返回调用者可见的每一行启停记录。 |
+| `capabilities.settings.set` | Admin | 修改一行并返回回执。 |
+
+两者在方法册里都登记为 `Admin`（`src/gateway/method_census.rs`），由 `src/gateway/handlers/capability_settings.rs` 处理。列表按当前连接的项目可见性过滤，调用者看不到的有作用域资源根本不会出现在列表里。
+
+`capabilities.settings.set` 接收 `{id, enabled, revision}`，即 `shared/protocol/src/capability_settings.rs` 里的 `SetCapabilitySetting` 类型。
+
+## 一行一个开关
+
+每一行是一个 `CapabilitySetting`：
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 开关的稳定 ID。它是 TOML 里写的名字，也是 `--set` 传的名字。 |
+| `kind` | 开关所属的族：`terminal`、`memory`、`sandbox`、`browser`、`computer-use`、`a2a`、`acp`、`subagents`、`voice`、`builtin`、`plugin`、`skill`、`mcp`、`channel`、`group`。 |
+| `category` | 这一行展示在哪个设置分区。 |
+| `label` | 人类可读的名字。 |
+| `origin` | 持久意图存放在哪里：主配置、插件文件、技能文件，或者该子系统的 owner。 |
+| `scope` | 有作用域的资源才有，例如插件实例或按项目划分的 MCP 服务。 |
+| `aliases` | 指向同一行的其他名字，操作员可以用自己知道的名字搜索。 |
+| `configured_enabled` | **持久意图**：配置里写的是什么。 |
+| `effective_enabled` | **观测结果**：运行时实际放行了什么。 |
+| `runtime_state` | owner 自己对这个状态的描述，例如某个 provider 是否在运行。 |
+| `blocked_reason` | 意图与观测不一致时，说明是什么挡住了它。 |
+| `editable` | 这一行能否在这里改。 |
+| `revision` | 这一行的不透明修订号。 |
+
+`configured_enabled` 与 `effective_enabled` 的区分正是这套设计的关键。处于已禁用能力组中的成员，意图是开的，实际是关的，`blocked_reason` 会指出是哪个组挡住的。
+
+## 能力目录
+
+| 能力 | 持久配置 | 运行时处理 | ID |
+|---|---|---|---|
+| Terminal | `policies.terminal.enabled` | Terminal owner 应用策略并报告观察到的状态。 | `terminal:native` |
+| 记忆与星云图 | `memory.enabled` | Memory owner 与所属能力组共同决定实际准入。 | `memory:native` |
+| Sandbox | `sandbox.enabled` | 回执说明所选 sandbox 是否需要启动。 | `sandbox:native` |
+| Browser | `policies.browser.enabled` | Core 报告观测到的策略与 provider 状态。 | `browser:native` |
+| Computer Use | `policies.computer_use.enabled` | Core 报告观测到的策略与 provider 状态。 | `computer-use:native` |
+| A2A | `a2a.enabled` | 路由在启动时挂载，保存变更后需要重启。 | `a2a:native` |
+| ACP | `acp.enabled` | 路由在启动时挂载，保存变更后需要重启。 | `acp:native` |
+| 子代理 | `execution.subagents_enabled` | 由 Core owner 在运行时应用。 | `subagents:native` |
+| 语音 | `voice.enabled` | 由 Core owner 在运行时应用。 | `voice:native` |
+| 内置斜杠命令 | `commands.builtin_enabled.<catalog-id>` | 缺省条目表示启用。 | `builtin:<catalog-id>` |
+| MCP 服务 | `mcp.server_enabled.<server-id>` | 缺省条目表示启用；`auto_start` 仍控制是否预先启动，已禁用的服务拒绝按需启动。 | `mcp:<server-id>` |
+| 插件 | `data/plugins.toml` 的 `entries.<plugin-id>.enabled` 或 `instances.<scoped-key>.enabled` | UI 与 CLI 的修改由 owner 在当前会话中应用；直接改文件后需要重启 Gateway。 | `plugin:<selector>` |
+| 技能 | `data/skills.toml` 的 `entries.<skill-id>.enabled` | UI 与 CLI 的修改由 owner 在当前会话中应用；直接改文件后需要重启 Gateway。 | `skill:<id>` |
+| 通道 | `channels.<instance>.enabled` | 飞书与通用 Webhook 由 registry 协调，其他通道启用时可能需要重启。 | `channel:<instance>` |
+| 能力组 | `capability_groups.<group>.enabled` | 成员开关与所属组开关都启用时，成员才获准运行。 | `group:<group>` |
+
+目录在 `src/capability/settings.rs` 里构建。它不是旧的 `src/capability/activation.rs`——后者已在 2026-11-25 能力收敛中删除。表中 `data/` 相对于 `ALEPH_HOME`；其余字段写在主 `config.toml`，用 `aleph config reload` 应用。表名里含点时要加引号，例如 `[channels."web.1"]`。
+
+## 回执
+
+一次修改返回 `CapabilitySettingReceipt`：更新后的行、结果与可选的消息。结果有四种：
+
+| 结果 | 含义 |
+|---|---|
+| `applied` | 变更已经生效。 |
+| `restart_required` | 变更已保存，但该子系统在启动时挂载，需要重启。 |
+| `apply_failed` | 变更已保存，但 owner 无法应用。 |
+| `unchanged` | 这一行本来就是请求的状态。 |
+
+两种失败靠错误数据区分。未知 ID 返回 `RESOURCE_NOT_FOUND`，附带 `{"kind": "unknown_setting"}`。修订号过期返回 `REVISION_CONFLICT`，附带 `{"kind": "revision_conflict"}` 与消息 "Capability setting has changed. Refresh it before trying again."——客户端应当刷新后由操作员核对当前值，而不是直接覆盖。
+
+## CLI
+
+```sh
+aleph config capabilities
+aleph config capabilities --list
+aleph config capabilities --set terminal:native false
+```
+
+不带 `--list` 或 `--set` 时命令会画复选框，这需要终端。在管道或脚本里它会拒绝执行并提示 "Capability checkboxes require a terminal. Use --list or --set ID true|false."。`--json` 改为输出原始的行或回执。
+
+`--set` 会带上客户端最后观察到的修订号，因此与其他操作员抢同一行时得到的是修订冲突，而不是静默覆盖。
+
+## Panel 与 TUI
+
+共享的 NSH 设置页读同一份目录（`interfaces/panel/shell/Settings.tsx`、`interfaces/panel/shell/capabilitySettings.ts`）。browser 分区放 Browser 开关，execution 分区放 Sandbox、Computer Use、Terminal、子代理、语音与 A2A，memory 分区放记忆，`commands` 与 `capability-groups` 分区放内置命令目录与能力组。MCP、技能、插件与通道分区按 `kind` 过滤同一份列表（`interfaces/panel/shell/CapabilityActivation.tsx`）。
+
+CLI 背后的交互组件在 `interfaces/tui/src/capability_settings.rs`，所以终端复选框与 Panel 开关是同一份代码的两个前端。
+
+## 斜杠命令与分流
+
+作用域与启停规则同样治理斜杠建议和分流。`/mcp:<server-id>` 列出某个服务提供的工具，操作员可以显式挑选；`/cron` 与 `/loop` 经内置命令目录解析。写入配置文件要用 canonical ID，所以禁用 `/cron` 写的是：
+
+```toml
+[commands.builtin_enabled]
+"builtin:cron_manage" = false
+```
+
+恢复命令 `/help`、`/stop` 与 `/abort` 无论目录如何都保留原有权限。
+
+## 延伸阅读
+
+- [能力模型](./capability-model)——描述符、投影宿主与信任规则。
+- [能力 Provider](./providers)——这些开关背后的 provider crate。
+- [CLI](../cli/commands)——`aleph config` 的其他子命令。
+- [会话唤醒](../concepts/session-wakeups)——一个自身拥有持久状态的能力。
+- 上游设计说明见 `docs/superpowers/specs/2026-12-04-capability-activation-design.md`。
