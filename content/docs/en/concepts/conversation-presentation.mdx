@@ -33,15 +33,19 @@ Both clients derive the line-number gutter from the same typed rows: a deletion 
 
 ## Reading position
 
-The list keeps the reader's anchor while older messages are prepended. Only confirmed new entries count as new: a row that has not arrived yet does not move the position.
+The list does not infer the reader's intent from the transcript's shape. `shared/ui_logic/src/state/chat_scroll.rs` decides in one place: `scroll_action(prev, next, stuck_to_bottom)` compares two `ListCursor` observations and answers with a `ScrollAction` — `PinToBottom`, `MarkUnseen`, or `Leave`.
+
+The cursor is deliberately three scalars: the conversation the list is showing, how many messages **this viewer** has sent in it, and the total row count. The send counter belongs to the viewer's own send path, so a project-room peer's message — which also arrives as a user row — never counts as your send and never yanks your viewport down. Switching conversations is a fresh view: nothing about the previous transcript's scroll state carries over.
 
 ## Returning to the latest
 
-The list counts newly appended live entries, and when the reader has scrolled away a jump control appears. The keyboard shortcut `ctrl+end` returns to the newest row, and an acknowledged local send resumes following. Returning to the latest is session-aware: it follows the session the reader is actually in.
+While the reader sits at the bottom, the list follows the stream. Scrolling up pauses the follow and raises a "↓ new messages" affordance instead. The precedence is explicit: opening a conversation beats everything, the viewer's own send beats a paused follow, a paused follow beats new content, and a transcript that changed without gaining a row leaves the viewport alone.
+
+In the terminal client `Ctrl+End` returns to the bottom — the key the docked button names — and `End` scrolls the transcript to the bottom while the input line keeps its own editing keys.
 
 ## The session plan
 
-`chat.history` returns the session's plan next to its messages. The plan is a `PlanSnapshot` with an optional objective and items whose status is a `PlanItemStatus` — `Pending`, `InProgress`, or `Completed`. The scratchpad tool attaches the plan to its result, and `RunSummary.plan` carries the terminal one, so the plan survives both a live turn and a later re-fetch.
+`chat.history` returns the session's plan next to its messages. The plan is a `PlanSnapshot` with an optional objective, items whose status is a `PlanItemStatus` — `Pending`, `InProgress`, or `Completed` — and a `complete` flag for the list as a whole. The scratchpad tool attaches the plan to its result, and `RunSummary.plan` carries the terminal one, so the plan survives both a live turn and a later re-fetch.
 
 The Panel renders it as *Plan · 2/5 completed* in `interfaces/panel/modules/chat/Activity.tsx`.
 
@@ -59,7 +63,7 @@ The authorization itself was repaired upstream. `materialize_child` in `src/gate
 
 ## Older messages
 
-*Load older messages* prepends up to `SCROLLBACK_MAX_ROWS` (200) projected rows by stable id, and the reader's anchor survives the prepend.
+*Load older messages* pages backwards with an opaque boundary token rather than an offset. `chat.history` accepts a `scrollback` object carrying a `before` token and a `limit` of at most `SCROLLBACK_MAX_ROWS` (200) projected rows; the answer carries a `scrollback` object with a `status`, the `requested_before` boundary and the `next_before` token for the next page. A boundary that no longer identifies a row comes back as `stale_boundary`, and rows that are readable but cannot produce a next token come back as `continuation_unavailable`. The Panel pages this way; the terminal client reads the tail only.
 
 ## Known limits
 

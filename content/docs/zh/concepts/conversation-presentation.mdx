@@ -33,15 +33,19 @@ Panel 应用同一条规则，但按轮次来：`interfaces/panel/modules/chat/t
 
 ## 阅读位置
 
-翻入更早的消息时，列表会保住读者的锚点。只有确认到达的新条目才算新增：还没到的行不会移动位置。
+列表不靠转录文本的形状去猜读者的意图。`shared/ui_logic/src/state/chat_scroll.rs` 把这件事集中在一处：`scroll_action(prev, next, stuck_to_bottom)` 比较两次 `ListCursor` 观测，给出一个 `ScrollAction`——`PinToBottom`、`MarkUnseen` 或 `Leave`。
+
+游标刻意只保留三个标量：列表当前展示的是哪个会话、**当前读者**在会话里发过多少条消息，以及总行数。发送计数归读者自己的发送路径所有，所以项目房间里同伴发来的消息——它同样以 user 行的形式到达——不会被算成你的发送，也不会把你的视口拽回底部。切换会话是一次全新的视图：上一个转录的滚动状态一点都不带过来。
 
 ## 回到最新
 
-列表统计新追加的实时条目；当读者已经滚开时会出现一个跳转控件。键盘快捷键 `ctrl+end` 回到最新一行，被确认的本地发送会恢复跟随。回到最新是会话感知的：它跟随的是读者当前所在的那个会话。
+读者停在底部时，列表跟随流；向上滚动会暂停跟随，改为弹出一个“↓ new messages”的提示。优先级是写明的：打开一个会话压过一切，读者自己的发送压过暂停的跟随，暂停的跟随压过新内容，而没有新增行的转录变化会让视口原地不动。
+
+终端客户端里 `Ctrl+End` 回到底部——也就是停靠按钮所对应的那个键——`End` 把转录滚到底部，输入行仍然保留自己的编辑快捷键。
 
 ## 会话计划
 
-`chat.history` 在返回消息的同时返回会话的计划。计划是一个 `PlanSnapshot`，带可选的目标，以及状态为 `PlanItemStatus` 的条目——`Pending`、`InProgress` 或 `Completed`。scratchpad 工具把计划挂在自己的结果上，`RunSummary.plan` 则携带终态版本，因此计划在一轮实时对话之后、在之后重新取回之后都还在。
+`chat.history` 在返回消息的同时返回会话的计划。计划是一个 `PlanSnapshot`，带可选的目标、状态为 `PlanItemStatus` 的条目——`Pending`、`InProgress` 或 `Completed`——以及一个表示整份清单是否完成的 `complete` 标志。scratchpad 工具把计划挂在自己的结果上，`RunSummary.plan` 则携带终态版本，因此计划在一轮实时对话之后、在之后重新取回之后都还在。
 
 Panel 把它渲染成 *Plan · 2/5 completed*，见 `interfaces/panel/modules/chat/Activity.tsx`。
 
@@ -59,7 +63,7 @@ Panel 把它渲染成 *Plan · 2/5 completed*，见 `interfaces/panel/modules/ch
 
 ## 更早的消息
 
-*Load older messages* 按稳定 id 前插最多 `SCROLLBACK_MAX_ROWS`（200）行投影内容，读者锚点在前插之后依然保持。
+*Load older messages* 用不透明的边界令牌向前翻页，而不是用偏移量。`chat.history` 接受一个 `scrollback` 对象，里面带 `before` 令牌和不超过 `SCROLLBACK_MAX_ROWS`（200）行投影内容的 `limit`；响应里带一个 `scrollback` 对象，包含 `status`、本次应答的 `requested_before` 边界，以及下一页的 `next_before` 令牌。不再指向某一行的边界会返回 `stale_boundary`；行还能读但生不出下一个令牌的，会返回 `continuation_unavailable`。Panel 走这条翻页路径，终端客户端只读尾部。
 
 ## 已知限制
 

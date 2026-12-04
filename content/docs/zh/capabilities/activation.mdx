@@ -14,7 +14,7 @@ Aleph 的每个能力都可以被关掉。2026 年 12 月之前，这些开关�
 | `capabilities.settings.list` | Admin | 返回调用者可见的每一行启停记录。 |
 | `capabilities.settings.set` | Admin | 修改一行并返回回执。 |
 
-两者在方法册里都登记为 `Admin`（`src/gateway/method_census.rs`），由 `src/gateway/handlers/capability_settings.rs` 处理。列表按当前连接的项目可见性过滤，调用者看不到的有作用域资源根本不会出现在列表里。
+两者在方法册里都登记为 `Admin`（`src/gateway/method_census.rs`），由 `src/gateway/handlers/capability_settings.rs` 处理。插件、技能与 MCP 这几行来自扩展管理器与 MCP 管理器，取的是调用者的插件访问权：调用者解析出项目上下文时只列出可见作用域，访问被拒时这三族在列表里整体缺席。
 
 `capabilities.settings.set` 接收 `{id, enabled, revision}`，即 `shared/protocol/src/capability_settings.rs` 里的 `SetCapabilitySetting` 类型。
 
@@ -28,7 +28,7 @@ Aleph 的每个能力都可以被关掉。2026 年 12 月之前，这些开关�
 | `kind` | 开关所属的族：`terminal`、`memory`、`sandbox`、`browser`、`computer-use`、`a2a`、`acp`、`subagents`、`voice`、`builtin`、`plugin`、`skill`、`mcp`、`channel`、`group`。 |
 | `category` | 这一行展示在哪个设置分区。 |
 | `label` | 人类可读的名字。 |
-| `origin` | 持久意图存放在哪里：主配置、插件文件、技能文件，或者该子系统的 owner。 |
+| `origin` | 开关的归属方：核心开关是 `Aleph`，MCP 服务是 `MCP`，插件用它自己的 origin，技能用来源，通道用通道类型。 |
 | `scope` | 有作用域的资源才有，例如插件实例或按项目划分的 MCP 服务。 |
 | `aliases` | 指向同一行的其他名字，操作员可以用自己知道的名字搜索。 |
 | `configured_enabled` | **持久意图**：配置里写的是什么。 |
@@ -42,25 +42,29 @@ Aleph 的每个能力都可以被关掉。2026 年 12 月之前，这些开关�
 
 ## 能力目录
 
-| 能力 | 持久配置 | 运行时处理 | ID |
+| 能力 | 持久配置 | 是否实时生效 | ID |
 |---|---|---|---|
-| Terminal | `policies.terminal.enabled` | Terminal owner 应用策略并报告观察到的状态。 | `terminal:native` |
-| 记忆与星云图 | `memory.enabled` | Memory owner 与所属能力组共同决定实际准入。 | `memory:native` |
-| Sandbox | `sandbox.enabled` | 回执说明所选 sandbox 是否需要启动。 | `sandbox:native` |
-| Browser | `policies.browser.enabled` | Core 报告观测到的策略与 provider 状态。 | `browser:native` |
-| Computer Use | `policies.computer_use.enabled` | Core 报告观测到的策略与 provider 状态。 | `computer-use:native` |
-| A2A | `a2a.enabled` | 路由在启动时挂载，保存变更后需要重启。 | `a2a:native` |
-| ACP | `acp.enabled` | 路由在启动时挂载，保存变更后需要重启。 | `acp:native` |
-| 子代理 | `execution.subagents_enabled` | 由 Core owner 在运行时应用。 | `subagents:native` |
-| 语音 | `voice.enabled` | 由 Core owner 在运行时应用。 | `voice:native` |
-| 内置斜杠命令 | `commands.builtin_enabled.<catalog-id>` | 缺省条目表示启用。 | `builtin:<catalog-id>` |
-| MCP 服务 | `mcp.server_enabled.<server-id>` | 缺省条目表示启用；`auto_start` 仍控制是否预先启动，已禁用的服务拒绝按需启动。 | `mcp:<server-id>` |
-| 插件 | `data/plugins.toml` 的 `entries.<plugin-id>.enabled` 或 `instances.<scoped-key>.enabled` | UI 与 CLI 的修改由 owner 在当前会话中应用；直接改文件后需要重启 Gateway。 | `plugin:<selector>` |
-| 技能 | `data/skills.toml` 的 `entries.<skill-id>.enabled` | UI 与 CLI 的修改由 owner 在当前会话中应用；直接改文件后需要重启 Gateway。 | `skill:<id>` |
+| Terminal | `policies.terminal.enabled` | 是——`policies.terminal` 是实时生效的子段，禁用还要等保留的 flush driver 收尾。 | `terminal:native` |
+| 记忆与星云图 | `memory.enabled` | 否——保存后需要重启。实际准入由 Memory owner 与所属能力组共同决定。 | `memory:native` |
+| Sandbox | `sandbox.enabled` | 是——sandbox 目标实时生效，回执会说明所选 sandbox 是否需要启动。 | `sandbox:native` |
+| Browser | `policies.browser.enabled` | 是——浏览器策略目标实时生效。 | `browser:native` |
+| Computer Use | `policies.computer_use.enabled` | 是——`policies.computer_use` 是实时生效的子段。 | `computer-use:native` |
+| A2A | `a2a.enabled` | 否——路由在启动时挂载，保存变更后需要重启。 | `a2a:native` |
+| ACP | `acp.enabled` | 否——路由在启动时挂载，保存变更后需要重启。 | `acp:native` |
+| 子代理 | `execution.subagents_enabled` | 是——`execution` 是实时生效的段。 | `subagents:native` |
+| 语音 | `voice.enabled` | 是——语音目标实时生效。 | `voice:native` |
+| 内置斜杠命令 | `commands.builtin_enabled.<catalog-id>` | 命令目录过滤时从实时配置里读这个开关，所以保存后立即生效。缺省条目表示启用。 | `builtin:<catalog-id>` |
+| MCP 服务 | `mcp.server_enabled.<server-id>` | 值会被持久化，并与运行中的服务对账：禁用会取消正在进行的启动，之后的启动一律拒绝，显式启动也一样。缺省条目表示启用；`auto_start` 仍决定该服务能否按需起来。 | `mcp:<server-id>` |
+| 插件 | `data/plugins.toml` 的 `entries.<plugin-id>.enabled` 或 `instances.<scoped-key>.enabled` | owner 在当前会话里持久化并应用 UI 与 CLI 的修改；直接改文件后需要重启 Gateway。 | `plugin:<selector>` |
+| 技能 | `data/skills.toml` 的 `entries.<skill-id>.enabled` | 同插件。 | `skill:<id>` |
 | 通道 | `channels.<instance>.enabled` | 飞书与通用 Webhook 由 registry 协调，其他通道启用时可能需要重启。 | `channel:<instance>` |
-| 能力组 | `capability_groups.<group>.enabled` | 成员开关与所属组开关都启用时，成员才获准运行。 | `group:<group>` |
+| 能力组 | `capability_groups.<group>.enabled` | 成员开关与所属组开关都启用时，成员才获准运行；没写 `enabled = true` 的组默认是关的。 | `group:<group>` |
 
 目录在 `src/capability/settings.rs` 里构建。它不是旧的 `src/capability/activation.rs`——后者已在 2026-11-25 能力收敛中删除。表中 `data/` 相对于 `ALEPH_HOME`；其余字段写在主 `config.toml`，用 `aleph config reload` 应用。表名里含点时要加引号，例如 `[channels."web.1"]`。
+
+三个内置命令是例外：`builtin:help`、`builtin:stop` 与 `builtin:abort` 属于恢复命令，永远启用，对应的行不可编辑。
+
+"是否实时生效"这一列不是手写清单，它跟着 `src/config/reload_impact.rs` 的重载影响分类走：落在实时段或实时子段里的路径会在 Gateway 运行期间被应用，其余一律保存后报告需要重启。
 
 ## 回执
 
@@ -73,7 +77,9 @@ Aleph 的每个能力都可以被关掉。2026 年 12 月之前，这些开关�
 | `apply_failed` | 变更已保存，但 owner 无法应用。 |
 | `unchanged` | 这一行本来就是请求的状态。 |
 
-两种失败靠错误数据区分。未知 ID 返回 `RESOURCE_NOT_FOUND`，附带 `{"kind": "unknown_setting"}`。修订号过期返回 `REVISION_CONFLICT`，附带 `{"kind": "revision_conflict"}` 与消息 "Capability setting has changed. Refresh it before trying again."——客户端应当刷新后由操作员核对当前值，而不是直接覆盖。
+结果是推导出来的，不是逐个能力写死的：实时生效的路径被运行时确认时是 `applied`，只在启动时生效的路径是 `restart_required`，实时路径没被运行时确认是 `apply_failed`，没有变化则是 `unchanged`。
+
+三种失败靠错误数据区分。未知 ID 返回 `RESOURCE_NOT_FOUND`，附带 `{"kind": "unknown_setting"}`。修订号过期返回 `REVISION_CONFLICT`，附带 `{"kind": "revision_conflict"}` 与消息 "Capability setting has changed. Refresh it before trying again."——客户端应当刷新后由操作员核对当前值，而不是直接覆盖。值写不进去返回 `INTERNAL_ERROR`，附带 `{"kind": "save_failed"}`。
 
 ## CLI
 
@@ -83,9 +89,9 @@ aleph config capabilities --list
 aleph config capabilities --set terminal:native false
 ```
 
-不带 `--list` 或 `--set` 时命令会画复选框，这需要终端。在管道或脚本里它会拒绝执行并提示 "Capability checkboxes require a terminal. Use --list or --set ID true|false."。`--json` 改为输出原始的行或回执。
+不带 `--list`、`--set` 或 `--json` 时命令会画复选框，这需要终端。在管道或脚本里它会拒绝执行并提示 "Capability checkboxes require a terminal. Use --list or --set ID true|false."。`--json` 改为输出原始的行或回执。
 
-`--set` 会带上客户端最后观察到的修订号，因此与其他操作员抢同一行时得到的是修订冲突，而不是静默覆盖。
+`--set` 会先读一遍当前的行，再把它刚读到的修订号带上去，因此与其他操作员抢同一行时得到的是修订冲突，而不是静默覆盖。
 
 ## Panel 与 TUI
 
@@ -95,7 +101,7 @@ CLI 背后的交互组件在 `interfaces/tui/src/capability_settings.rs`，所�
 
 ## 斜杠命令与分流
 
-作用域与启停规则同样治理斜杠建议和分流。`/mcp:<server-id>` 列出某个服务提供的工具，操作员可以显式挑选；`/cron` 与 `/loop` 经内置命令目录解析。写入配置文件要用 canonical ID，所以禁用 `/cron` 写的是：
+作用域与启停规则同样治理斜杠建议和分流。当某个服务启用了 MCP 命令时，命令树会多出一条 `mcp:<server-id>`，描述是 "List tools from {id}"；`/cron` 与 `/loop` 经内置命令目录解析。写入配置文件要用 canonical ID，所以禁用 `/cron` 写的是：
 
 ```toml
 [commands.builtin_enabled]

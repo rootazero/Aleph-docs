@@ -14,7 +14,7 @@ Every capability in Aleph can be switched off. Until December 2026 those switche
 | `capabilities.settings.list` | Admin | Returns every activation row the caller may see. |
 | `capabilities.settings.set` | Admin | Changes one row and returns a receipt. |
 
-Both are registered in the method census as `Admin` (`src/gateway/method_census.rs`) and handled by `src/gateway/handlers/capability_settings.rs`. The list is filtered by the connection's project visibility, so a scoped resource the caller cannot see is not listed at all.
+Both are registered in the method census as `Admin` (`src/gateway/method_census.rs`) and handled by `src/gateway/handlers/capability_settings.rs`. The plugin, skill and MCP rows are collected from the extension manager and the MCP manager under the caller's plugin access: when the caller resolves a project context, only the visible scope is listed, and when access is denied those three families are left out of the list entirely.
 
 `capabilities.settings.set` takes `{id, enabled, revision}` — the `SetCapabilitySetting` type in `shared/protocol/src/capability_settings.rs`.
 
@@ -28,7 +28,7 @@ Each row is a `CapabilitySetting`:
 | `kind` | The family the switch belongs to: `terminal`, `memory`, `sandbox`, `browser`, `computer-use`, `a2a`, `acp`, `subagents`, `voice`, `builtin`, `plugin`, `skill`, `mcp`, `channel`, `group`. |
 | `category` | The settings area the row is shown under. |
 | `label` | The human name. |
-| `origin` | Where the durable intent lives — the main configuration, the plugins file, the skills file, or the owner of that subsystem. |
+| `origin` | Who owns the switch: `Aleph` for the core switches, `MCP` for MCP servers, the plugin's own origin, the skill's source, the channel type. |
 | `scope` | Present for scoped resources, such as a plugin instance or a project-scoped MCP server. |
 | `aliases` | Other names that resolve to the same row, so an operator can search by what they know. |
 | `configured_enabled` | The **durable intent**: what the configuration says. |
@@ -42,25 +42,29 @@ The distinction between `configured_enabled` and `effective_enabled` is the poin
 
 ## The catalog
 
-| Capability | Durable configuration | Runtime handling | ID |
+| Capability | Durable configuration | Applied live? | ID |
 |---|---|---|---|
-| Terminal | `policies.terminal.enabled` | The Terminal owner applies the policy and reports its observed state. | `terminal:native` |
-| Memory and Nebula | `memory.enabled` | The Memory owner and its capability group decide effective admission. | `memory:native` |
-| Sandbox | `sandbox.enabled` | The receipt reports whether the selected sandbox needs to start. | `sandbox:native` |
-| Browser | `policies.browser.enabled` | Core reports the observed policy and the provider state. | `browser:native` |
-| Computer Use | `policies.computer_use.enabled` | Core reports the observed policy and the provider state. | `computer-use:native` |
-| A2A | `a2a.enabled` | The routes mount at startup, so a saved change needs a restart. | `a2a:native` |
-| ACP | `acp.enabled` | The routes mount at startup, so a saved change needs a restart. | `acp:native` |
-| Subagents | `execution.subagents_enabled` | The Core owner applies the change at runtime. | `subagents:native` |
-| Voice | `voice.enabled` | The Core owner applies the change at runtime. | `voice:native` |
-| Built-in slash commands | `commands.builtin_enabled.<catalog-id>` | A missing entry means enabled. | `builtin:<catalog-id>` |
-| MCP servers | `mcp.server_enabled.<server-id>` | A missing entry means enabled. `auto_start` still governs eager startup, and a disabled server rejects demand startup. | `mcp:<server-id>` |
-| Plugins | `data/plugins.toml` — `entries.<plugin-id>.enabled` or `instances.<scoped-key>.enabled` | The owner applies UI and CLI changes during the session. Restart the Gateway after editing the file directly. | `plugin:<selector>` |
-| Skills | `data/skills.toml` — `entries.<skill-id>.enabled` | The owner applies UI and CLI changes during the session. Restart the Gateway after editing the file directly. | `skill:<id>` |
+| Terminal | `policies.terminal.enabled` | Yes — `policies.terminal` is a live-applied sub-section, so a disable also waits for the retained flush driver to join. | `terminal:native` |
+| Memory and Nebula | `memory.enabled` | No — a saved change needs a restart. The Memory owner and its capability group decide the effective admission. | `memory:native` |
+| Sandbox | `sandbox.enabled` | Yes — the sandbox target is live-applied, and the receipt reports whether the selected sandbox had to start. | `sandbox:native` |
+| Browser | `policies.browser.enabled` | Yes — the browser policy target is live-applied. | `browser:native` |
+| Computer Use | `policies.computer_use.enabled` | Yes — `policies.computer_use` is a live-applied sub-section. | `computer-use:native` |
+| A2A | `a2a.enabled` | No — the routes mount at startup, so a saved change needs a restart. | `a2a:native` |
+| ACP | `acp.enabled` | No — the routes mount at startup, so a saved change needs a restart. | `acp:native` |
+| Subagents | `execution.subagents_enabled` | Yes — `execution` is a live-applied section. | `subagents:native` |
+| Voice | `voice.enabled` | Yes — the voice target is live-applied. | `voice:native` |
+| Built-in slash commands | `commands.builtin_enabled.<catalog-id>` | The switch is read from the live configuration when the command catalog is filtered, so a saved change takes effect at once. A missing entry means enabled. | `builtin:<catalog-id>` |
+| MCP servers | `mcp.server_enabled.<server-id>` | The value is persisted and the running server is reconciled with it: disabling cancels an in-flight start and refuses later ones, explicit ones included. A missing entry means enabled, and `auto_start` still decides whether the server may come up on demand. | `mcp:<server-id>` |
+| Plugins | `data/plugins.toml` — `entries.<plugin-id>.enabled` or `instances.<scoped-key>.enabled` | The owner persists and applies UI and CLI changes during the session. Restart the Gateway after editing the file directly. | `plugin:<selector>` |
+| Skills | `data/skills.toml` — `entries.<skill-id>.enabled` | Same as plugins. | `skill:<id>` |
 | Channels | `channels.<instance>.enabled` | Feishu and the generic Webhook reconcile through the registry. Other channel providers may need a restart to enable. | `channel:<instance>` |
-| Capability groups | `capability_groups.<group>.enabled` | A member needs both its own switch and its group's switch enabled. | `group:<group>` |
+| Capability groups | `capability_groups.<group>.enabled` | A member needs both its own switch and its group's switch enabled. A group written without `enabled = true` is off. | `group:<group>` |
 
 The catalog is built in `src/capability/settings.rs`. It is not the old `src/capability/activation.rs`, which the 2026-11-25 capability convergence removed. In the table `data/` is relative to `ALEPH_HOME`; the other fields live in the main `config.toml` and are applied with `aleph config reload`. Quote a table name that contains a dot, for example `[channels."web.1"]`.
+
+Three built-in commands are exempt: `builtin:help`, `builtin:stop` and `builtin:abort` are the recovery commands, they are always enabled and their rows are not editable.
+
+The live/restart column is not a hand-written list: it follows the reload-impact classification in `src/config/reload_impact.rs`. A path in the live sections or live sub-sections is applied while the Gateway runs; anything else is saved and reported as needing a restart.
 
 ## The receipt
 
@@ -73,7 +77,9 @@ A change returns a `CapabilitySettingReceipt`: the updated row, an outcome and a
 | `apply_failed` | The change was saved, but the owner could not apply it. |
 | `unchanged` | The row already had the requested state. |
 
-Two failures are distinguished by their error data. An unknown ID answers `RESOURCE_NOT_FOUND` with `{"kind": "unknown_setting"}`. A stale revision answers `REVISION_CONFLICT` with `{"kind": "revision_conflict"}` and the message "Capability setting has changed. Refresh it before trying again." — the client is expected to refresh and let the operator look at the current value rather than overwrite it.
+The outcome is derived, not declared per capability: a change to a live-applied path that the runtime confirms is `applied`, a change to a path that only takes effect at startup is `restart_required`, a live path the runtime did not confirm is `apply_failed`, and a no-op is `unchanged`.
+
+Three failures are distinguished by their error data. An unknown ID answers `RESOURCE_NOT_FOUND` with `{"kind": "unknown_setting"}`. A stale revision answers `REVISION_CONFLICT` with `{"kind": "revision_conflict"}` and the message "Capability setting has changed. Refresh it before trying again." — the client is expected to refresh and let the operator look at the current value rather than overwrite it. A value that could not be written answers `INTERNAL_ERROR` with `{"kind": "save_failed"}`.
 
 ## The CLI
 
@@ -83,9 +89,9 @@ aleph config capabilities --list
 aleph config capabilities --set terminal:native false
 ```
 
-Without `--list` or `--set`, the command draws checkboxes, which needs a terminal. In a pipe or a script it refuses with "Capability checkboxes require a terminal. Use --list or --set ID true|false." The `--json` flag prints the raw rows or receipt instead.
+Without `--list`, `--set` or `--json`, the command draws checkboxes, which needs a terminal. In a pipe or a script it refuses with "Capability checkboxes require a terminal. Use --list or --set ID true|false." The `--json` flag prints the raw rows or receipt instead.
 
-The `--set` form sends the revision the client last observed, so a script that races another operator gets a revision conflict rather than a silent overwrite.
+The `--set` form reads the current rows first and sends the revision it just read, so a script that races another operator gets a revision conflict rather than a silent overwrite.
 
 ## The Panel and the TUI
 
@@ -95,7 +101,7 @@ The interactive component behind the CLI lives in `interfaces/tui/src/capability
 
 ## Slash commands and dispatch
 
-The same scope and activation rules govern slash suggestions and dispatch. `/mcp:<server-id>` lists the tools a server offers, and an operator may pick one explicitly; `/cron` and `/loop` resolve through the built-in command catalog. The canonical ID is what belongs in the configuration file, so disabling `/cron` means:
+The same scope and activation rules govern slash suggestions and dispatch. When the MCP command is enabled for a server, the command tree grows an `mcp:<server-id>` entry described as "List tools from {id}"; `/cron` and `/loop` resolve through the built-in command catalog. The canonical ID is what belongs in the configuration file, so disabling `/cron` means:
 
 ```toml
 [commands.builtin_enabled]
