@@ -1,0 +1,110 @@
+---
+title: "浏览工作区"
+description: "Panel 浏览器界面背后的、由桌面所有者限定的浏览器工作区：一个 RPC、真实标签页、流式画面，以及在渲染引擎之间的交接。"
+---
+
+原生桌面应用并不内嵌浏览器。当一段对话打开浏览器时，Panel 会向 Gateway 请求一个**工作区**：一组属于已登录桌面所有者的真实浏览器标签页。Gateway 把请求交给浏览器 provider，provider 驱动真实渲染引擎，Panel 显示流式画面，并把用户输入送回引擎。
+
+它与普通浏览器工具有两点不同：工作区是**按所有者限定**的（一个桌面账号拥有自己的标签页，与 agent profile 和 viewer 授权彼此独立），并且它能挺过某个渲染引擎画不出页面的情况——provider 会把标签页迁到另一个引擎，而不是让这一轮失败。
+
+## 单一 RPC
+
+所有操作都走同一个方法 `browser.workspace`（`shared/protocol/src/browser_workspace.rs` 中的 `BROWSER_WORKSPACE_METHOD`）。Gateway 在 `src/gateway/server/browser_workspace.rs` 用 `install_browser_workspace` 注册它，生产二进制在 `src/bin/aleph-server/commands/start/mod.rs` 里接线。
+
+处理器只接受本机桌面所有者发来的请求：
+
+```rust
+let Some(principal) = current_local_desktop_owner() else {
+    return JsonRpcResponse::error(id, PERMISSION_DENIED, "desktop owner required");
+};
+```
+
+其他身份在触碰 provider 之前就被拒。Gateway 随后租下浏览器 provider 能力、执行这次操作并返回 provider 的应答。provider 失败时返回 internal error，其 data 带上 `disposition` 与 `kind`，于是 Panel 能区分“浏览器已停止”和“命令被拒绝”。
+
+## 请求形态
+
+`WorkspaceRequest` 有三个变体：
+
+| 请求 | 含义 |
+|---|---|
+| `List` | 返回该所有者可见的标签页，按 tab id 排序 |
+| `Open { url }` | 在给定 URL 上打开新标签页 |
+| `Tab { tab, generation, command }` | 对已有标签页执行一条命令 |
+
+`TabCommand` 有六个变体：
+
+| 命令 | 含义 |
+|---|---|
+| `Frame` | 抓取标签页当前画面 |
+| `Navigate { url }` | 把标签页导航到新 URL |
+| `Reload` | 重新加载当前页面 |
+| `RecoverChromium` | 按要求把标签页迁到第二个引擎 |
+| `Input { document_epoch, event }` | 投递一个人类输入事件 |
+| `Close` | 关闭标签页 |
+
+`Close` 在标签页的操作闸门之前就被受理，因此不会排在正在执行的命令后面。其他每条命令都要取那把闸门，同一个标签页一次只跑一个操作。
+
+## 应答形态
+
+`WorkspaceReply` 有四个变体，Panel 把它们读成一个小小的带标签联合：
+
+| 应答 | 载荷 |
+|---|---|
+| `Tabs { tabs }` | 该所有者可见的标签页 |
+| `Tab { tab }` | 单个标签页的当前状态 |
+| `Frame { tab, frame }` | 单个标签页加一幅抓取到的画面 |
+| `Closed` | 标签页已消失 |
+
+`WorkspaceTab` 带上它的 `id`、`generation`、当前渲染它的 `engine`、它的 `url`，以及可选的 `warning`——标签页见到的最后一个错误会被保留下来，这样 Panel 能显示一个变旧的标签页，而不是把它藏起来。
+
+## 世代与文档纪元
+
+两个计数器阻止过期客户端破坏正在使用的标签页。
+
+**世代（generation）**属于绑定关系。它从 1 开始，在每次导航、每次重新加载、每次引擎交接时递增。命令会带上它认为当前的世代；如果标签页已经前进，provider 会拒绝这条命令，而不是把它作用到错误的文档上。
+
+**文档纪元（document epoch）**属于已加载的文档。provider 在每次抓取前后各读一次；如果抓取过程中页面发生了导航，这次抓取会以“page changed during frame capture”被丢弃。输入事件带着它们所针对的纪元，因此瞄准一个文档的点击不会落到下一个文档里。
+
+## provider 侧
+
+工作区位于浏览器 provider crate：`crates/aleph-browser-provider/src/workspace.rs`。它保存一个 `Workspace` 标签页集合，每个标签页是带所有者的 `Arc<Tab>`，其中有一把操作闸门和当前绑定（target、engine、generation、入口 URL、落地 URL、重开纪元、warning）。
+
+标签页按所有者计数。上限是 `MAX_TABS`，即 16 个逻辑标签页；这个上限对两个引擎一起计算，因为两个引擎共用同一块屏幕。
+
+provider 在第一个引擎（Obscura）上打开标签页，只在必要时才启动第二个引擎（Chromium）。每个引擎为该所有者保留各自的内部 profile，因此两个引擎之间不共享 cookie，也不共享登录状态。
+
+画面按固定视口 1024×640（`VIEWPORT`）以 JPEG 抓取。画面超过 `MAX_FRAME_BYTES`（1 MB）或缺少 JPEG 头尾标记时会被拒绝，离开 provider 之前按 `FRAME_CHUNK_BYTES`（48 KiB）切成 base64 分块。
+
+## 引擎之间的交接
+
+有些页面在一个引擎里能渲染、在另一个里不行。这时标签页会迁移，而不是失败。
+
+只有三个条件同时成立，交接才具备资格：引擎以 CDP 错误 `-32601` 明确拒绝了 `Page.captureScreenshot`、提交的入口 URL 仍然匹配、文档纪元仍然匹配。任何一条不成立都只是普通失败。
+
+具备资格时，provider 在第二个引擎里打开同一个入口 URL、抓取它的第一帧，只有当这帧能解码成恰好等于视口的尺寸时才接受新绑定——否则交接以“invalid Chromium first frame”作废。旧 target 只在新绑定发布之后才被回收。兄弟标签页在整个过程中保留各自的绑定。
+
+## 显式恢复
+
+`RecoverChromium` 按要求执行同一次迁移。当标签页不在第一个引擎上时，它以“Chromium is already in use”拒绝。恢复后的标签页在第二个引擎里重新打开入口 URL，这意味着第二个引擎自己的登录状态生效——需要第一个引擎会话的页面在那里会从全新会话开始。
+
+## Panel 界面
+
+Panel 里的浏览器位于 `interfaces/panel/modules/chat/BrowserWorkspace.tsx`。它每 500 ms（`FRAME_INTERVAL`）轮询一次画面，在 tab id 或世代变化时重绘，并把指针、滚轮与按键事件作为 `Input` 命令送出，带上事件所针对的纪元。同时最多允许 12 个输入事件在途。
+
+整个界面只由一个连接事实把守：宿主在连接走 Desktop IPC 时，于 `aleph.connection` 载荷里设置 `native_browser_workspace`（`desktop/nsh-shell/src/panel_host.rs`），Panel 只在该标志为真时渲染浏览器。远程连接和网页连接都看不到它。
+
+## 浏览器入口
+
+桌面还提供了一条在普通浏览器窗口里打开同一个 Gateway 的浏览器 Panel 的路径。宿主在 `aleph.connection` 载荷里发布 `browser_origin`——Gateway WebSocket 之下的 HTTP origin——`interfaces/panel/shell/BrowserPanelButton.tsx` 用宿主的 `openUrl` 打开 `${browser_origin}/v1/panel/#${path}`。没有 origin 时，按钮会提示“Browser access is unavailable for this connection.”
+
+那条入口是同一个 Gateway 的浏览器一侧：Community DOM 与 Canvas HTML 在那里以隔离框架渲染，桌面则保留原生表面。
+
+## 归属
+
+provider 拥有操作者的逻辑标签页。agent profile 与 viewer 授权各有自己的入口，不与工作区混用：工作区标签页只对打开它的 principal 可见，`List` 也按该 principal 过滤。
+
+## 延伸阅读
+
+- [浏览器自动化](./browser-automation)——provider 背后的后端契约
+- [浏览器工具](../tools/browser)——`browser_*` 工具及其 profile
+- [桌面 Panel 宿主](../desktop-hosts/panel)——`native_browser_workspace` 与 `browser_origin` 背后的宿主事实

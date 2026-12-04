@@ -1,0 +1,110 @@
+---
+title: "Browser Workspace"
+description: "The owner-scoped desktop browser behind the Panel's browser surface: one RPC, real tabs, streamed frames, and the handoff from one rendering engine to another."
+---
+
+The native desktop app does not embed a browser. When a conversation opens a browser, the Panel asks the Gateway for a **workspace**: a set of real browser tabs that belong to the signed-in desktop owner. The Gateway hands the request to the browser provider, the provider drives a real rendering engine, and the Panel shows the streamed frames and forwards the user's input back.
+
+Two things make this different from the ordinary browser tools: the workspace is **owner-scoped** (one desktop account owns its tabs, separate from agent profiles and viewer grants), and it survives a rendering engine that cannot draw the page — the provider moves the tab to a second engine instead of failing the turn.
+
+## One RPC
+
+Everything goes through one method, `browser.workspace` (`BROWSER_WORKSPACE_METHOD` in `shared/protocol/src/browser_workspace.rs`). The Gateway installs it in `src/gateway/server/browser_workspace.rs` with `install_browser_workspace`, and the production binary wires it in `src/bin/aleph-server/commands/start/mod.rs`.
+
+The handler accepts the request only from the local desktop owner:
+
+```rust
+let Some(principal) = current_local_desktop_owner() else {
+    return JsonRpcResponse::error(id, PERMISSION_DENIED, "desktop owner required");
+};
+```
+
+Anything else is refused before the provider is touched. The Gateway then leases the browser provider capability, executes the operation, and returns the provider's reply. A provider failure comes back as an internal error whose data carries the `disposition` and the `kind`, so the Panel can tell a stopped browser from a refused command.
+
+## The request shapes
+
+`WorkspaceRequest` has three variants:
+
+| Request | Meaning |
+|---|---|
+| `List` | Return the tabs this owner can see, sorted by tab id |
+| `Open { url }` | Open a new tab on the given URL |
+| `Tab { tab, generation, command }` | Run one command against an existing tab |
+
+`TabCommand` has six variants:
+
+| Command | Meaning |
+|---|---|
+| `Frame` | Capture the current frame of the tab |
+| `Navigate { url }` | Navigate the tab to a new URL |
+| `Reload` | Reload the current page |
+| `RecoverChromium` | Move the tab to the second engine on request |
+| `Input { document_epoch, event }` | Deliver one human input event |
+| `Close` | Close the tab |
+
+`Close` is admitted before the tab's operation gate, so it never queues behind a running command. Every other command takes that gate, and the tab runs one operation at a time.
+
+## The reply shapes
+
+`WorkspaceReply` has four variants, and the Panel reads them as a small tagged union:
+
+| Reply | Payload |
+|---|---|
+| `Tabs { tabs }` | The owner's visible tabs |
+| `Tab { tab }` | One tab's current state |
+| `Frame { tab, frame }` | One tab plus a captured frame |
+| `Closed` | The tab is gone |
+
+A `WorkspaceTab` carries its `id`, its `generation`, the `engine` that currently renders it, its `url`, and an optional `warning` — the last error the tab saw, kept so the Panel can show a stale tab without hiding it.
+
+## Generations and document epochs
+
+Two counters keep a stale client from corrupting a live tab.
+
+The **generation** belongs to the binding. It starts at 1 and increases on every navigate, every reload, and every engine handoff. A command carries the generation it believes is current; if the tab has moved on, the provider refuses it instead of applying it to the wrong document.
+
+The **document epoch** belongs to the loaded document. The provider reads it before and after each capture, and if the page navigated while the frame was being taken, the capture is discarded with "page changed during frame capture". Input events carry the epoch they were composed against, so a click aimed at one document cannot land in the next one.
+
+## The provider side
+
+The workspace lives in the browser provider crate: `crates/aleph-browser-provider/src/workspace.rs`. It keeps a `Workspace` of tabs, each tab an `Arc<Tab>` with the owning principal, an operation gate, and the current binding (target, engine, generation, entry URL, landed URL, reopen epoch, warning).
+
+Tabs are counted per owner. The limit is `MAX_TABS`, 16 logical tabs; the limit covers both engines together, because the engines share one cap on the owner's screen.
+
+The provider opens a tab on the first engine (Obscura) and starts the second engine (Chromium) only when it has to. Each engine keeps its own internal profile for that owner, so the two engines do not share cookies or sign-in state.
+
+Frames are captured at a fixed viewport of 1024×640 (`VIEWPORT`) as JPEG. A frame is rejected when it exceeds `MAX_FRAME_BYTES` (1 MB) or does not carry a JPEG header and trailer, and it is split into base64 chunks of `FRAME_CHUNK_BYTES` (48 KiB) before it leaves the provider.
+
+## The handoff between engines
+
+Some pages render in one engine but not the other. When that happens the tab moves instead of failing.
+
+The handoff is eligible only when three things hold at once: the engine explicitly rejected the capture with the CDP error `-32601` for `Page.captureScreenshot`, the submitted entry URL still matches, and the document epoch still matches. Anything else is a plain failure.
+
+When it is eligible, the provider opens the same entry URL in the second engine, captures its first frame, and accepts the new binding only if that frame decodes to exactly the viewport — otherwise the handoff is abandoned with "invalid Chromium first frame". The old target is retired only after the new binding is published. Sibling tabs keep their own bindings throughout.
+
+## Explicit recovery
+
+`RecoverChromium` performs the same move on request. It refuses with "Chromium is already in use" when the tab is not on the first engine. The recovered tab reopens its entry URL in the second engine, which means the second engine's own sign-in state applies — a page that needed the first engine's session starts from a fresh session there.
+
+## The Panel surface
+
+The Panel's browser lives in `interfaces/panel/modules/chat/BrowserWorkspace.tsx`. It polls frames every 500 ms (`FRAME_INTERVAL`), redraws when the tab id or the generation changes, and forwards pointer, wheel, and key events as `Input` commands with the epoch they were composed against. At most 12 input events may be in flight at once.
+
+The whole surface is gated on one connection fact. The host sets `native_browser_workspace` on the `aleph.connection` payload when the connection runs over Desktop IPC (`desktop/nsh-shell/src/panel_host.rs`), and the Panel only renders the browser when that flag is true. A remote or web connection never sees it.
+
+## The browser entry
+
+The desktop also offers a way to open the same Gateway's browser Panel in a normal browser window. The host publishes a `browser_origin` in the `aleph.connection` payload — the HTTP origin behind the Gateway's WebSocket — and `interfaces/panel/shell/BrowserPanelButton.tsx` opens `${browser_origin}/v1/panel/#${path}` with the host's `openUrl`. Without an origin the button reports "Browser access is unavailable for this connection."
+
+That entry is the browser-side half of the same Gateway: the Community DOM and the Canvas HTML render there in an isolated frame, while the desktop keeps the native surface.
+
+## Ownership
+
+The provider owns the operator's logical tabs. Agent profiles and viewer grants have their own entry points and are not mixed into the workspace: a workspace tab is visible only to the principal that opened it, and `List` filters by that principal.
+
+## Further reading
+
+- [Browser Automation](./browser-automation) — the backend contract behind the provider
+- [Browser Tools](../tools/browser) — the `browser_*` tools and their profiles
+- [Desktop Panel Host](../desktop-hosts/panel) — the host facts behind `native_browser_workspace` and `browser_origin`
