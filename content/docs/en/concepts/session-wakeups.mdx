@@ -118,6 +118,20 @@ Task notifications revalidate the captured event-source lease before a wake is r
 Gateway observes that the lease was withdrawn, the subscription is persisted as closed with the
 reason `source_withdrawn` and stays closed after a restart.
 
+## The runtime scan
+
+The runtime tick does not read every wakeup row. A row is scanned only while it can still
+matter: its status is not `stopped`, or it still carries a wake, a workflow watch, a process
+watch or a batch watch. A stopped row with nothing left to settle is skipped, which keeps the
+tick proportional to the number of live wakeups rather than to the number of wakeups that were
+ever created. The filter is a partial SQLite index (`session_loops_runtime`) over the same
+expression, so the scan reads that index instead of the whole table.
+
+Two rows are deliberately kept even when they look finished: a row whose stored JSON does not
+parse stays visible to the existing decoder, and a row that carries any watch is retained even
+when that watch has already completed, because the runtime may still need it to settle work
+that already started (`src/looping/store.rs`).
+
 ## Gateway surface
 
 - **RPC** — `loop.wakeup.manage` carries a `LoopOperation` and returns a `LoopOperationResult`

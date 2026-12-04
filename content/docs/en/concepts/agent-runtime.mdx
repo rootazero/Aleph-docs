@@ -155,6 +155,17 @@ owns lifecycle tracing (`SubagentStart` / `SubagentStop` observer hooks),
 transcript persistence, and the descended `ChainContext`. It does not own the
 loop, the budget, or the recovery strategy — those stay on the harness.
 
+A background delegation outlives the tool call that started it. Once the
+dispatch is committed, the child hands its cancellation token to the session's
+background tracker instead of keeping it attached to the calling turn: the
+normal tool dispatch cancels its own token as soon as it returns, so a child
+that stayed on that token would stop the moment the call did. The tracker owns
+the child from then on — stopping the root session cancels the children it
+registered — and a cancellation that raced the durable intent is observed right
+after the registration, so a child cancelled before it registered still stops.
+Foreground children stay attached to the tool call
+(`src/agents/subagent_tool/spawn.rs`, `src/gateway/execution_engine/engine.rs`).
+
 ## Busy-Input Policy (Mid-Run Messages)
 
 When a message lands on a session whose `AgentHarness::run` is already running,

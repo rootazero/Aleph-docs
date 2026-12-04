@@ -148,6 +148,13 @@ Main Agent (claude-opus-4) — via AgentHarness (Gateway chat)
 持久化、以及下推的 `ChainContext`。它不持有循环、budget、或恢复策略——
 那些都留在 harness 上。
 
+后台委派的生命周期长于启动它的那次工具调用。派发一旦提交，子代理就把自己的取消令牌
+交给会话的后台 tracker，而不是继续挂在调用方那一轮上：普通工具派发在返回时就会取消自己的
+令牌，若子代理仍绑在那个令牌上，它会随调用一起停下。此后由 tracker 持有该子代理——
+停止根会话会连带取消它登记的子代理；而与持久化意图竞态的取消会在登记之后立刻被观察到，
+所以在登记前就被取消的子代理同样会停下。前台子代理仍然挂在工具调用上
+（`src/agents/subagent_tool/spawn.rs`、`src/gateway/execution_engine/engine.rs`）。
+
 ## Busy-Input 策略（运行中消息）
 
 当消息落到一个 `AgentHarness::run` 已在跑的 session 上时，gateway 的 busy

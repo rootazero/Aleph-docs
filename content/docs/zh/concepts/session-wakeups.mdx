@@ -103,6 +103,18 @@ SQLite 行保存实例、到期时间、待唤醒与关联 ID。
 任务通知在记录唤醒前会重新校验捕获的事件源租约。
 若 Gateway 观察到租约已被撤销，订阅会以 `source_withdrawn` 持久结算，并在重启后保持关闭。
 
+## 运行时扫描
+
+运行时 tick 不会读取全部唤醒行。只有仍然可能产生影响的行才会被扫描：状态不是 `stopped`，
+或者仍带着 wakeup、workflow watch、process watch 或 batch watch。
+已经停止且无事可结算的行会被跳过，于是 tick 的开销与在跑的唤醒数量成正比，而不是与历史上
+创建过的唤醒总数成正比。
+这个过滤条件同时是 SQLite 的部分索引（`session_loops_runtime`），所以扫描读的是索引而不是整张表。
+
+有两类行即使看起来已经结束也会被保留：存储的 JSON 解析不了的行仍对既有的解码器可见；
+带着任何 watch 的行即使该 watch 已经完成也会保留，因为运行时可能仍需要它结算已经启动的工作
+（`src/looping/store.rs`）。
+
 ## Gateway 接口
 
 - **RPC** —— `loop.wakeup.manage` 携带一个 `LoopOperation`，返回 `LoopOperationResult`
