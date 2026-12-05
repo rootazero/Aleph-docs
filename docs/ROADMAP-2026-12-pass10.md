@@ -94,8 +94,35 @@ S1 必须先落地：没有片段校验，后面每一轮的内容改动都可�
 
 ## 七、完成状态
 
-（收尾时填写）
+| 阶段 | 提交 | 状态 |
+|---|---|---|
+| S0 | `53c4a4a` | 完成：基线核对（`merge-base --is-ancestor` + reflog）并落盘本路线图 |
+| S1 | `dd6bfdb` | 完成：`scripts/slug_ids.mjs` + G3 片段校验；十个 `](#)` 空链接改为真实目标 |
+| S2 | `98c580f` | 完成：会话呈现三节改写（分组 / 折行 / 自适应 diff）；Panel 宿主页补桌面工作台、隐藏标题栏与 `aleph.windowTop` |
+| S3 | `b668162`、`1e3f09f`、`ef47d15` | 完成：插件 RPC 真值、原生插件宿主、清单适配器注册表、原生宿主审批 |
+| S4 | `91cbd35` | 完成：Windows 角色查询与观测证据、MCP 目录读取路径、安装候选发布前校验 |
+| S5 | `86ef731` | 完成：渠道适配器与 Protocol v1 客户端分离，新增客户端界面总表 |
+| S6 | `031644f` 与本提交 | 完成：更新日志 2026-12-05 条目、终验报告、九道门 + 构建门全绿 |
+
+与上一轮不同，本轮每个阶段提交后都单独跑过九道门，因此各提交自身是门禁全绿的（只有构建门留到最后统一跑）。
 
 ## 八、遗留状态与下一轮的入口
 
-（收尾时填写）
+### 遗留状态
+
+| 项 | 状态 |
+|---|---|
+| `scripts/baseline.json` | 十二段全 0，本轮没有抬高任何基线 |
+| 门禁变化 | 门数仍是九道。新增 `scripts/slug_ids.mjs`；`scripts/freshness_audit.py` 增加片段校验；`scripts/method_audit.py` 与 `scripts/gate_exempt.py` 加固 |
+| 页面数 | zh 171 / en 171，与上一轮相同 |
+| 规划中小节 | 12 个（zh 6 / en 6），与上一轮相同 |
+| scout 子代理 | 两个因上游 Token Plan 限流（HTTP 429）失败，Windows 遍历与审批 / MCP 目录的查证由主 agent 直接完成，没有留下覆盖缺口 |
+| 与路线图的偏差 | S4 原计划改 `tools/builtin.mdx`，实际写进 `architecture/desktop-bridge.mdx`——工具表已列出 `desktop_ax_query_by_role`，批量回执的 `not_started` 与 `delivered_count` 在前一轮已写全 |
+| 上游残留 | `interfaces/panel/src/lib.rs` 的 `renderer()` 仍返回遗留的 `"dom"`（pass6 已记）；站点没有断言依赖未合入的上游工作 |
+
+### 下一轮的入口
+
+1. **先核对基线再写路线图**：`git merge-base --is-ancestor <上一轮基线> HEAD` 加 reflog 时间戳。本轮开工时上游已经快进了 39 个提交，快进发生在上一轮干活的中途。
+2. **片段校验已进 G3，剩下的是把 slug 复刻的范围与站点构建保持一致**：站点若改了 `source.config.ts` 的 remark 插件或换掉 fumadocs 版本，`scripts/slug_ids.mjs` 要跟着改；改完用 `.next/server/app/**/*.html` 里的标题 id 做一次全量对照。
+3. **插件方向仍值得再复核**：`capabilities/plugin-package.mdx` 的八适配器表与原生宿主小节是本轮新写的，上游接下来若继续推进插件摄取（`88dc5cf7d` 的分阶段摄取设计、`3007ac2c3` 之后的设计文档都还没合入实现），这张表会很快过期。
+4. **不要把上游测量写成保证**：本轮刻意只写了机制与常量，没有把 Zahir MCP 目录的测量数字搬上站点，后续保持这个口径。
