@@ -414,6 +414,25 @@ pub struct BackendLease {
 
 能力流本身没有变：落后的订阅方仍然从新快照重同步，并收到 `CapabilityChange::Invalidated`。完整的恢复路径见[会话恢复](../concepts/session-recovery)。
 
+### 出站 MCP 资源以能力描述符发布
+
+每条出站 MCP 连接都会发布工具、资源、资源模板、prompts 与指令的完整目录修订。工具进入既有
+的工具注册表；资源、模板与 prompts 在能力视图里以 Resource 的形态出现。
+
+读路径是一份目录，而不是第二套注册表：
+
+- 提交时，Resource、模板与 prompt 描述符按完整 Capability ID 与 `OwnershipTree` 返回的
+  注册令牌配对（`src/mcp/manager/provider_resources.rs`）。
+- `describe` 按发布顺序列出当前可见条目；`resolve` 在可见的活跃连接之间按完整 ID 查找
+  （`src/mcp/manager/provider_catalog.rs`）。
+- `validate_lease` 定位发放该 lease 的 `ConnectionKey`，复验实时所有权，并比较完整 lease。
+- 收到更新公告后，旧修订立即退出读取视图，直到新修订成功提交；连接退役时精确撤回属于
+  它自己的令牌。
+
+连接定义拥有活性与 `PluginAccess`，因此目录更新、断连或代退役都会撤回对应的旧绑定。
+facade 在列举与解析时套用请求可见性（`src/capability/zahir_facade.rs` 中的
+`resources_in_scope` 与 `mcp_resource_visible`）。
+
 ## 进程级能力句柄
 
 裸 `OnceLock<Arc<T>>` 加安装函数与 getter 时，如果 getter 回退到默认值，读取方无法区分「启动时没安装」与「安装的就是这个值」。`CapabilitySlot::install` 将写值和记录安装结果封装为一步（`MetaGuard` 模式：先写值再盖戳）。条件安装的 `else` 分支可调用 `CapabilitySlot::decline`，应传入缺失的输入，而不是症状，因为 `because` 会原样显示给运维（`src/capability/mod.rs`）。

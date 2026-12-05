@@ -48,6 +48,20 @@ same traversal depth, the same node budget and the same document order. It filte
 cached roles before it fetches the matching nodes' attributes, and the result still
 reports `node_count` and `truncated` for the traversal itself.
 
+On Windows the UIA role query walks a bounded tree first and then collects the
+matches, so it shares the same role mapping as `query_tree` and `desktop_som`
+(`control_type_to_ax_role` in `desktop/windows/src/ax.rs`). The depth guard for
+the query is `ROLE_SCAN_DEPTH = 12`, because the method carries no explicit
+`max_depth`. The flat result keeps the tree's order, `node_count` and
+`truncated` flag: a navigation failure or an unreadable selector field sets
+`tree.truncated`, and a focus inside the window whose selector fields cannot be
+read stays unknown instead of being reported as absent. Core reads those three
+signals when it evaluates a paired `verify` predicate. Exact-window
+verification keeps the last node the budget admitted, and at the depth limit
+each boundary node gets a single first-child probe, so a successfully read leaf
+still establishes that its subtree is complete. A name that is read as an empty
+string is still evidence.
+
 ## Two implementation paths
 
 ### In-process Rust implementations

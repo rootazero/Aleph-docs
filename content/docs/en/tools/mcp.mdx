@@ -302,6 +302,28 @@ pub enum McpManagerEvent {
 A `Lagged` reconnect triggers a **full resync** (`resync_all`) — the bridge
 never tries to guess at missed transitions from memory.
 
+## The catalog read path
+
+A connection that is up publishes one catalog revision holding its tools,
+resources, resource templates and prompts. The manager keeps the revision in a
+`BindingCatalog` (`src/mcp/manager/provider_catalog.rs`) that is fenced by the
+connection key:
+
+- `announce` marks a newer revision as pending. The old revision leaves the
+  read view immediately and stays out until the new one commits, so a reader
+  never sees a half-updated catalog.
+- `commit` publishes the ordered descriptors, the full-ID index and the exact
+  registration tokens of that revision.
+- `snapshot` returns the currently published revision; `ready` waits for one.
+- `resources` lists the visible entries and `resource` resolves one full ID.
+- `retire` withdraws the revision and revokes exactly its own tokens, so a
+  replacement connection with the same name cannot inherit the old bindings.
+
+The model-facing tools are a different surface. `mcp_list_resources`,
+`mcp_list_resource_templates`, `mcp_list_prompts` and `mcp_read_resource` let
+the model discover the entries and then read one by the exact opaque ID it was
+given; they never rebuild an ID from parts.
+
 ## Health monitoring
 
 McpManager implements a circuit-breaker pattern:

@@ -173,19 +173,34 @@ Watcher 监听清单与组件变更。`reload` 在 load guard 下串行化，并
 
 ## 网关与 CLI 命名空间
 
-规范的 Claude Code 兼容网关命名空间是单数形式：
+客户端真正调用的是复数命名空间：
 
 | 方法族 | 用途 |
 |---|---|
-| `plugin.list` | 列出插件 |
-| `plugin.install` | 统一安装来源分类 |
-| `plugin.update` | 原子升级并比对版本 |
-| `plugin.enable` / `plugin.disable` | 启用或禁用插件 |
-| `plugin.reload` | 重新加载插件 |
-| `plugin.uninstall` | 卸载插件 |
+| `plugins.list` | 列出插件 |
+| `plugins.install` | 从 git URL 或本地路径安装 |
+| `plugins.installFromZip` | 从本地归档或 GitHub release 资产安装 |
+| `plugins.uninstall` | 卸载插件 |
+| `plugins.enable` / `plugins.disable` | 启用或禁用插件 |
+| `plugins.callTool` | 调用某个插件的某个工具 |
+| `plugins.callAgent` | 运行一个已审批的原生 agent |
+| `plugin.install` / `plugin.update` / `plugin.uninstall` / `plugin.reload` | 单数命名空间，只保留安装、升级、卸载与重载 |
 | `plugin.marketplace.*` | 维护插件市场后端 |
 
-复数 `plugins.*` 方法保留为兼容别名。市场安装会先暂存一份、校验可选的 SHA-256，然后原子重命名；插件的持久数据目录位于安装树之外。
+`plugin.install` 在服务端对来源做分类：不带 `/`、`.`、`:` 的裸标识符走市场查找，带路径、
+主机或协议分隔符的走直接 git 源（`src/gateway/handlers/plugins/handlers/install.rs` 中的
+`classify_plugin_source`）。scope 随请求一起穿过两条路由，因此指定项目 scope 的安装无论
+走哪条路由都留在那个 scope 里。
+
+本地归档与 `github:` 源留在客户端：它们需要本地文件与 GitHub I/O，因此 CLI 读取归档，
+连同 scope 一起发给 `plugins.installFromZip`。
+
+每个候选在发布之前都要过校验。安装器重新解析清单、对它执行校验，有错误的候选不会被
+发布；通过校验的候选，其诊断信息作为警告保留（`src/extension/validation.rs` 中的
+`validate_install_candidate`）。
+
+市场安装会先暂存一份、校验可选的 SHA-256，然后原子重命名；插件的持久数据目录位于安装树
+之外。
 
 ## 代码位置
 

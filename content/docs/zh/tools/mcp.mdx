@@ -281,6 +281,22 @@ pub enum McpManagerEvent {
 `Lagged` 关闭重连会触发**全量重同步**（`resync_all`），bridge 不会
 靠记忆去猜测漏掉的状态转换。
 
+## 目录读取路径
+
+一条连通的连接会发布一份目录修订，内含它的工具、资源、资源模板与 prompts。manager 把
+这份修订放在由连接键加护栏的 `BindingCatalog` 中（`src/mcp/manager/provider_catalog.rs`）：
+
+- `announce` 标记更新修订待定。旧修订立即退出读取视图，并一直退出到新修订提交为止，
+  读取方因此不会看到半更新的目录。
+- `commit` 发布该修订的有序描述符、完整 ID 索引与精确注册令牌。
+- `snapshot` 返回当前已发布的修订；`ready` 等待一份修订到位。
+- `resources` 列出可见条目，`resource` 按完整 ID 解析一条。
+- `retire` 撤回该修订，并精确撤回属于它自己的令牌，因此同名的替换连接无法继承旧绑定。
+
+面向模型的工具是另一个面。`mcp_list_resources`、`mcp_list_resource_templates`、
+`mcp_list_prompts` 与 `mcp_read_resource` 让模型先发现条目，再按拿到的那个不透明 ID 精确
+读取；它们从不把 ID 拆开重建。
+
 ## 健康监控
 
 McpManager 实现熔断器模式：

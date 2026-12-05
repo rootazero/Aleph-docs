@@ -414,6 +414,19 @@ The replay path is narrow on purpose:
 
 The capability stream itself is unchanged: a subscriber that lagged still resyncs from a fresh snapshot and receives `CapabilityChange::Invalidated`. The full recovery path is described in [Session recovery](../concepts/session-recovery).
 
+### Outbound MCP resources are published as capability descriptors
+
+Every outbound MCP connection publishes complete catalog revisions for tools, resources, resource templates, prompts and instructions. Tools join the existing tool registry. Resources, templates and prompts appear in the capability view as Resources.
+
+The read path is a catalog, not a second registry:
+
+- At commit time the Resource, template and prompt descriptors are paired by full capability ID with the registration tokens the `OwnershipTree` returned (`src/mcp/manager/provider_resources.rs`).
+- `describe` lists the currently visible entries in publication order; `resolve` looks the full ID up across the visible live connections (`src/mcp/manager/provider_catalog.rs`).
+- `validate_lease` locates the issuing `ConnectionKey`, rechecks live ownership and compares the full lease.
+- An update announcement withdraws the old revision from the read view until the new revision commits, and the retirement of a connection revokes exactly its own tokens.
+
+Connection definitions own liveness and `PluginAccess`, so a catalog update, a disconnect or a generation retirement revokes the corresponding old bindings. The facade applies request visibility when it lists and resolves (`resources_in_scope` and `mcp_resource_visible` in `src/capability/zahir_facade.rs`).
+
 ## Process-wide capability handles
 
 With a bare `OnceLock<Arc<T>>`, an install function, and a getter that falls back to a default, readers cannot tell “startup never installed it” from “startup installed this very value.” `CapabilitySlot::install` encapsulates writing the value and recording the outcome in one operation, writing first and then stamping the outcome in the `MetaGuard` pattern. The `else` branch of a conditional installation can call `CapabilitySlot::decline`. Name the missing input rather than the symptom: operators see `because` verbatim (`src/capability/mod.rs`).

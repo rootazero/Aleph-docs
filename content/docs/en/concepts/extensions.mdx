@@ -173,19 +173,40 @@ Failures the preflight cannot cover still exist: link/instantiate errors, MCP se
 
 ## Gateway and CLI surfaces
 
-The canonical Claude Code-compatible gateway namespace is singular:
+The namespace every client actually calls is the plural one:
 
 | Method family | Purpose |
 |---|---|
-| `plugin.list` | List plugins |
-| `plugin.install` | Unified installation source classification |
-| `plugin.update` | Atomic update with version comparison |
-| `plugin.enable` / `plugin.disable` | Toggle a plugin |
-| `plugin.reload` | Reload a plugin |
-| `plugin.uninstall` | Remove a plugin |
+| `plugins.list` | List plugins |
+| `plugins.install` | Install from a git URL or a local path |
+| `plugins.installFromZip` | Install from a local archive or a GitHub release asset |
+| `plugins.uninstall` | Remove a plugin |
+| `plugins.enable` / `plugins.disable` | Toggle a plugin |
+| `plugins.callTool` | Call one tool of one plugin |
+| `plugins.callAgent` | Run one approved native agent |
+| `plugin.install` / `plugin.update` / `plugin.uninstall` / `plugin.reload` | The singular family, kept for install, update, uninstall and reload |
 | `plugin.marketplace.*` | Manage the plugin marketplace backend |
 
-The plural `plugins.*` methods remain compatibility aliases. Marketplace installation stages a copy, verifies an optional SHA-256, and performs an atomic rename; the persistent plugin data directory is outside the install tree.
+`plugin.install` classifies the source on the server: a bare identifier that
+carries no `/`, `.` or `:` is a marketplace lookup, and anything with a path,
+host or scheme separator is a direct git source (`classify_plugin_source` in
+`src/gateway/handlers/plugins/handlers/install.rs`). The scope travels with
+the request across both routes, so an install that targets a project scope
+stays in that scope whichever route the source took.
+
+Local archives and `github:` sources stay on the client: they need local file
+and GitHub I/O, so the CLI reads the archive and sends it to
+`plugins.installFromZip` with the scope attached.
+
+Every candidate is validated before it is published. The installer parses the
+manifest fresh, runs the validation over it, and refuses to publish a
+candidate that has errors; the diagnostics of a candidate that passes are kept
+as warnings (`validate_install_candidate` in
+`src/extension/validation.rs`).
+
+Marketplace installation stages a copy, verifies an optional SHA-256, and
+performs an atomic rename; the persistent plugin data directory is outside the
+install tree.
 
 ## Code locations
 
