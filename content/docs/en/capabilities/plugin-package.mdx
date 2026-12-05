@@ -7,21 +7,30 @@ This page describes how a plugin directory declares metadata and resources, how 
 
 ## Plugin directories and loading boundaries
 
-Aleph loads plugins by directory. A manifest describes the plugin and its components; resources such as its entry file live inside that directory. A manifest is not always required: the adapter registry has a lowest-priority fallback for known skill, command, agent, hook, or MCP configuration layouts. This differs from the directory metadata reader, which only reads its three candidates. Auto-discovery is a real path, not permission to load any empty directory (`src/extension/manifest/adapter.rs`, `src/extension/manifest/adapters/auto_discover.rs`, `src/extension/manifest/mod.rs`).
+Aleph loads plugins by directory. A manifest describes the plugin and its components; resources such as its entry file live inside that directory. A manifest is not always required: the same adapter registry that reads manifests has a lowest-priority fallback for known skill, command, agent, hook, or MCP configuration layouts. Auto-discovery is a real path, not permission to load any empty directory (`src/extension/manifest/adapter.rs`, `src/extension/manifest/adapters/auto_discover.rs`, `src/extension/manifest/mod.rs`).
 
 Parsing, registration, and execution are separate steps. A manifest adapter produces the parsed output, `PluginRegistry` stores plugin registrations, and `WasmRuntime` provides WASM execution. A successful parse does not admit the plugin for loading (`src/extension/manifest/adapter.rs`, `src/extension/lifecycle.rs`, `src/extension/registry/mod.rs`, `src/extension/runtime/mod.rs`). See [Extensions](../concepts/extensions) for installation locations, lifecycle, and usage, and [Plugin Methods](../gateway/methods/plugins) for the RPC surface.
 
 ## Current manifest formats
 
-Prefer `.claude-plugin/plugin.toml` for new packages. The directory metadata reader looks for the following candidates in order. A parse error in a selected file does not fall through to the next candidate (`src/extension/manifest/mod.rs`).
+Prefer `.claude-plugin/plugin.toml` for new packages. One priority-ordered adapter list selects the format: `AdapterRegistry` tries its adapters from the highest priority down, and the first one whose `detect` matches parses the whole directory. A parse error in the selected adapter stops selection instead of falling through to the next one, so a malformed higher-priority manifest is an error rather than a silent downgrade (`src/extension/manifest/adapter.rs`).
 
-| Candidate | Purpose and source |
-|---|---|
-| `.claude-plugin/plugin.toml` | Preferred Claude Code-style TOML (`src/extension/manifest/cc_plugin_toml.rs`). |
-| `.claude-plugin/plugin.json` | Read-only compatibility with Claude Code manifests (`src/extension/manifest/cc_plugin_json.rs`). |
-| `aleph.plugin.toml` | Deprecated Aleph-native TOML; logs a migration warning. `parse_aleph_plugin_toml` and `parse_aleph_plugin_toml_sync` read the file and pass it to `parse_aleph_plugin_toml_content` (`src/extension/manifest/mod.rs`, `src/extension/manifest/toml_types.rs`). |
+| Format | Detects | Priority | Source |
+|---|---|---|---|
+| Claude Code TOML | `.claude-plugin/plugin.toml` | 100 | `src/extension/manifest/cc_plugin_toml.rs` |
+| Claude Code JSON | `.claude-plugin/plugin.json` | 90 | `src/extension/manifest/cc_plugin_json.rs` |
+| Aleph native TOML | `aleph.plugin.toml` | 85 | `src/extension/manifest/adapters/aleph_toml.rs` |
+| Codex CLI | `.codex-plugin/plugin.json` | 80 | `src/extension/manifest/adapters/codex.rs` |
+| Cursor IDE | `.cursor-plugin/plugin.json`, `.cursorrules`, or a `.cursor/rules` directory | 70 | `src/extension/manifest/adapters/cursor.rs` |
+| DeepSeek Harness | `package.json` with a `dsh.bundle.patch` pointer | 61 | `src/extension/manifest/adapters/dsh.rs` |
+| Pi | a `prompts/` directory, or `package.json` with a `pi` key | 60 | `src/extension/manifest/adapters/pi.rs` |
+| Auto-discover | `skills/`, `commands/`, `agents/`, or `hooks/` directories, or a `hooks.json` or `.mcp.json` sidecar | -100 | `src/extension/manifest/adapters/auto_discover.rs` |
 
-`ALEPH_PLUGIN_MANIFEST` is still defined as `aleph.plugin.json`, but that file is not a candidate in the current directory metadata reader. The native TOML filename uses dots: `aleph.plugin.toml`. Do not infer the on-disk spelling from the underscores in the Rust function names (`src/extension/manifest/mod.rs`, `src/extension/manifest/toml_types.rs`).
+`aleph.plugin.toml` is the deprecated Aleph-native format and logs a migration warning. `parse_aleph_plugin_toml` and `parse_aleph_plugin_toml_sync` read the file and pass it to `parse_aleph_plugin_toml_content` (`src/extension/manifest/toml_types.rs`).
+
+`ALEPH_PLUGIN_MANIFEST` is still defined as `aleph.plugin.json`, but no adapter parses it. It only counts as a candidate marker: the discovery scanner's cheap prefilter `has_candidate_marker` accepts it so the directory is looked at, while the Aleph native TOML adapter's `detect` still requires `aleph.plugin.toml` (`src/extension/manifest/mod.rs`, `src/extension/manifest/adapter.rs`, `src/discovery/scanner.rs`). The native TOML filename uses dots: `aleph.plugin.toml`. Do not infer the on-disk spelling from the underscores in the Rust function names (`src/extension/manifest/toml_types.rs`).
+
+Selection and caching are separate concerns. `ManifestCache` keeps up to `MAX_ENTRIES` normalized packages, keyed by directory, and reuses one while the filesystem inputs recorded for it still match: `parse_declarations` returns the cached package, while `parse_dir_fresh` re-reads the directory for installation and reload preflight. A stamp compares size, modification time, inode change time, device, and inode, so a write that restores the original modification time still invalidates the entry (`src/extension/manifest/manifest_cache.rs`, `src/extension/manifest/inputs.rs`).
 
 The table lists fields on the parsed `PluginManifest`, not keys to copy into a manifest file. A Rust field does not necessarily have a file key of the same name or imply that the corresponding feature gets registered (`src/extension/manifest/types.rs`, `src/extension/manifest/declared_sections.rs`).
 
@@ -57,13 +66,15 @@ See `src/extension/manifest/types.rs` and `shared/protocol/src/panel.rs` for fie
 
 With `enforce` set to `false`, `OwnerTrustPolicy` allows every origin, but does not bypass the activation gate. `PLUGINS_CONFIG_FILE` names `plugins.toml`; this file in the data directory stores durable `PluginEntryConfig` preferences. `PluginsConfig::activation` makes an origin-aware decision: a `ClaudeCache` plugin without an explicit preference stays off. Mount admission checks owner trust first, then this preference. A trust refusal records `Blocked`; an explicit disable or missing opt-in records `Disabled`, rather than silently registering capabilities (`src/extension/plugin_trust.rs`, `src/extension/types/plugins.rs`, `src/extension/plugin_state.rs`, `src/extension/lifecycle.rs`).
 
-## Importing Claude Code, Pi, and DeepSeek Harness packages
+## Importing Claude Code, Codex, Cursor, Pi, and DeepSeek Harness packages
 
 The format adapters in `src/extension/manifest/adapters/` normalize supported package resources for the same plugin manager. Imported contributions use the [same scope, admission, and registration rules](../concepts/extensions#discovery-and-precedence) as native plugins.
 
 | Source | Resources Aleph imports |
 |---|---|
 | Claude Code | Supported skills, commands, agents, hooks, and MCP configuration from `.claude-plugin/plugin.toml` or `.claude-plugin/plugin.json`. The TOML `[aleph]` table or JSON `aleph` object can add Aleph declarations. Claude Code cache installs retain their operator enablement gate. |
+| Codex CLI | Skills, hooks, and MCP configuration from the paths named by `.codex-plugin/plugin.json`, plus an `instructions` field imported as a skill. Without those fields it scans `skills/`, `hooks/hooks.json`, and `.mcp.json`. The declared name is sanitized into a plugin ID. |
+| Cursor IDE | Skills, commands, agents, hooks, and MCP configuration from the paths named by `.cursor-plugin/plugin.json`, plus a `rules` path. Without those fields it scans `skills/`, `.cursor/commands/`, `.cursor/agents/`, `.cursor/hooks.json`, and `.mcp.json`. A `.cursorrules` file and a `.cursor/rules` directory are imported as skills, and both are skipped when they point outside the plugin root. A malformed manifest falls back to the directory name for the plugin ID. |
 | Pi | Markdown skills and prompts from `package.json` entries `pi.skills`, `pi.prompts`, and conventional directories. Selection honors resource paths, globs, exclusions, and explicit empty lists. |
 | DeepSeek Harness | Conventional `skills/` and supported literal stdio or Streamable HTTP MCP declarations in the package-local YAML patch referenced by `dsh.bundle.patch` in `package.json`. |
 
@@ -91,6 +102,13 @@ Verification runs through `bash qa/plugins/run.sh native-approval`, which needs 
 ## Distributions, marketplaces, and observability
 
 The current marketplace supports GitHub and local sources and uses the marketplace installer for installation (`src/extension/marketplace/mod.rs`, `src/extension/marketplace/github_source.rs`, `src/extension/marketplace/local_source.rs`, `src/extension/marketplace/installer.rs`). See [Extensions](../concepts/extensions) and [Plugin Methods](../gateway/methods/plugins) for marketplace usage and management.
+
+An installed candidate is validated before it is published into the install
+tree: the installer parses the manifest fresh, validates it, and refuses to
+publish a candidate that has errors. The directory name is derived from the
+source and has to be a single normal path segment, and a destination that
+already exists is refused rather than overwritten
+(`src/extension/marketplace/installer.rs`, `src/extension/validation.rs`).
 
 > **状态：规划中** — `docs/research/aleph_modularization_plan.md` §9 proposes assembly mechanisms for default and custom distributions; §11 proposes unified diagnostics for slot providers, fallback reasons, and grant status. A successful marketplace installation does not show that those diagnostics are available.
 

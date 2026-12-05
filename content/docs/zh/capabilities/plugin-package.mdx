@@ -7,21 +7,30 @@ description: "查阅插件目录的清单格式、归一化字段与加载边界
 
 ## 插件目录与加载边界
 
-插件以目录为加载单位：清单描述插件及其组件，入口文件等资源位于插件目录内。目录不一定有清单：适配器注册表的最低优先级回退会识别技能、命令、代理、hook 或 MCP 配置等已知目录结构；这不同于只读取三个候选文件的目录元数据读取器。自动发现是真实路径，但不意味着任意空目录都能加载（`src/extension/manifest/adapter.rs`、`src/extension/manifest/adapters/auto_discover.rs`、`src/extension/manifest/mod.rs`）。
+插件以目录为加载单位：清单描述插件及其组件，入口文件等资源位于插件目录内。目录不一定有清单：读取清单的同一个适配器注册表带有最低优先级回退，会识别技能、命令、代理、hook 或 MCP 配置等已知目录结构。自动发现是真实路径，但不意味着任意空目录都能加载（`src/extension/manifest/adapter.rs`、`src/extension/manifest/adapters/auto_discover.rs`、`src/extension/manifest/mod.rs`）。
 
 清单解析、注册和执行是不同环节：清单适配器提供解析结果，`PluginRegistry` 保存插件注册项，而 WASM 执行由 `WasmRuntime` 提供。解析成功不等于插件已获准加载（`src/extension/manifest/adapter.rs`、`src/extension/lifecycle.rs`、`src/extension/registry/mod.rs`、`src/extension/runtime/mod.rs`）。安装位置、生命周期与使用方法见[扩展](../concepts/extensions)；插件 RPC 入口见[插件方法](../gateway/methods/plugins)。
 
 ## 现行清单格式
 
-新包优先使用 `.claude-plugin/plugin.toml`。目录元数据读取器按下列顺序查找；已选中的文件解析出错时，不会跳到下一个候选（`src/extension/manifest/mod.rs`）。
+新包优先使用 `.claude-plugin/plugin.toml`。格式由一份按优先级排序的适配器列表选定：`AdapterRegistry` 从最高优先级往下试，第一个 `detect` 命中的适配器解析整个目录。选中的适配器解析出错时会终止选择，而不会跳到下一个，所以高优先级清单写坏了是错误，而不是静默降级（`src/extension/manifest/adapter.rs`）。
 
-| 候选 | 用途与源码 |
-|---|---|
-| `.claude-plugin/plugin.toml` | 首选的 Claude Code 风格 TOML（`src/extension/manifest/cc_plugin_toml.rs`）。 |
-| `.claude-plugin/plugin.json` | 只读兼容 Claude Code 清单（`src/extension/manifest/cc_plugin_json.rs`）。 |
-| `aleph.plugin.toml` | 已弃用的 Aleph 原生 TOML，会产生迁移警告。`parse_aleph_plugin_toml` 和 `parse_aleph_plugin_toml_sync` 读取文件，再交给 `parse_aleph_plugin_toml_content`（`src/extension/manifest/mod.rs`、`src/extension/manifest/toml_types.rs`）。 |
+| 格式 | 命中条件 | 优先级 | 源码 |
+|---|---|---|---|
+| Claude Code TOML | `.claude-plugin/plugin.toml` | 100 | `src/extension/manifest/cc_plugin_toml.rs` |
+| Claude Code JSON | `.claude-plugin/plugin.json` | 90 | `src/extension/manifest/cc_plugin_json.rs` |
+| Aleph 原生 TOML | `aleph.plugin.toml` | 85 | `src/extension/manifest/adapters/aleph_toml.rs` |
+| Codex CLI | `.codex-plugin/plugin.json` | 80 | `src/extension/manifest/adapters/codex.rs` |
+| Cursor IDE | `.cursor-plugin/plugin.json`、`.cursorrules` 或 `.cursor/rules` 目录 | 70 | `src/extension/manifest/adapters/cursor.rs` |
+| DeepSeek Harness | 带 `dsh.bundle.patch` 指针的 `package.json` | 61 | `src/extension/manifest/adapters/dsh.rs` |
+| Pi | `prompts/` 目录，或带 `pi` 键的 `package.json` | 60 | `src/extension/manifest/adapters/pi.rs` |
+| 自动发现 | `skills/`、`commands/`、`agents/`、`hooks/` 目录，或 `hooks.json`、`.mcp.json` 伴生文件 | -100 | `src/extension/manifest/adapters/auto_discover.rs` |
 
-`ALEPH_PLUGIN_MANIFEST` 仍定义为 `aleph.plugin.json`，但它不在当前目录元数据读取器的候选列表里。现行原生 TOML 的文件名用点号：`aleph.plugin.toml`，不应从 Rust 解析函数的下划线推断磁盘文件名（`src/extension/manifest/mod.rs`、`src/extension/manifest/toml_types.rs`）。
+`aleph.plugin.toml` 是已弃用的 Aleph 原生格式，会产生迁移警告。`parse_aleph_plugin_toml` 和 `parse_aleph_plugin_toml_sync` 读取文件，再交给 `parse_aleph_plugin_toml_content`（`src/extension/manifest/toml_types.rs`）。
+
+`ALEPH_PLUGIN_MANIFEST` 仍定义为 `aleph.plugin.json`，但没有任何适配器解析它。它只算候选标记：发现扫描器的廉价预筛 `has_candidate_marker` 接受它，从而让目录被看到；而 Aleph 原生 TOML 适配器的 `detect` 仍然要求 `aleph.plugin.toml`（`src/extension/manifest/mod.rs`、`src/extension/manifest/adapter.rs`、`src/discovery/scanner.rs`）。现行原生 TOML 的文件名用点号：`aleph.plugin.toml`，不应从 Rust 解析函数的下划线推断磁盘文件名（`src/extension/manifest/toml_types.rs`）。
+
+格式选择与缓存是两件事。`ManifestCache` 以目录为键最多保留 `MAX_ENTRIES` 个归一化包，只要为它记录的文件系统输入仍然一致就复用：`parse_declarations` 返回缓存的包，而 `parse_dir_fresh` 会为安装和重载预检重新读取目录。戳记比较大小、修改时间、inode 变更时间、设备号和 inode，因此把修改时间改回原值的写入仍然会使缓存失效（`src/extension/manifest/manifest_cache.rs`、`src/extension/manifest/inputs.rs`）。
 
 下表是解析后的 `PluginManifest` 字段，不是可直接照抄的清单键。储存在 Rust 结构里的字段不一定有同名的文件键，也不代表相应功能会被注册（`src/extension/manifest/types.rs`、`src/extension/manifest/declared_sections.rs`）。
 
@@ -57,13 +66,15 @@ description: "查阅插件目录的清单格式、归一化字段与加载边界
 
 `OwnerTrustPolicy` 在 `enforce` 为 `false` 时全放行，但不绕过第二道启用闸。`PLUGINS_CONFIG_FILE` 定义文件名 `plugins.toml`；数据目录中的该文件保存 `PluginEntryConfig` 的持久偏好，`PluginsConfig::activation` 按来源判定是否启用，无显式偏好的 `ClaudeCache` 插件保持关闭。挂载先检查 owner trust，再检查此偏好：信任拒绝写入 `Blocked`，显式禁用或未启用写入 `Disabled`，不会静默注册能力（`src/extension/plugin_trust.rs`、`src/extension/types/plugins.rs`、`src/extension/plugin_state.rs`、`src/extension/lifecycle.rs`）。
 
-## 导入 Claude Code、Pi 和 DeepSeek Harness 插件包
+## 导入 Claude Code、Codex、Cursor、Pi 和 DeepSeek Harness 插件包
 
 `src/extension/manifest/adapters/` 下的适配器把支持的包资源归一化后交给同一个插件管理器。导入的贡献与原生插件共用[作用域、准入与注册规则](../concepts/extensions#发现与优先级)。
 
 | 来源 | Aleph 导入的资源 |
 |---|---|
 | Claude Code | `.claude-plugin/plugin.toml` 或 `.claude-plugin/plugin.json` 中支持的 skills、commands、agents、hooks 和 MCP 配置。TOML 的 `[aleph]` 表或 JSON 的 `aleph` 对象可补充 Aleph 声明。来自 Claude Code 缓存的安装仍需操作员启用。 |
+| Codex CLI | `.codex-plugin/plugin.json` 中各路径所指的 skills、hooks 和 MCP 配置，以及作为技能导入的 `instructions` 字段。缺少这些字段时扫描 `skills/`、`hooks/hooks.json` 和 `.mcp.json`。声明的名称会被清洗成插件 ID。 |
+| Cursor IDE | `.cursor-plugin/plugin.json` 中各路径所指的 skills、commands、agents、hooks 和 MCP 配置，以及 `rules` 路径。缺少这些字段时扫描 `skills/`、`.cursor/commands/`、`.cursor/agents/`、`.cursor/hooks.json` 和 `.mcp.json`。`.cursorrules` 文件与 `.cursor/rules` 目录作为技能导入，两者指向插件根目录之外时会被跳过。清单写坏时，插件 ID 回退为目录名。 |
 | Pi | `package.json` 中 `pi.skills`、`pi.prompts` 所选的 Markdown 资源及约定目录中的 skills 和 prompts。选择支持路径、glob、排除项及显式空列表。 |
 | DeepSeek Harness | 约定目录 `skills/`，以及 `package.json` 的 `dsh.bundle.patch` 所指包内 YAML 补丁中支持的字面量 stdio 或 Streamable HTTP MCP 声明。 |
 
@@ -91,6 +102,10 @@ description: "查阅插件目录的清单格式、归一化字段与加载边界
 ## 发行、市场与可观测性
 
 目前插件市场支持 GitHub 与本地来源，安装逻辑由市场安装器处理（`src/extension/marketplace/mod.rs`、`src/extension/marketplace/github_source.rs`、`src/extension/marketplace/local_source.rs`、`src/extension/marketplace/installer.rs`）。市场使用与管理见[扩展](../concepts/extensions)和[插件方法](../gateway/methods/plugins)。
+
+候选插件在发布进安装树之前要先过校验：安装器重新解析清单、对其执行校验，有错误的候选
+不会被发布。目录名由来源推导得出，必须是单个普通路径段；已存在的目标目录会被拒绝，
+而不是被覆盖（`src/extension/marketplace/installer.rs`、`src/extension/validation.rs`）。
 
 > **状态：规划中** — `docs/research/aleph_modularization_plan.md` §9 规划默认及自定义发行版的装配机制；§11 规划槽位提供者、回退原因与授权状态等统一诊断。不要把市场安装成功当作这些诊断功能的可用证明。
 
