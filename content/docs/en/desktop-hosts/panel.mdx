@@ -3,7 +3,7 @@ title: "Panel Host"
 description: "How the NSH desktop app embeds the Panel in a native surface, answers its host functions, and reaches the Gateway"
 ---
 
-The desktop app is the NSH shell, `aleph-nsh-shell` (`desktop/nsh-shell/`). It embeds the Panel in a native surface, answers the `aleph.*` host functions on its behalf, and carries the Panel's calls to the Gateway over Desktop IPC.
+The desktop app is the NSH shell, `aleph-nsh-shell` (`desktop/nsh-shell/`). It embeds the Panel in a native surface, implements its desktop `aleph.*` host functions, and reaches the Gateway through Desktop IPC or a Remote WebSocket connection.
 
 This page covers the host side. What the Panel itself is, and the Web host that implements the same contract, are described in [Panel](../interfaces/panel).
 
@@ -30,13 +30,11 @@ The shell hides the platform title bar and lets the Panel own that strip. `panel
 
 ## The desktop workbench
 
-On a native desktop the Panel is a workbench: one persistent column on the left, and a chat column that switches between a landing page and a transcript.
+A connected NSH window on macOS, Windows, or Linux uses the desktop workbench when its width class is regular. The same shell holds Chat, built-in modules, and Settings. It shows the navigation sidebar on other layouts, and reader mode hides the sidebar. Chat can also collapse the workbench sidebar (`interfaces/panel/shell/Shell.tsx`).
 
-The switch is gated, not cosmetic. `desktopWorkbench()` (`interfaces/panel/shell/Shell.tsx:561`) holds only when the platform is macOS, Windows or Linux, the window is not in its compact width class, and the connection is live. When it holds, the shell renders the workbench sidebar; when it does not, the shell renders the navigation sidebar instead.
+The 230-pixel workbench sidebar shows the agent picker, new-conversation button, and session list in Chat. It shows the settings sections when Settings is open, and module navigation on other surfaces (`interfaces/panel/shell/ChatSidebar.tsx`). Chat starts with a starter page before a conversation is selected. It can open the [conversation workspace](../interfaces/panel#chat-workspace) beside the transcript.
 
-The workbench sidebar is 230 pixels wide (`interfaces/panel/shell/ChatSidebar.tsx`). It carries the agent picker, the new-conversation button, the session list, the connection state, and the entries for teams, projects and the overview. The chat column opens on a landing page with four starters — search the web, draft something, explain code, recall context (`interfaces/panel/modules/chat/ChatHero.tsx`) — and becomes the transcript once a session is chosen.
-
-The composer follows the surface. On the desktop workbench its controls sit in one row under the input: the slash-command menu, attachments, voice, the project picker, the model picker, the session options, the reasoning level, and send or stop. The three session options — the session mode, the execution tier and the memory mode — are read from `config.get_tool_permissions` and written back with `sessions.patch`. The desktop toolbar in the chat header adds the Browser, the Canvas library and Alerts; on the web the model and reasoning pickers stay inline above the composer instead.
+The desktop composer places attachments, voice, the project and model pickers, session options, reasoning, and send or stop below the input. For an existing conversation, the options published by `config.get_tool_permissions` are saved with `sessions.patch`. The chat header takes the user to available workspace views and alerts. Web and compact layouts place controls according to the same shell's size and host state.
 
 ## Build features
 
@@ -50,7 +48,7 @@ With `tsx-panel` enabled, the build fails when the bundle or the capability mani
 
 ## Host functions
 
-The desktop host answers the host functions the Panel's manifest allows (`interfaces/panel/nsh.json`), plus the notifications the Panel expects. The Rust→TSX direction travels over NSH `HostCall` and `HostChannel`; the allowlist in the manifest is the security boundary.
+The Panel's manifest (`interfaces/panel/nsh.json`) allows calls to the host. Panel-to-host requests arrive as NSH `HostCall`s. The host also sends notifications over the NSH channel. The [Panel reference](../interfaces/panel#host-functions) lists the manifest entries.
 
 | Function | What the desktop host does |
 |---|---|
@@ -59,14 +57,16 @@ The desktop host answers the host functions the Panel's manifest allows (`interf
 | `aleph.connect` | Opens the connection, and reopens it after a drop. |
 | `aleph.connection` | Reads the current connection state. |
 | `aleph.voice.availability` | Describes the native mount — whether a microphone is reachable — not the permission state and not the speech-to-text setup. |
-| `aleph.windowTop` | Reports the width of the Panel's own sidebar strip, the current theme, and the colours the drag strip should use. The desktop host rejects a width that is not finite and not positive. |
+| `aleph.autostart.status`, `aleph.autostart.set` | Read and change this application's OS login item on supported hosts. |
+| `aleph.layout.read`, `aleph.layout.write` | Read and persist device-local tab layouts under the Panel app ID. |
+| `aleph.windowTop` | Sets the sidebar width, theme and drag-strip colours. The width must be finite and can be zero when the sidebar is hidden. |
 | `aleph.artifactSaveBinding` | The binding the Panel uses to save an artifact. |
 
 The host also pushes events to the Panel:
 
 | Event | What it carries |
 |---|---|
-| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`. On a Desktop IPC target it also carries `native_browser_workspace`; a Remote target always carries `token_authorization` and a `browser_origin`; a bundled Core carries `browser_origin` too. |
+| `aleph.connection` | Connection state and subject, pairing information, and any voice binding. The desktop host advertises `durable_layout_storage`. Desktop IPC also exposes `native_browser_workspace` and forwards the negotiated `workspace_tray` grant. Remote exposes token authorization. Remote and Bundled can report a `browser_origin`. |
 | `aleph.voice.visibility` | `{visible}`. |
 | `aleph.event` | A live Gateway event under a negotiated topic, or the host's own `connection.stale` when the client dropped frames — the Panel then refetches instead of trusting its own view. |
 
@@ -87,7 +87,7 @@ The desktop host resolves a target before it does anything (`desktop/nsh-shell/s
 
 The socket path arrives in `ALEPH_SHELL_PANEL_IPC`. It must be an absolute path: a relative path, or one with no file name, is refused with `ALEPH_SHELL_PANEL_IPC must be an absolute socket path`. When the variable is not set at all, the shell either falls back to the bundled Core or reports `ALEPH_SHELL_PANEL_IPC is not set`.
 
-The endpoint the Panel keys its saved layout by is not the socket path. The Gateway binds a fresh path on every start, so the layout is keyed by the fixed segment `desktop-ipc` and survives a restart.
+Local and Bundled Desktop IPC use the fixed `desktop-ipc` layout endpoint across socket changes. Remote uses the Gateway URL. Both native build variants use `com.aleph.panel` for Panel storage. See [Panel runtime](./panel-runtime#stable-id-layout-and-restore) for storage and migration.
 
 ## Probing and admission
 
@@ -123,10 +123,7 @@ The recipe rebuilds the bundle, launches the shell with `tsx-panel`, and points 
 
 ## Known limits
 
-- The desktop host reaches local Desktop IPC only. A WebSocket target set with `--connect` reports `unavailable` instead of falling back to a WebSocket.
-- Desktop IPC is Unix-only today: the availability gate is `aleph_client::local_ipc::AVAILABLE` (`shared/client/src/local_ipc.rs`), whose value is `cfg!(unix)`. A Windows bundle therefore offers the Remote target and leaves Local to the Named Pipe work.
-- The Windows named-pipe implementation is complete and its endpoint is validated (`shared/client/src/local_ipc/windows.rs`), but the production entry point stays closed until the Named Pipe verification lands.
-- The layout storage key always uses `desktop-ipc` as the endpoint segment, even when the socket path differs (`shared/ui_logic/src/panel/layout.rs`).
+- Local Desktop IPC is enabled on Unix by `aleph_client::local_ipc::AVAILABLE` (`shared/client/src/local_ipc.rs`). Windows desktop builds can connect through Remote. The production gate for Windows named pipes remains closed.
 
 ## History: the WebView bridge
 

@@ -37,16 +37,16 @@ TSX 渲染器（`interfaces/panel/`，crate `aleph-panel-ui`，NSH UI set `aleph
 
 ### 桌面适配器
 
-`desktop/nsh-shell/src/panel_host.rs` 是这套 `nsh/host` 契约的桌面侧实现。四个 host 函数（`FUNCTIONS` 常量）行为如下：
+`desktop/nsh-shell/src/panel_host.rs` 实现原生 Panel 的 Gateway 调用。下表的方法供 Panel shell 使用，社区模块使用下文介绍的隔离消息协议。
 
 | host 函数 | 桌面侧行为 |
 |---|---|
-| `aleph.rpc` | 经 `AlephClient::connect_local` 走 Desktop IPC 调本地 Gateway；单次调用超时 `CALL_TIMEOUT = 30s` |
-| `aleph.pair` | 恒返回错误（错误码 `PANEL_HOST_UNAVAILABLE`）：Desktop IPC 由操作系统认证，桌面壳从不请求配对 |
-| `aleph.connect` | 掉线后重开一条 Desktop IPC 连接 |
-| `aleph.connection` | 返回当前连接状态；事件 `aleph.connection` 载荷为 `{ state, endpoint, subject, pairing }` |
+| `aleph.rpc` | 通过当前 Desktop IPC 或 Remote WebSocket 传输发送 RPC。普通调用超时为 30 秒。 |
+| `aleph.pair` | 接收 Remote 目标的凭据。本地 Desktop IPC 使用操作系统账户认证。 |
+| `aleph.connect` | 重新连接当前目标。Remote 可接收凭据。 |
+| `aleph.connection` | 返回当前连接状态和能力。宿主通过同名事件发布更新。 |
 
-桌面 Panel 只达本地 Gateway 的 Desktop IPC，绝不走 WebSocket：`Target::resolve` 对 `--connect` 显式目标、非 Unix 平台、未设置 `ALEPH_SHELL_PANEL_IPC`、或路径不是绝对 socket 路径，一律返回 `Unavailable`。`IPC_ENV = "ALEPH_SHELL_PANEL_IPC"` 是已运行 Gateway 的 Desktop IPC socket 绝对路径；而 `ENDPOINT = "desktop-ipc"` 只是布局存储键——Gateway 每次启动都换新 socket 路径，布局需要能跨启动存活。错误码统一为 `PANEL_HOST_UNAVAILABLE = -32090`（`shared/protocol/src/panel.rs`），与 Web 侧一致。
+显式选择的 Remote 目标优先于本地设置。Local 使用 `ALEPH_SHELL_PANEL_IPC` 中的绝对 socket 路径，Bundled 启动时创建专用 socket。两者使用 `desktop-ipc` 作为稳定的布局端点。平台可用性和其他原生调用见 [Panel 宿主](./panel)。
 
 ### Web 适配器
 

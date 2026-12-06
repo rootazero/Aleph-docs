@@ -37,16 +37,16 @@ This grants names only, not a method allowlist: which methods `aleph.rpc` may ca
 
 ### Desktop adapter
 
-`desktop/nsh-shell/src/panel_host.rs` is the desktop side of this `nsh/host` contract. The four host functions (the `FUNCTIONS` constant) behave as follows:
+`desktop/nsh-shell/src/panel_host.rs` implements the native Panel's Gateway calls. These calls serve the Panel shell. Community modules use the isolated message protocol described below.
 
 | Host function | Desktop behavior |
 |---|---|
-| `aleph.rpc` | Calls the local Gateway over Desktop IPC via `AlephClient::connect_local`; per-call timeout `CALL_TIMEOUT = 30s` |
-| `aleph.pair` | Always returns an error (code `PANEL_HOST_UNAVAILABLE`): Desktop IPC is authenticated by the operating system, so the desktop shell never asks for pairing |
-| `aleph.connect` | Reopens a Desktop IPC connection after a drop |
-| `aleph.connection` | Returns the current connection state; the `aleph.connection` event carries `{ state, endpoint, subject, pairing }` |
+| `aleph.rpc` | Sends RPCs over the active Desktop IPC or Remote WebSocket transport. Ordinary calls have a 30-second timeout. |
+| `aleph.pair` | Accepts credentials for the Remote target. Local Desktop IPC authenticates the operating-system account. |
+| `aleph.connect` | Reconnects the current target. Remote accepts a credential. |
+| `aleph.connection` | Returns the current connection state and capabilities. The host publishes updates under the same event name. |
 
-The desktop Panel reaches only a local Gateway over Desktop IPC, never a WebSocket: `Target::resolve` returns `Unavailable` for an explicit `--connect` target, a non-Unix platform, a missing `ALEPH_SHELL_PANEL_IPC`, or a path that is not an absolute socket path. `IPC_ENV = "ALEPH_SHELL_PANEL_IPC"` is the absolute Desktop IPC socket path of an already-running Gateway; `ENDPOINT = "desktop-ipc"` is only the layout storage key — the Gateway binds a fresh socket path on every start, and the layout must survive one. The error code is uniformly `PANEL_HOST_UNAVAILABLE = -32090` (`shared/protocol/src/panel.rs`), the same as on the Web.
+An explicit Remote target takes precedence over local settings. A Local target uses the absolute socket path in `ALEPH_SHELL_PANEL_IPC`, and the Bundled target starts with a private socket. Both use `desktop-ipc` as the stable layout endpoint. See [Panel Host](./panel) for target availability and the other native host calls.
 
 ### Web adapter
 

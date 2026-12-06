@@ -7,14 +7,14 @@ description: NSH desktop releases, Gateway connections, the local service, the n
 
 The Aleph desktop app uses NSH 0.8.0 (`desktop/nsh-shell/Cargo.toml`). NSH manages windows, the tray, shortcuts, notifications, and device credentials. A separate `aleph-server` process provides inference, tools, state, and the Gateway.
 
-The app mounts the Panel as an NSH application and talks to the Gateway over Desktop IPC. The local default endpoint is `http://127.0.0.1:18790/`; for a remote target, the app opens the saved HTTPS Gateway origin. The same Panel is what a browser opens: the Gateway serves it under `/v1/panel` when `panel_web_dir` points at a built copy, and the release `aleph-server` embeds the web build through the `bundled-web-panel` feature (`src/gateway/config.rs`, `src/gateway/server/connection/web_v1.rs`). See `desktop/nsh-shell/src/launch.rs`, `desktop/nsh-shell/src/app.rs`, and `src/gateway/server/mod.rs`. [Panel Host](./panel) covers the native surface, the host functions, and how the desktop and web hosts differ.
+The app mounts the Panel as an NSH application. Bundled and Local targets use Desktop IPC for Panel RPCs when available. The local default origin is `http://127.0.0.1:18790/`. A Remote target connects from the native app over an authenticated WebSocket to its saved HTTPS Gateway origin. The Gateway also serves the browser build under `/v1/panel` when `panel_web_dir` points at a built copy, and the release `aleph-server` embeds it through `bundled-web-panel` (`src/gateway/config.rs`, `src/gateway/server/connection/web_v1.rs`). See the launch wiring in `desktop/nsh-shell/src/launch.rs`, `desktop/nsh-shell/src/app.rs` and `desktop/nsh-shell/src/panel_host.rs`. [Panel Host](./panel) covers the native surface and host functions.
 
 ## Local and remote connections
 
 | Mode | Startup and service lifetime |
 |---|---|
 | Packaged app, local target | The default `embedded-core` feature lets the host connect to a compatible local Gateway or start its bundled `aleph-server`. |
-| Packaged app, remote target | Opens the selected Gateway's HTTPS origin. The connection form can save the target. The remote deployment owns the service. |
+| Packaged app, remote target | Connects to the selected Gateway by WebSocket over TLS. The connection form can save the target. The remote deployment owns the service. |
 | CLI `--connect <origin>` | Opens an existing Gateway for this launch. A remote origin requires HTTPS. This option does not persist the target. |
 
 For remote NSH desktop connections, use an HTTPS Gateway origin with a certificate trusted by the operating system. A generated self-signed certificate is rejected by the NSH connection probe (`desktop/nsh-shell/src/gateway_probe.rs`).
@@ -61,17 +61,17 @@ Opening Chat is document-bound. The host first sends `Probe`, the Panel answers 
 
 ### Credentials
 
-`desktop/nsh-shell/src/credentials.rs` gives the Panel local access to device credentials. The backend is `aleph_client::DeviceCredentialStore`, keyed by Gateway address; for the default target the Gateway address is `ws://127.0.0.1:18790/ws`. A `CredentialCall` sent by the Panel through the bridge has exactly three operations: `Load`, `Save` (with a `lease_id` and a `DeviceConnectCredential`) and `Delete` (with a `lease_id`). Replies are `Loaded`, `Saved`, `Deleted { existed }` or `Failed { error }`, and the only errors are `Unavailable`, `Rejected` and `Malformed` (`shared/protocol/src/panel_shell.rs`). When the page navigates or reloads, the host invalidates the existing credential lease (`CredentialService::invalidate`).
+The native Remote Panel authorizes a pairing code or Gateway token through `aleph.pair`. The TSX shell stores a validated credential in NSH Storage and tries a saved device token before a legacy shared token on restart (`interfaces/panel/shell/PairingForm.tsx`). Local Desktop IPC uses the operating-system account. The Gateway-served Web Panel exchanges a credential for a same-origin session through `/v1/session`.
 
 ### Login item
 
-`desktop/nsh-shell/src/autostart.rs` only reads the login-item status of the current application. It is not server autostart and has no write path. The statuses are `Enabled`, `Disabled`, `RequiresApproval`, `Unavailable { reason }` and `Failed`. Every non-macOS platform returns `Unavailable { reason: UnsupportedPlatform }`.
+**Settings → Basic → General → Launch at login** manages the login item for the current desktop app. `aleph.autostart.status` queries it, and `aleph.autostart.set` writes and reads back the result (`desktop/nsh-shell/src/autostart.rs`). Windows and Linux use NSH's desktop integration to report enabled or disabled.
 
-On macOS it reads `SMAppService::mainAppService().status()` after an identity check: the process must run inside an `.app` bundle (otherwise `NotAppBundle`), the bundle identifier must equal `APP_ID` and the executable must sit under `Contents/MacOS` (otherwise `IdentityMismatch`), and the system must provide `SMAppService` (macOS 13 and later, otherwise `ApiUnavailable`).
+On macOS the host checks the app bundle and executable identity before querying `SMAppService::mainAppService().status()`. The host can report that user approval is required, or that login integration is unavailable for this copy or OS version.
 
 ## Desktop IPC and platform support
 
-Desktop IPC is the Gateway's **explicit opt-in local RPC entry point**. The tree contains two platform shapes: a Unix domain socket on Unix and a named pipe on Windows. Both share the same frame format, the same handshake and the same RPC loop, but the **production entry point is currently open on Unix only** — on Windows both opt-in commands are refused by the same gate. This section first separates the flags of the two programs, then gives the cross-platform matrix.
+Desktop IPC is the Gateway's **local Protocol v1 RPC entry point**. On Unix the CLI can explicitly open a listener, and the bundled desktop launch can provision its own endpoint. A named-pipe implementation exists for Windows behind the production availability gate. Authorized Panel calls include writes to settings through the Protocol v1 method allowlist.
 
 ### Read-only IPC status query
 
@@ -88,7 +88,7 @@ The Gateway being queried must have been started beforehand with the server-side
 
 The server-side switch is `aleph-server`'s `--desktop-ipc <endpoint>`. It belongs to a different program than the host's `--desktop-ipc-status` flag: the former makes the Gateway mount a local listener, the latter makes the host read the status once.
 
-- The flag is defined in `src/bin/aleph-server/cli.rs`: the value name is `ENDPOINT` (it was `SOCKET_PATH` before commit `5d89d7aff`, because on Windows it is not a socket path), the help text reads "Opt in to read-only Desktop IPC at an explicit local endpoint", and it goes on to say "Unix requires a fresh absolute socket path in a caller-owned 0700 directory. The server leaves the Unix socket entry after exit."
+- The flag is defined in `src/bin/aleph-server/cli.rs` as `ENDPOINT`. On Unix, use a fresh absolute socket path in a caller-owned `0700` directory. The socket entry remains after the server exits. The host's status command calls only `health`. Other clients use the authorized Protocol v1 methods on the same listener.
 - The entry check lives in `src/bin/aleph-server/main.rs`: with the flag present it first tests the client-side gate `aleph_client::local_ipc::AVAILABLE` and returns `Desktop IPC is unavailable on this platform` when that is false; it then requires the command to be `start` (or absent), otherwise it returns `--desktop-ipc is only available when starting the Gateway`; only on the Windows branch does it afterwards call `aleph_client::local_ipc::windows::validate_endpoint` for named-pipe endpoint validation.
 - The mount path lives in `run_with_desktop_ipc` in `src/gateway/server/mod.rs`: it makes the same `AVAILABLE` assumption and returns `Desktop IPC is unavailable on this platform` when it is false; when it is true it goes through `run_with_desktop_ipc_ready`, which calls `bind` in `src/gateway/server/connection/local_ipc.rs` — validation first, then the bind. The comment there states that binding never replaces an occupied entry, that the caller owns the directory, and that the Gateway does not mutate the directory's entries after binding.
 

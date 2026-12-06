@@ -3,7 +3,7 @@ title: "Panel 宿主"
 description: "NSH 桌面应用如何把 Panel 嵌进原生 surface、如何回应它的宿主函数、如何连到 Gateway"
 ---
 
-桌面应用是 NSH shell `aleph-nsh-shell`（`desktop/nsh-shell/`）。它把 Panel 嵌进一个原生 surface，代它回应 `aleph.*` 宿主函数，并通过 Desktop IPC 把 Panel 的调用送到 Gateway。
+桌面应用是 NSH shell `aleph-nsh-shell`（`desktop/nsh-shell/`）。它把 Panel 嵌进原生 surface，实现桌面端的 `aleph.*` 宿主函数，并通过 Desktop IPC 或远程 WebSocket 连接 Gateway。
 
 本页讲宿主这一侧。Panel 本身是什么、实现同一份契约的 Web 宿主，见 [Panel](../interfaces/panel)。
 
@@ -30,13 +30,11 @@ shell 会隐藏平台标题栏，把那条区域交给 Panel 自己。`panel_sur
 
 ## 桌面工作台
 
-在原生桌面上，Panel 是一个工作台：左边一列常驻，右边是聊天列，在落地页与对话记录之间切换。
+macOS、Windows 或 Linux 上的 NSH 窗口在连接成功且宽度充足时使用桌面工作台。聊天、内置模块与设置共用同一套 shell。其他布局使用导航侧栏，阅读模式会隐藏侧栏，聊天也可以单独收起工作台侧栏（`interfaces/panel/shell/Shell.tsx`）。
 
-这个切换是有条件的，不是装饰。`desktopWorkbench()`（`interfaces/panel/shell/Shell.tsx:561`）只有在平台是 macOS、Windows 或 Linux、窗口不处于紧凑宽度、且连接处于在线状态时才为真。为真时 shell 渲染工作台侧边栏，否则渲染旧的导航侧边栏。
+在聊天页，230 像素宽的工作台侧栏显示智能体选择器、新建对话按钮和会话列表。打开设置时，它显示设置分区，在其他页面则显示模块导航（`interfaces/panel/shell/ChatSidebar.tsx`）。选择会话前，聊天页显示起始提示。选中会话后，可以在转录旁打开[聊天工作区](../interfaces/panel#聊天工作区)。
 
-工作台侧边栏宽 230 像素（`interfaces/panel/shell/ChatSidebar.tsx`），装着智能体选择器、新建对话按钮、会话列表、连接状态，以及团队、项目与总览的入口。聊天列先落在四个起点的落地页上——搜索网页、起草一份东西、讲解代码、召回上下文（`interfaces/panel/modules/chat/ChatHero.tsx`）——选定会话后变成对话记录。
-
-输入区的控件随 surface 而变。在桌面工作台上它们排在输入框下方的一行里：斜杠命令菜单、附件、语音、项目选择器、模型选择器、会话选项、推理级别，以及发送或停止。三个会话选项——会话模式、执行档位与记忆模式——从 `config.get_tool_permissions` 读取，再用 `sessions.patch` 写回。聊天表头的桌面工具条再加上 Browser、Canvas 库与警报；在 Web 上，模型与推理选择器改为留在输入框正上方的行内位置。
+桌面撰写器把附件、语音、项目和模型选择器、会话选项、推理级别及发送或停止控件放在输入框下方。已有会话的选项由 `config.get_tool_permissions` 提供，并使用 `sessions.patch` 保存。聊天表头提供当前可用的工作区视图和警报入口。Web 和紧凑布局按宽度及宿主状态排布控件。
 
 ## 构建 feature
 
@@ -50,7 +48,7 @@ shell 会隐藏平台标题栏，把那条区域交给 Panel 自己。`panel_sur
 
 ## 宿主函数
 
-桌面宿主回应 Panel 清单允许的宿主函数（`interfaces/panel/nsh.json`），以及 Panel 期待的宿主通知。Rust→TSX 方向走 NSH 的 `HostCall` 与 `HostChannel`；清单里的白名单就是安全边界。
+Panel 清单（`interfaces/panel/nsh.json`）声明允许调用的宿主函数。Panel 发起的请求以 NSH `HostCall` 抵达宿主，宿主也通过 NSH channel 推送通知。完整清单见 [Panel 参考](../interfaces/panel#宿主函数)。
 
 | 函数 | 桌面宿主做什么 |
 |---|---|
@@ -59,14 +57,16 @@ shell 会隐藏平台标题栏，把那条区域交给 Panel 自己。`panel_sur
 | `aleph.connect` | 建立连接，断开后可重连。 |
 | `aleph.connection` | 读取当前连接状态。 |
 | `aleph.voice.availability` | 描述原生挂载是否存在（麦克风能不能接上），不是权限状态，也不是语音转文字的装配情况。 |
-| `aleph.windowTop` | 报出 Panel 自己那条侧边栏条带的宽度、当前主题，以及拖拽条带该用的颜色。桌面宿主会拒绝非有限值或非正数的宽度。 |
+| `aleph.autostart.status`、`aleph.autostart.set` | 在系统支持时读取或修改本应用的登录项。 |
+| `aleph.layout.read`、`aleph.layout.write` | 在 Panel 应用 ID 下读取和持久保存本机页签布局。 |
+| `aleph.windowTop` | 设置侧栏宽度、主题和拖拽条颜色。宽度必须是有限值，侧栏隐藏时可传零。 |
 | `aleph.artifactSaveBinding` | Panel 保存产物用的绑定。 |
 
 宿主还会向 Panel 推送事件：
 
 | 事件 | 携带什么 |
 |---|---|
-| `aleph.connection` | `{state, endpoint, subject, pairing, voice_binding?}`。Desktop IPC 目标还带 `native_browser_workspace`；Remote 目标始终带 `token_authorization` 与 `browser_origin`；自带 Core 的目标也带 `browser_origin`。 |
+| `aleph.connection` | 连接状态、主体标识、配对信息和可选语音绑定。桌面宿主报告 `durable_layout_storage`。Desktop IPC 还报告 `native_browser_workspace` 并透传协商到的 `workspace_tray`。Remote 报告令牌授权，Remote 和 Bundled 还可提供 `browser_origin`。 |
 | `aleph.voice.visibility` | `{visible}`。 |
 | `aleph.event` | 协商出的 topic 下的实时 Gateway 事件；或者宿主自己的 `connection.stale`——客户端丢了帧，此时 Panel 应当重新取数，而不是相信自己的视图。 |
 
@@ -87,7 +87,7 @@ shell 会隐藏平台标题栏，把那条区域交给 Panel 自己。`panel_sur
 
 socket 路径由 `ALEPH_SHELL_PANEL_IPC` 提供。它必须是绝对路径：相对路径、或者没有文件名的路径，会被 `ALEPH_SHELL_PANEL_IPC must be an absolute socket path` 拒绝。变量完全没设时，shell 要么退回自带的 Core，要么报 `ALEPH_SHELL_PANEL_IPC is not set`。
 
-Panel 存布局时用的 endpoint 不是 socket 路径。Gateway 每次启动都绑定一个新路径，所以布局按固定段 `desktop-ipc` 记账，重启后依然对得上。
+Local 与 Bundled Desktop IPC 使用固定的布局 endpoint `desktop-ipc`，socket 变化后仍可找回布局。Remote 使用 Gateway URL。两种原生构建都使用 `com.aleph.panel` 存储 Panel 数据。落盘与迁移机制见 [Panel 运行时](./panel-runtime)。
 
 ## 探测与准入
 
@@ -123,11 +123,7 @@ just shell-tsx-dev /absolute/path/to/socket
 
 ## 已知限制
 
-- 桌面宿主只能连本地 Desktop IPC。用 `--connect` 设置的 WebSocket 目标会报 `unavailable`，不会回退到 WebSocket。
-- Desktop IPC 目前仅限 Unix：可用性判定是 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`），其值就是 `cfg!(unix)`。因此 Windows 包提供 Remote 目标，Local 留给 Named Pipe 工作。
-- Windows 命名管道实现已经完整，端点也会校验（`shared/client/src/local_ipc/windows.rs`），但在 Named Pipe 验收落地之前，生产入口仍然关闭。
-- Windows 命名管道实现已经完成，但它的生产入口要等独立账户授权的证据到位后才开放。
-- 布局存储键的 endpoint 段始终是 `desktop-ipc`，即使 socket 路径不同（`shared/ui_logic/src/panel/layout.rs`）。
+- 本地 Desktop IPC 通过 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`）在 Unix 启用。Windows 桌面应用可通过 Remote 连接，Windows 命名管道的生产入口仍关闭。
 
 ## 历史：WebView 桥接
 

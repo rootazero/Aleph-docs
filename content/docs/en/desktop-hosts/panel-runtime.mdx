@@ -101,9 +101,11 @@ pub trait PanelUiCapabilitySource {
 - `SnapshotUpdate`: `Accepted`, `StaleEpoch`, `StaleRequest`, `StaleRevision` — wrong connection epoch, superseded request generation, or a revision that is not newer.
 - `decode_snapshot(value)` decodes JSON into a `PanelUiCapabilitySnapshot` without going through any browser projection.
 
-This module is not wired into the production path. The Gateway pushes the snapshot to the renderer directly, and the renderer re-reads it on every project change; the discovery state exists for clients that poll.
+In production, `Shell.tsx` fetches `panel.capabilities.snapshot` on connection and refreshes the projection as the context changes. The shell fences reads by connection generation. `PanelDiscoveryState` remains a separate model for clients that use its polling interface.
 
 ### Stable-ID layout and restore
+
+`Shell.tsx` uses `aleph.layout.read` and `aleph.layout.write` when the host advertises `durable_layout_storage`, and NSH Storage on the Web path. The native host stores `tab-layouts.json` in the `com.aleph.panel` support directory. It falls back to the legacy `storage.json` entry on reads and locks and replaces the layout file when writing. A failed read suspends edits until retry. A failed write leaves the draft available to retry in the current shell (`desktop/nsh-shell/src/panel_host/layout_storage.rs`).
 
 `shared/ui_logic/src/panel/layout.rs` defines the persisted tab layout. Its file header states the boundary:
 
@@ -139,7 +141,7 @@ Besides `shared/ui_logic/src/panel/`, `shared/ui_logic/src/` holds three more ru
 | Module | Responsibility | Who reads it |
 |---|---|---|
 | `shared/ui_logic/src/transcript/` | Folds session events into rows, groups, summaries, and diffs; data in, data out | The Panel, the TUI |
-| `shared/ui_logic/src/prefs/` | Personal preferences: appearance axes, key bindings, command palette ordering | The Panel |
+| `shared/ui_logic/src/prefs/` | Device preferences, appearance, and key binding resolution | The Panel |
 | `shared/ui_logic/src/nebula/` | Graph index and 3D force-directed layout for the memory nebula | The Panel |
 
 ### Transcript presentation: shared/ui_logic/src/transcript/
@@ -171,14 +173,14 @@ The file header states the scope of this data:
 |---|---|
 | `PREFS_STORAGE_KEY` | The storage key `"aleph.panel.prefs.v1"` |
 | `PREFS_VERSION` | Current version `1`; an unknown version falls back to defaults and reports `UnknownVersion` |
-| `PanelPrefs` | Everything preferences carry: version, appearance, key bindings |
+| `PanelPrefs` | Version, appearance, key bindings, diff display mode, workspace width, and streaming typing speed |
 | `Binding::Key` / `Binding::Cleared` | One key binding; a command with no entry uses its default key |
 | `restore` / `RestoredPrefs` | Reads preferences back; corrupt text reports `PrefsRepair::Corrupt` |
 | `set_appearance` / `set_binding` | Changes one appearance axis or one binding |
 
-Appearance has five axes (`shared/ui_logic/src/prefs/appearance.rs`): `ThemeMode` (System / Light / Dark), `Accent` (Mauve / Ocean / Forest / Sunset / Rose), `FontScale` (Compact 0.9, Default 1.0, Cozy 1.1, Large 1.25, Largest 1.4), `Roundness`, and `Density`. `theme_tokens` turns them into the payload of NSH `setTheme`, carrying both a light and a dark palette, so switching theme needs no second call.
+Appearance includes `ThemeMode` (System, Light, Dark, Glass), accent, font scale, roundness, density, and optional material (`shared/ui_logic/src/prefs/appearance.rs`). `theme_tokens` supplies both palettes to NSH `setTheme`. The Appearance page previews the changes and can reset the appearance settings. The separate diff and workspace settings stay in the same device preference record.
 
-Command palette ordering and key resolution live in `shared/ui_logic/src/prefs/commands.rs`: `score` gives 100 for a label prefix, 70 for a word start, 40 for a label substring, 35 for a keyword prefix, and 20 for a keyword substring; an empty query returns `u32::MAX`. `rank` sorts by score and keeps the input order for ties. `resolve_bindings` decides which key each command ends up with and returns `ResolvedKey`: `source` is one of `KeySource`'s Default / User / Cleared, `problem` is one of `KeyProblem`'s Invalid / Conflict, and a problematic key does not take effect (on conflict, Conflict carries the id of the command that holds the key first).
+`resolve_bindings` in `shared/ui_logic/src/prefs/commands.rs` reports the binding source and flags invalid or conflicting keys. The shell's `mod+k` shortcut focuses the current view's inline filter when available. The Shortcuts page records, validates, clears, or resets bindings (`interfaces/panel/shell/ShortcutEditor.tsx`).
 
 ### Nebula layout: shared/ui_logic/src/nebula/
 
@@ -199,7 +201,7 @@ The renderer runs the layout only inside the read window: `NebulaModel::scene` t
 
 | Class | What it does |
 |---|---|
-| `PanelModel` | The tab model: `view`, `layout_key`, `move_tab`, `set_hidden`, `select`, plus the preference and command-palette functions |
+| `PanelModel` | The tab model: `view`, `layout_key`, `move_tab`, `set_hidden`, `select`, plus preferences and key binding resolution |
 | `ChatModel` | The transcript state of one mounted Chat tab; wraps `shared_ui_logic::transcript::chat_panel::ChatState` and offers `reset`, `begin_send`, `resolve_send`, `accept`, `interrupt`, `resume_composing`, `replace_history`, `prepend_history`, `apply_history_details`, `context_view`, `mermaid_view`, `diff_view` |
 | `NebulaModel` | Turns the result of `graph.query` into non-authoritative scene data (points and edges) |
 | `CanvasModel`, `TerminalModel`, `ViewerModel`, `AlertModel` | The canvas, terminal, browser-viewer and alert surfaces |
@@ -217,7 +219,6 @@ The model functions the shell calls:
 | `set_appearance(stored, axis, value)` | `prefs::set_appearance`; returns `None` for an unknown axis or value |
 | `set_binding(stored, command, binding)` | `prefs::set_binding`; `null` restores the default, `"cleared"` removes the key |
 | `resolve_bindings(commands, stored, apple)` | `resolve_bindings`; returns the key, source, and problem for each command |
-| `rank_commands(query, items)` | `rank`; returns the ids of the matching items, best first |
 | `normalize_keystroke(text, apple)` | `nsh_core::keymap::Keystroke::parse_with`; with `apple`, `mod` means Command |
 | `community_key(path)` | Resolves a community module's qualified key from its declared path |
 | `module_limits()` | The chunk and total byte limits the Gateway enforces |
@@ -228,9 +229,9 @@ The model functions the shell calls:
 
 ### The TSX shell
 
-The shell lives in `interfaces/panel/shell/`: `Shell.tsx`, `LayoutEditor.tsx`, `CommandPalette.tsx`, `Settings.tsx`, `Sidebar.tsx`, `PairingForm.tsx`, `MoreDrawer.tsx`, `commands.ts`, `prefs.ts`, `view.ts`, `panelRpc.ts`, `sdk.ts`.
+`interfaces/panel/shell/Shell.tsx` coordinates the connection, module mounts and Settings. `ChatSidebar.tsx` and `Sidebar.tsx` supply the navigation for the active layout. `WorkspacePane.tsx` gives Chat and team views a shared detail pane that resizes beside the main content or takes over at compact widths.
 
-A mounted module receives a `PanelSdk` (`interfaces/panel/shell/sdk.ts`), bound to one tab key and one connection generation. After `dispose()`, or once the connection generation moves on, both results of earlier calls and earlier events are dropped instead of reaching the module. `invoke` calls an RPC method, `subscribe` listens to connection state, `on` receives live frames forwarded by the host by topic prefix (`stream.`, `connection.`), a module can also register its own commands into the command palette, `navigate` can carry an intent for the target module, and `active` reports whether the current generation is still valid.
+A mounted module receives a `PanelSdk` (`interfaces/panel/shell/sdk.ts`) bound to a tab key and a connection generation. Disposal or a connection change invalidates pending results and event callbacks. Modules can invoke authorized RPCs, listen for connection changes and events, and navigate with an intent for the destination. `Settings.tsx` uses the shell's separately scoped SDK for Gateway operations. For the same Gateway and subject, the shell can retain the Workspaces editor and Network page across an interrupted connection. A different Gateway or subject clears that continuity.
 
 ### Built-in modules
 
@@ -346,9 +347,7 @@ The Panel's Rust code is compiled as part of the `aleph-panel-ui` crate; its Typ
 
 ## Known limits
 
-- A tab whose descriptor is not one of the shell's own modules has no renderer. `renderer` in the view model reports `tsx` for the modules the shell draws and `dom` for everything else, and the shell shows the latter as unavailable.
-- The community module path is limited to DOM modules shipped by the plugin, mounted inside an isolated web view. It is not a general plugin UI distribution channel: there is no dynamic UI package registry and no rollback path for one.
-- `shared/ui_logic/src/panel/discovery.rs` is not used by the production renderer.
+- Community tabs use the `dom` renderer and load the plugin's verified assets inside an isolated web view. An unavailable descriptor remains a placeholder. See [Plugin UI](./plugin-ui) for the distribution and authorization boundaries.
 
 ## History: the Leptos Panel
 

@@ -6,18 +6,16 @@ description: "Aleph 的产品界面：同一份 TSX 应用，跑在两个宿主�
 import { Callout } from "fumadocs-ui/components/callout";
 import { Steps, Step } from "fumadocs-ui/components/steps";
 
-Panel 是 Aleph 的产品界面：对话、会话列表、agents、teams、projects、记忆图、终端、语音控制台和设置。它是**一份 TSX 应用**（`interfaces/panel/`），原封不动地跑在两个宿主里：
+Panel 是 Aleph 的产品界面。NSH 桌面应用和 Gateway 提供的 Web 应用共用 `interfaces/panel/` 下的 TSX 源码、Rust 界面模型与 Gateway API。连接方式和设备能力由各自的宿主提供。
 
-- **NSH 桌面应用** `aleph-nsh-shell`（`desktop/nsh-shell/`），把 Panel 嵌进原生 surface；
-- **Web 应用**，由 Gateway 自己在与 Web v1 WebSocket 同源的位置上提供。
-
-没有第二套渲染器。桌面应用和浏览器标签页加载同一份 Panel 源码，调用同一批 Gateway 方法，读同一份模型。
+- **NSH 桌面应用** `aleph-nsh-shell`（`desktop/nsh-shell/`）把 Panel 嵌进原生 surface。
+- **Web 应用**由 Gateway 提供，与 Web v1 WebSocket 同源。
 
 ## Panel 能做什么
 
 | 界面 | 提供什么 |
 |---|---|
-| 对话 | 与一个会话的对话：流式回复、工具卡片、附件，以及一次运行产生的推理块与思维块。 |
+| 对话 | 流式回复、工具输出、附件、推理块和当前会话的工作区。 |
 | 会话 | 会话列表、搜索、归档，以及定时唤醒。 |
 | Agents | 浏览与配置 agents，以及它们的文件、链接、技能和 trace。 |
 | Teams | 多 agent 团队及团队持有的对话。 |
@@ -26,9 +24,32 @@ Panel 是 Aleph 的产品界面：对话、会话列表、agents、teams、proje
 | 终端 | 挂在 Gateway PTY 上的运维终端。 |
 | 语音 | 语音对话，带实时转写与采集到的音频。 |
 | 扩展 | 扩展商店，以及扩展发布的社区标签页。 |
-| 设置 | Gateway 的全部设置，按区域各占一屏。 |
+| 设置 | 设备偏好和 Gateway 配置各有独立页面。 |
 
-每个界面的屏幕代码在 `interfaces/panel/modules/`。哪些界面存在由 Gateway 决定，不由 Panel 决定——见 [标签页集合来自 Gateway](#标签页集合来自-gateway)。
+主要界面位于 `interfaces/panel/modules/`。导航由[标签页集合](#标签页集合来自-gateway)、已保存的布局和当前连接的授权共同决定。
+
+## 聊天工作区
+
+可以从转录打开会话文件，也可以在**文件**视图浏览当前会话的产物。文本和图片预览按会话授权读取。**活动**与**审批**显示该会话的工作记录和审批请求。**画布**打开画布库和编辑器。宽度充足时工作区与聊天并排，可拖动分隔条调整宽度。紧凑时工作区占用内容区，关闭后焦点回到聊天。团队会话的任务面板使用同一套详区布局。
+
+**托盘**可以固定会话产物与附件草稿，供后续对话复用。入口要求连接具备主体标识，并协商到 `workspace_tray`。Core 按当前所有者逐次授权 `artifacts.tray` 操作。本地 Desktop IPC 和已配对的 Web v1 可以协商这一能力。**浏览器**视图要求原生 Desktop IPC，**设计预览**还要求当前会话已就绪且处于 Design 模式。
+
+## 设置
+
+从 Panel 菜单打开**设置**。Web 也支持 `#/settings` 和分页面路由，例如 `#/settings/workspaces` 与 `#/settings/channels/discord`。路由与名称由 `interfaces/panel/shell/settingsSections.ts` 定义。
+
+| 分组 | 页面 |
+|---|---|
+| 基础 | 常规、外观、行为、快捷键、页签布局、会话历史 |
+| AI | 模型提供商、嵌入、重排序、生成、搜索、记忆 |
+| 频道 | 频道实例、各平台专属配置与配对 |
+| 扩展 | MCP、插件、技能、ACP、浏览器、内置命令、能力组 |
+| 高级 | 策略、安全、执行、工作区 |
+| 服务与集群 | 网络与集群 |
+
+外观与快捷键保存在本设备。页签布局同样保存在本地，以 Gateway endpoint 和连接提供的不透明主体标识（如有）为键。常规页读写 Gateway 语言，系统支持时由原生宿主管理**开机启动**。各 Gateway 表单调用各自有授权的 RPC。浏览器页逐字段保存，并显示 provider 的应用结果。记忆页读回已保存的设置，并通过获授权的 Gateway 调用提供诊断。重连到同一 Gateway 和主体时，工作区页保留待处理的编辑草稿。网络与集群页显示连接信息，并提供获授权的环境与集群操作。
+
+内置命令和能力组通过 Core 的 `capabilities.settings.list` 和 `capabilities.settings.set` 读取配置值和实际生效状态。变更携带当前显示的修订值和幂等键。版本冲突时可刷新，页面也会报告运行时应用失败或需要重启。
 
 ## 三层
 
@@ -59,14 +80,14 @@ Panel 刻意拆成三层，让规则住在一处、渲染住在另一处。
 
 ## 两个宿主
 
-两个宿主用同样的形状回答同一批 `aleph.*` 宿主函数。`interfaces/panel/nsh.json` 里的白名单就是安全边界：新增一个宿主函数，必须**同时**在白名单里加上、在两边都实现。
+Panel 通过 `interfaces/panel/nsh.json` 声明可以调用的宿主函数。各宿主支持的共享函数采用相同的数据格式。系统登录项和持久布局存储等设备能力由宿主报告。
 
 | | NSH 桌面宿主 | Web 宿主 |
 |---|---|---|
 | 实现 | `desktop/nsh-shell/src/panel_host.rs` | `interfaces/panel/web/host.js` |
 | 到 Gateway 的传输 | 走 Unix socket 的 Desktop IPC，或远端目标用的 Gateway WebSocket | 同源 `wss://…/v1/ws`，子协议 `aleph.protocol.v1` |
 | 帧格式 | 共用的 RPC 循环 | 二进制帧：4 字节大端长度 + UTF-8 JSON（`shared/protocol/src/framing.rs`）；第一帧是 `system.hello` |
-| 认证 | 操作系统认证同一个用户；socket 的父目录必须属于该用户且权限为 `0700`（`shared/client/src/local_ipc.rs`） | `POST /v1/session` 签发一个短时效、仅宿主可见的 cookie，指向一个已有的设备凭据（`src/gateway/server/connection/web_v1.rs`） |
+| 认证 | 本地 IPC 认证操作系统用户，并要求 socket 父目录属于该用户且权限为 `0700`（`shared/client/src/local_ipc.rs`）。远程 WebSocket 使用配对凭据或令牌。 | `POST /v1/session` 签发短时效、仅宿主可见的 cookie，指向已有的设备凭据（`src/gateway/server/connection/web_v1.rs`）。 |
 | 打包 | `nsh build` 在 `interfaces/panel/` 旁边写出 `out-bundle/` 目录，shell 用 `include_str!` 把它编进自己的二进制（`desktop/nsh-shell/src/panel_surface.rs`） | `nsh package --target web` 在 `interfaces/panel/` 旁边写出 `out-web/` 目录，Gateway 从 `panel_web_dir` 提供它 |
 
 桌面宿主是唯一的桌面宿主。`desktop/host/`（`aleph-desktop-host`）放共享的宿主 I/O，`desktop/shared/`（`aleph-desktop`）放跨平台的 capability 契约，`desktop/linux/`、`desktop/macos/`、`desktop/windows/` 放各平台分支。
@@ -84,16 +105,19 @@ Panel 刻意拆成三层，让规则住在一处、渲染住在另一处。
 | `aleph.initialRoute` | 读取当前的导航意图，让深链接在刷新后仍然有效。 |
 | `aleph.navigate` | 把宿主导航到某个区域。 |
 | `aleph.fontScale` | 设置 Panel 字号：数字表示系统字号的倍数，`null` 表示跟随系统。取值范围是 0.5 到 3。 |
+| `aleph.autostart.status`、`aleph.autostart.set` | 在原生宿主支持的平台上读取或修改系统登录项。 |
+| `aleph.layout.read`、`aleph.layout.write` | 通过报告 `durable_layout_storage` 的宿主读取和保存布局。 |
 | `aleph.legacyBrowserPrefs` | 读取旧页面存下的浏览器偏好，保证连续性。 |
 | `aleph.appSurface` | 报告 Panel 挂载在哪个 surface 上。 |
 | `aleph.canvasFrameOrigin` | 报告 Canvas frame 的提供源。 |
 | `aleph.windowTop` | 报出 Panel 自己那条侧边栏条带的宽度、当前主题，以及该条带该用的颜色。桌面宿主在隐藏的原生标题栏里画出这条条带。 |
 | `aleph.artifactSaveBinding` | Panel 保存产物用的绑定。 |
 | `aleph.downloadArtifact` | 通过宿主下载产物。 |
+| `aleph.saveMemoryExport`、`aleph.saveCanvasExport` | 通过宿主保存记忆导出或画布导出文件。 |
 | `aleph.viewer.begin`、`aleph.viewer.request`、`aleph.viewer.stream`、`aleph.viewer.authenticated`、`aleph.viewer.stop` | Browser Viewer 会话。 |
 | `aleph.voice.availability`、`aleph.voice.capture`、`aleph.voice.finish`、`aleph.voice.cancel`、`aleph.voice.vadReply`、`aleph.voice.play`、`aleph.voice.stop` | 语音对话。 |
 
-宿主还会向 Panel 推送事件：`aleph.connection`、`aleph.route.changed`、`aleph.voice.visibility`，以及携带 `{topic, data}` 的 `aleph.event`。这些是宿主发往 Panel 的通知，不是 Panel 主动发起的调用，因此不在 `interfaces/panel/nsh.json` 里声明的宿主函数白名单中。
+宿主还会推送 `aleph.connection`、`aleph.route.changed`、`aleph.voice.visibility`，以及携带 `{topic, data}` 的 `aleph.event`。同名的 `aleph.connection` 宿主函数可以读取该事件发布的连接状态。
 
 Panel 用 `createPanelRpc`（`interfaces/panel/shell/panelRpc.ts`）包住 `aleph.rpc`，把错误信封变成 `RpcError`。共用 SDK 在 `interfaces/panel/shell/sdk.ts`。
 
@@ -122,9 +146,7 @@ Panel 的 API 主版本是 `PANEL_UI_API_MAJOR = 1`。主版本不同的宿主�
 
 ## 路由
 
-Web 宿主把 URL fragment 映射到 Panel 区域。仪表盘路由覆盖 `/dashboard/overview`、`/dashboard/runtimes`、`/dashboard/cron`、`/dashboard/tasks`、`/dashboard/subagents`、`/dashboard/heartbeat`、`/dashboard/trace`、`/dashboard/logs`、`/dashboard/usage` 和 `/extensions`。设置路由覆盖 `/settings` 以及每个设置屏对应的一段。模块路由把 `/agents`、`/chat`、`/chat/history`、`/memory` 和 `/dashboard/memory` 映射到各自的模块（`interfaces/panel/web/host.js`）。
-
-桌面宿主通过 `aleph.initialRoute` 和 `aleph.navigate` 回答同样的意图，因此深链接和点击在两个宿主上产生同样的导航。
+Web 宿主把 URL fragment 映射到 Panel 区域。仪表盘路由覆盖 `/dashboard/overview`、`/dashboard/runtimes`、`/dashboard/cron`、`/dashboard/tasks`、`/dashboard/subagents`、`/dashboard/heartbeat`、`/dashboard/trace`、`/dashboard/logs`、`/dashboard/usage` 和 `/extensions`。模块路由把 `/agents`、`/chat`、`/chat/history`、`/memory` 和 `/dashboard/memory` 映射到各自的模块（`interfaces/panel/web/host.js`）。Web 宿主通过 `aleph.initialRoute`、`aleph.navigate` 和 `aleph.route.changed` 处理这些路由。桌面端在 shell 内部导航。
 
 ## Gateway 上的 Web Panel
 
@@ -185,13 +207,8 @@ Panel 用 `nsh` 构建，不再用 Rust/WASM 工具链。配方在根目录的 `
 
 ## 已知限制
 
-- 桌面宿主只能连本地 Desktop IPC。用 `--connect` 设置的 WebSocket 目标会报 `unavailable`，不会回退到 WebSocket（`desktop/nsh-shell/src/panel_host.rs`）。
-- Desktop IPC 目前仅限 Unix：可用性判定是 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`），其值就是 `cfg!(unix)`。因此 Windows 包提供 Remote 目标，Local 留给 Named Pipe 工作。
-- Windows 命名管道实现已经完整，端点也会校验（`shared/client/src/local_ipc/windows.rs`），但在 Named Pipe 验收落地之前，生产入口仍然关闭。
-- Windows 命名管道实现已经完成，但它的生产入口要等独立账户授权的证据到位后才开放。
-- 布局存储键的 endpoint 段始终是 `desktop-ipc`，即使 socket 路径不同（`shared/ui_logic/src/panel/layout.rs`）。
-- `shared/ui_logic/src/panel/discovery.rs` 里有一个 `PanelDiscoveryState`，但生产代码树里没有任何地方 import 它。它不是现行的发现路径。
-- Panel 没有会话或任务恢复能力：它只取一次 capability 快照，而 Gateway 在 `system.hello` 里并不声明快照或重放能力。
+- 本地 Desktop IPC 通过 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`）在 Unix 启用。Windows 桌面应用可连接 Remote Gateway。Windows 命名管道模块已实现端点校验，生产入口仍关闭。
+- 聊天通过历史读取与实时订阅恢复转录。Protocol v1 的 `system.hello` 提供实时事件和聊天转录能力供 Panel 恢复界面。
 
 ## 历史：Leptos Panel
 

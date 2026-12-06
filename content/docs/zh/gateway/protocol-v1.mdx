@@ -17,11 +17,7 @@ Protocol v1 已用于 Gateway 的 **Desktop IPC** 和 **Web v1** 入口。两者
 | JSON-RPC 消息与错误码 | `shared/protocol/src/jsonrpc.rs` |
 
 <Callout type="info">
-NSH 有两种 Panel 宿主形态，不能用同一种传输概括。
-
-- **打包的原生 Panel**：发布应用把 Panel 作为 NSH 应用挂载（`packaged-tsx-panel` feature，`desktop/nsh-shell/src/panel_surface.rs`）。宿主只通过 `ALEPH_SHELL_PANEL_IPC` 指定的绝对 socket 路径连接本地 Gateway。其他目标报告 `unavailable`，不会回退到 WebSocket（`desktop/nsh-shell/src/panel_host.rs`）。
-- **网页 Panel**：当 `panel_web_dir` 指向一份构建产物时，Gateway 通过 Web v1 在 `/v1/panel` 下提供同一个 Panel（`src/gateway/config.rs`、`src/gateway/server/connection/web_v1.rs`）。
-- **旧的 WebView 形态**：QA 启动仍从 `http://127.0.0.1:18790/` 加载页面，并连接旧的 `ws://127.0.0.1:18790/ws`（`desktop/nsh-shell/src/shell_host.rs`、`desktop/nsh-shell/src/credentials.rs`）。常规启动根本没有 WebView。
+原生 Panel 以 NSH 应用挂载。Local 使用 `ALEPH_SHELL_PANEL_IPC` 指定的 Desktop IPC socket，Bundled 管理专用的本地 socket。显式选择 Remote 时，通过令牌授权连接旧版 `/ws`（`desktop/nsh-shell/src/panel_host.rs`）。Gateway 提供的网页 Panel 使用同源 `/v1/ws`。目标选择见 [Panel 宿主](../desktop-hosts/panel)。
 </Callout>
 
 ## 帧格式
@@ -57,7 +53,7 @@ NSH 有两种 Panel 宿主形态，不能用同一种传输概括。
 
 ### 请求
 
-以下是请求示例，不是 NSH 宿主的实际默认值。`client` 中的 `name`、`version`、`platform`、`ui_runtime` 均为必填字符串；`features` 可以是空数组（`shared/protocol/src/system_hello.rs`）。示例里请求的两个特性正是两个 v1 入口实现的那两个；旧 `/ws` 不实现任何可选特性，因此在旧入口上这两个名字不会被授予。
+以下是请求示例，不是 NSH 宿主的实际默认值。`client` 中的 `name`、`version`、`platform`、`ui_runtime` 均为必填字符串；`features` 可以是空数组（`shared/protocol/src/system_hello.rs`）。示例请求了两个 Protocol v1 支持的特性。旧 `/ws` 不协商可选特性。
 
 ```json
 {
@@ -117,6 +113,7 @@ NSH 有两种 Panel 宿主形态，不能用同一种传输概括。
 | `binary_channel` | `BinaryChannel` |
 | `live_events` | `LiveEvents` |
 | `chat_transcript` | `ChatTranscript` |
+| `workspace_tray` | `WorkspaceTray` |
 
 未知的字符串反序列化为 `Unknown(String)`：它能被解析，但不参加协商（`shared/protocol/src/system_hello.rs`）。
 
@@ -124,11 +121,11 @@ NSH 有两种 Panel 宿主形态，不能用同一种传输概括。
 
 | 入口 | `implemented` | 协商结果 |
 |------|---------------|----------|
-| 旧 `/ws` | 空列表 | 恒为 `[]`——旧入口不推事件，也没有可选特性 |
-| Desktop IPC | `V1_FEATURES` | 请求列表与 `LiveEvents`、`ChatTranscript` 的交集 |
-| Web v1 | `V1_FEATURES` | 同上 |
+| 旧 `/ws` | 空列表 | 恒为 `[]`。旧版事件订阅有独立的 RPC。 |
+| Desktop IPC | `V1_FEATURES` | 请求列表中 Gateway 支持的特性 |
+| Web v1 | `V1_FEATURES` | 请求列表中 Gateway 支持的特性 |
 
-`V1_FEATURES` 就是 `LiveEvents` 与 `ChatTranscript` 两项（`src/gateway/server/connection/mod.rs`）。还有一个附加条件：`chat_transcript` 以 `live_events` 为前提，`negotiate_features` 在没有授予 `live_events` 时会连带去掉 `ChatTranscript`（`shared/protocol/src/system_hello.rs`）。特性标识能解析，不代表该特性已经启用；`event_replay`、`snapshot`、`binary_channel` 至今没有任何入口实现，因此不会出现在协商结果里（`src/gateway/handlers/system_hello.rs`）。
+两个 Protocol v1 传输都支持 `LiveEvents`、`ChatTranscript` 和 `WorkspaceTray`。Core 按连接的所有者逐项授权托盘操作。`chat_transcript` 要求先授予 `live_events`，否则协商时将其去掉（`src/gateway/server/connection/mod.rs`、`shared/protocol/src/system_hello.rs`）。`event_replay`、`snapshot` 和 `binary_channel` 是为后续协商预留的特性名。
 
 ## 服务端行为
 

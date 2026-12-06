@@ -7,14 +7,14 @@ description: NSH 桌面发布、Gateway 连接、本机服务、Panel 原生表�
 
 Aleph 桌面应用使用 NSH 0.8.0（`desktop/nsh-shell/Cargo.toml`）。NSH 管理窗口、托盘、快捷键、通知和设备凭据。推理、工具、状态与 Gateway 由独立的 `aleph-server` 进程提供。
 
-应用把 Panel 作为 NSH 应用挂载，并通过 Desktop IPC 与 Gateway 对话。本机默认端点是 `http://127.0.0.1:18790/`；远程模式使用保存的 HTTPS Gateway 地址。浏览器里打开的是同一个 Panel：当 `panel_web_dir` 指向一份构建产物时，Gateway 把它挂在 `/v1/panel` 下；发布版 `aleph-server` 则通过 `bundled-web-panel` feature 内嵌网页构建（`src/gateway/config.rs`、`src/gateway/server/connection/web_v1.rs`）。入口见 `desktop/nsh-shell/src/launch.rs`、`desktop/nsh-shell/src/app.rs` 与 `src/gateway/server/mod.rs`。[Panel 宿主](./panel) 覆盖原生表面、宿主函数，以及桌面宿主与网页宿主的差异。
+应用把 Panel 作为 NSH 应用挂载。Bundled 与 Local 目标在 Desktop IPC 可用时通过它调用 Panel RPC。本机默认源站为 `http://127.0.0.1:18790/`。Remote 目标由原生应用通过带凭据的 WebSocket 连接保存的 HTTPS Gateway 源站。`panel_web_dir` 指向网页构建产物时，Gateway 通过 `/v1/panel` 提供浏览器版。发布版 `aleph-server` 通过 `bundled-web-panel` 内嵌网页构建（`src/gateway/config.rs`、`src/gateway/server/connection/web_v1.rs`）。启动与连接实现位于 `desktop/nsh-shell/src/launch.rs`、`desktop/nsh-shell/src/app.rs` 和 `desktop/nsh-shell/src/panel_host.rs`。原生表面与宿主函数见 [Panel 宿主](./panel)。
 
 ## 本机与远程连接
 
 | 模式 | 启动与服务生命周期 |
 |---|---|
 | 打包应用，本机目标 | 默认启用 `embedded-core`；宿主尝试接入兼容的本机 Gateway，或启动随包提供的 `aleph-server`。 |
-| 打包应用，远程目标 | 打开所选 Gateway 的 HTTPS 地址。连接表单可保存目标，远程服务由部署方管理。 |
+| 打包应用，远程目标 | 通过 TLS 上的 WebSocket 连接所选 Gateway。连接表单可保存目标，远程服务由部署方管理。 |
 | 命令行 `--connect <origin>` | 单次连接已运行的 Gateway。远程地址需要 HTTPS，此选项不持久化目标。 |
 
 NSH 桌面应用连接远程 Gateway 时，使用 HTTPS 源站和操作系统信任的证书。NSH 的连接探测会拒绝自动生成的自签名证书（`desktop/nsh-shell/src/gateway_probe.rs`）。
@@ -61,17 +61,17 @@ Panel 通过桥发出 `Notify` 消息；宿主在窗口不处于「可见且聚�
 
 ### 凭据
 
-`desktop/nsh-shell/src/credentials.rs` 为 Panel 提供设备凭据的本机存取，后端是 `aleph_client::DeviceCredentialStore`，按 Gateway 地址分库；默认目标的 Gateway 地址是 `ws://127.0.0.1:18790/ws`。Panel 通过桥发起的 `CredentialCall` 只有三种操作：`Load`、`Save`（带 `lease_id` 和 `DeviceConnectCredential`）、`Delete`（带 `lease_id`）；回复为 `Loaded`、`Saved`、`Deleted { existed }` 或 `Failed { error }`，错误只有 `Unavailable`、`Rejected`、`Malformed` 三种（`shared/protocol/src/panel_shell.rs`）。页面导航或重载时，宿主会使现有凭据租约失效（`CredentialService::invalidate`）。
+原生 Remote Panel 通过 `aleph.pair` 授权配对码或 Gateway 令牌。TSX shell 将通过校验的凭据存入 NSH Storage，重启时先尝试已保存的设备令牌，再尝试旧版共享令牌（`interfaces/panel/shell/PairingForm.tsx`）。本地 Desktop IPC 使用操作系统账户认证。Gateway 提供的网页 Panel 通过 `/v1/session` 把凭据换成同源会话。
 
 ### 登录项
 
-`desktop/nsh-shell/src/autostart.rs` 只读取「当前应用」的登录项状态，不是服务端自启，也没有写入入口。状态取值为 `Enabled`、`Disabled`、`RequiresApproval`、`Unavailable { reason }`、`Failed`。非 macOS 平台一律返回 `Unavailable { reason: UnsupportedPlatform }`。
+**设置 → 基础 → 常规 → 开机启动**管理当前桌面应用的登录项。`aleph.autostart.status` 查询状态，`aleph.autostart.set` 写入并读回结果（`desktop/nsh-shell/src/autostart.rs`）。Windows 和 Linux 通过 NSH 的桌面集成报告启用或停用。
 
-macOS 上读的是 `SMAppService::mainAppService().status()`，并先做身份校验：进程必须运行在 `.app` 包里（否则 `NotAppBundle`），包标识必须等于 `APP_ID` 且可执行文件落在 `Contents/MacOS` 下（否则 `IdentityMismatch`），系统需提供 `SMAppService`（macOS 13 起，否则 `ApiUnavailable`）。
+在 macOS 上，宿主先校验应用包和可执行文件的身份，再查询 `SMAppService::mainAppService().status()`。系统可能要求用户批准，当前应用副本或系统版本也可能无法使用登录项。
 
 ## Desktop IPC 与平台支持
 
-Desktop IPC 是 Gateway 的**显式 opt-in 本地只读入口**。代码树里有两个平台形态：Unix 用 Unix domain socket，Windows 用命名管道。两个形态共用同一套帧格式、握手和 RPC 循环，但**生产入口目前只在 Unix 打开**——Windows 上两个 opt-in 命令都会被同一个总闸拒绝。下面先分清两个不同程序的参数，再给跨平台矩阵。
+Desktop IPC 是 Gateway 的**本地 Protocol v1 RPC 入口**。Unix 上可用命令行显式打开监听器，Bundled 桌面启动也可创建专用端点。Windows 命名管道已有实现，受生产可用性开关约束。获授权的 Panel 可通过 Protocol v1 方法白名单写入设置。
 
 ### 只读 IPC 状态查询
 
@@ -88,7 +88,7 @@ Desktop IPC 是 Gateway 的**显式 opt-in 本地只读入口**。代码树里�
 
 服务端侧的开关是 `aleph-server` 的 `--desktop-ipc <endpoint>`。它和宿主的 `--desktop-ipc-status` 是**两个不同程序的不同参数**：前者让 Gateway 挂载本地监听，后者让宿主读一次状态。
 
-- 参数定义在 `src/bin/aleph-server/cli.rs`：值名是 `ENDPOINT`（commit `5d89d7aff` 之前是 `SOCKET_PATH`，因为 Windows 上它不再是 socket 路径），帮助文本为「Opt in to read-only Desktop IPC at an explicit local endpoint」，并说明「Unix requires a fresh absolute socket path in a caller-owned 0700 directory. The server leaves the Unix socket entry after exit.」。
+- 参数在 `src/bin/aleph-server/cli.rs` 中定义为 `ENDPOINT`。Unix 需要在调用方拥有、权限为 `0700` 的目录中提供一个尚未存在的绝对 socket 路径。服务退出后会保留 socket 条目。宿主状态命令只调用 `health`，其他客户端可以通过同一个监听器调用获授权的 Protocol v1 方法。。
 - 入口校验在 `src/bin/aleph-server/main.rs`：带了这个参数时，先判客户端侧总闸 `aleph_client::local_ipc::AVAILABLE`，为假就返回 `Desktop IPC is unavailable on this platform`；再判命令必须是 `start`（或缺省），否则返回 `--desktop-ipc is only available when starting the Gateway`；Windows 分支随后才调 `aleph_client::local_ipc::windows::validate_endpoint` 做命名管道端点校验。
 - 挂载路径在 `src/gateway/server/mod.rs` 的 `run_with_desktop_ipc`：它同样以 `AVAILABLE` 为前提，为假时返回 `Desktop IPC is unavailable on this platform`；为真时走 `run_with_desktop_ipc_ready`，其中调用 `src/gateway/server/connection/local_ipc.rs` 的 `bind`——先过端点校验再绑定；注释写明绑定不会替换已占用的条目，目录由调用方提供，Gateway 绑定之后不再改动目录内容。
 
