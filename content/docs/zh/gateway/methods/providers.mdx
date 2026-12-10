@@ -185,7 +185,7 @@ description: "AI 模型提供商配置 RPC 方法"
 
 | 命名空间 | 方法 |
 |------|------|
-| `embedding_providers.*` | `list` / `get` / `add` / `update` / `remove` / `setActive` / `test` / `presets` |
+| `embedding_providers.*` | `list` / `get` / `add` / `update` / `remove` / `setActive` / `test` / `presets` / `runtimeStatus` |
 | `generation_providers.*` | `list` / `get` / `create` / `update` / `delete` / `setDefault` / `test` / `voices` / `list_presets` |
 | `rerank_config.*` | `get` / `update` / `test` |
 | `runtimes.*` | `list` / `refresh` / `install` |
@@ -200,6 +200,36 @@ description: "AI 模型提供商配置 RPC 方法"
 | `acp.*` | `list` / `get` / `create` / `update` / `delete` / `test` / `set_enabled` / `presets` / `presets_meta` / `acp.sessions.list` / `acp.sessions.cancel` / `acp.sessions.shutdown`(它们属于 `acp.*` 命名空间,不是顶层 `sessions.*`;`cancel` 是协作式取消、即发即忘,`shutdown` 终止 (harness, cwd, name) 对应的 ACP 会话且幂等;仅在构造了 `AcpAdapterManager` 时) |
 
 每个子命名空间遵循相同的 vault-backed 模式(API 密钥和密钥值位于 `ai:<name>` / `embed:<id>` / `gen:<id>` / `web_fetch:<backend>` / `search:<backend>`,永远不会出现在持久化配置中)。
+
+### embedding_providers.runtimeStatus
+
+对照「保存的配置」与「运行时实际加载的」embedding provider。operator 专用(`Class::Admin`)。
+
+**响应:**
+
+```json
+{
+  "saved_selector": "openai",
+  "desired_provider_id": "openai",
+  "live_provider_id": "openai",
+  "state": "ready"
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `saved_selector` | 配置里保存的 active provider id |
+| `desired_provider_id` | 解析后真正应当生效的 provider(`memory::embedding_resolver::resolve(settings).effective`) |
+| `live_provider_id` | 运行时当前加载的 provider id |
+| `state` | `ready` / `restart_required` / `unavailable` |
+
+三种状态的判定依据：
+
+- `ready`：desired 与 live 是同一个 provider，且 vault 里的密钥与 live 配置逐项一致(`same_embedding_inputs` 比较 id、preset 是否带 dimensions 参数、`api_base`、默认模型、`dimensions`、`batch_size`、`timeout_ms`、`max_input_chars` 与密钥本身)。
+- `restart_required`：desired 与 live 不是同一个 provider,或同一个 provider 但参数/密钥有差异——配置改了而运行时还没重载。
+- `unavailable`：没有解析出 desired provider,或 vault 读取失败(读取失败会记一条 `Embedding runtime status could not read the vault` 警告)。
+
+这个方法回答的正是「我改了 embedding 配置,为什么还没生效」:saved 与 desired 相同而 live 不同,就是需要重启或重载的信号。
 
 ## 另请参阅
 

@@ -28,6 +28,40 @@ description: "团队与多代理编排 RPC 方法"
 
 **响应:** `{ "team_id", "name", "leader_id" }`。
 
+#### teams.create_from_template
+
+从模板物化出一个团队。V1 团队创建面**只接受模板物化输入**——参数是 `deny_unknown_fields` 的 `CreateFromTemplateParams`，多传字段直接 `INVALID_PARAMS`；`template` / `team_name` / `idempotency_key` 任一为空都是 `INVALID_PARAMS`（`template, team_name and idempotency_key must not be empty`）。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `template` | string | 是 | 模板名 |
+| `team_name` | string | 是 | 新团队名 |
+| `goal` | string | 否 | 传给模板的初始目标 |
+| `idempotency_key` | string | 是 | 幂等键 |
+
+**响应:** `{ "team_id": "..." }`。处理器内部把请求改写成一次 `tools.invoke{tool_name:"team_from_template"}` 再走生产直连工具路径，因此继承那条路径上的全部硬底线（见下），但**响应被收窄**为只回 `team_id`；模板工具没给出 `team_id` 时是 `INTERNAL_ERROR`（`team_from_template returned no team_id`）。
+
+`tools.invoke` 这条直连路径绕过了 agent 循环的多数关卡（exec tier、`tool_permissions`、确认卡），所以它自带四道硬底线：危险工具与自声明需确认的工具被拒（除非设 `ALEPH_GATEWAY_TOOLS_ALLOW`）、续跑驱动的工具被拒、operator 级工具要求 operator 连接（否则 `AUTH_REQUIRED`）、非 operator 调用方只能用 `MEMBER_ALLOWED_TOOLS` 名单里的工具（当前只有 `team_from_template`）。此外还要过 agent 白名单（`agent_id` 默认 `main`）、capability policy（配了策略就要求走受控分派）与执行账本。
+
+#### teams.create_from_roster
+
+用一份 agent 名册直接建团队，参数是 `deny_unknown_fields` 的 `RosterCreateArgs`。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `leader_id` | string | 是 | 队长 agent id |
+| `member_ids` | string[] | 是 | 成员 agent id 列表（非空） |
+| `team_name` | string | 否 | 团队名 |
+| `idempotency_key` | string | 是 | 幂等键（不能为空） |
+
+名册校验（`validate_roster_agents`）把队长与成员当作一个集合逐个查配置，**不回退到默认 agent**——伪造的 id 直接 `INVALID_PARAMS`（`unavailable roster agent: <id>`）；调用方对该 agent 的准入不成立则是 `roster agent is not admitted: <id>`；队长的 `team_create` 不在其白名单里则是 `team_create not allowed for leader`；空 id 或重复 id 则是 `empty or duplicate roster agent`；`idempotency_key` 为空或成员列表为空则是 `idempotency_key and members must not be empty`。
+
+**响应:** `{ "team_id": "..." }`；工具没返回 `team_id` 时是 `INTERNAL_ERROR`（`team_create returned no team_id`）。
+
+这条路径与 `teams.create_from_template` 不同：它不经过 `tools.invoke` 的通用分派，而是把名册放进 task-local `ROSTER_INGRESS` 后调用 `team_create` 工具——**没有任何 JSON 参数能选中这个注册表分支**。名册分支在 `team_create` 被 policy 配置（要求受控分派）时直接拒绝（`team_create capability requires controlled dispatch`）；执行期还会复查取消标记与 policy，一旦准入被撤销就返回 `PermissionDenied`（`roster creation admission revoked`）。
+
+两条创建方法的可见性处理也不同：`teams.create_from_roster` 在 `method_visibility.rs` 里登记为 `KeyChecked`（注释：创建时要检查调用方对每个被选 agent 的准入），并且要求调用方是已绑定的连接（viewer 连接会被直接拒绝）；`teams.create_from_template` 则与 `teams.create`、`teams.list_templates` 一样**故意不登记**——创建类方法没有可寻址的既有记录可查。
+
 #### teams.get
 
 获取团队的完整记录(团队、成员、任务)。

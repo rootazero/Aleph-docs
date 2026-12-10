@@ -115,6 +115,25 @@ Cancel a running reembed.
 
 **Response:** `{ "status": "cancelled" }` on success; `-32001: No reembed task is running` when no reembed is in flight.
 
+### memory.reembed.status
+
+Report the state of a reembed migration. `task_id` is optional: without it the call returns the running migration, or the most recently finished one when nothing is running; with it the call matches that one task only.
+
+| Parameter | Type | Required | Description |
+|----------|------|----------|------------|
+| `task_id` | string | no | Look up this one reembed task |
+
+**Response:** four shapes, one per state:
+
+| Case | Response |
+|------|----------|
+| Running | `{ "status": "running", "task_id": "...", "cancelling": false }`; when progress has `total > 0` it also carries `progress: { "phase", "total", "completed", "failed" }` |
+| Finished | `{ "status": "finished", "task_id": "...", "outcome": { ... } }` |
+| A `task_id` was given but matches nothing | `{ "status": "not_found" }` |
+| No `task_id` was given and there is neither a running nor a finished record | `{ "status": "idle" }` |
+
+`cancelling` is the live value of the cancel flag: after `memory.reembed.cancel` it flips to `true` before the migration actually stops. This method is handled ahead of the memory runtime's admission check, so it can still answer "is a migration in flight?" when the memory backend is unavailable.
+
 ### memory.retrieve_with_trace
 
 Run the real `NoteFactRetrieval` scoring pipeline and return results plus per-stage telemetry, so a debug panel can see why a fact did or did not surface.

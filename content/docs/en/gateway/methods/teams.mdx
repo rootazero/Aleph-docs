@@ -28,6 +28,40 @@ Create a persistent team. The leader is auto-enrolled with `role="leader"`. `aut
 
 **Response:** `{ "team_id", "name", "leader_id" }`.
 
+#### teams.create_from_template
+
+Materialize a team from a template. The V1 team-creation surface accepts **template materialization inputs only** — the parameters are a `deny_unknown_fields` `CreateFromTemplateParams`, so an extra field is `INVALID_PARAMS`; a blank `template`, `team_name`, or `idempotency_key` is `INVALID_PARAMS` (`template, team_name and idempotency_key must not be empty`).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|------------|
+| `template` | string | yes | Template name |
+| `team_name` | string | yes | Name for the new team |
+| `goal` | string | no | Initial goal handed to the template |
+| `idempotency_key` | string | yes | Idempotency key |
+
+**Response:** `{ "team_id": "..." }`. The handler rewrites the request into a `tools.invoke{tool_name:"team_from_template"}` call and then takes the production direct-tool path, so it inherits every hard floor on that path (below) — but the **response is narrowed** to `team_id`; when the template tool returns no `team_id`, the error is `INTERNAL_ERROR` (`team_from_template returned no team_id`).
+
+That direct `tools.invoke` path skips most of the agent loop's gates (exec tier, `tool_permissions`, the confirmation card), so it carries four hard floors of its own: dangerous and self-declared confirmation-gated tools are refused (unless `ALEPH_GATEWAY_TOOLS_ALLOW` is set), continuation-driven tools are refused, operator-tier tools require an operator connection (otherwise `AUTH_REQUIRED`), and a non-operator caller may only invoke tools named in `MEMBER_ALLOWED_TOOLS` (currently just `team_from_template`). On top of that come the agent allowlist (`agent_id` defaults to `main`), the capability policy (a configured policy demands controlled dispatch), and the execution journal.
+
+#### teams.create_from_roster
+
+Create a team directly from a roster of agents. The parameters are a `deny_unknown_fields` `RosterCreateArgs`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|------------|
+| `leader_id` | string | yes | Leader agent id |
+| `member_ids` | string[] | yes | Member agent ids (non-empty) |
+| `team_name` | string | no | Team name |
+| `idempotency_key` | string | yes | Idempotency key (non-blank) |
+
+Roster validation (`validate_roster_agents`) treats the leader and the members as one set and looks up each agent's config, **never falling back to the default agent** — a spoofed id is `INVALID_PARAMS` (`unavailable roster agent: <id>`); an agent the caller is not admitted to is `roster agent is not admitted: <id>`; a leader whose allowlist lacks `team_create` is `team_create not allowed for leader`; a blank or duplicate id is `empty or duplicate roster agent`; a blank `idempotency_key` or an empty member list is `idempotency_key and members must not be empty`.
+
+**Response:** `{ "team_id": "..." }`; when the tool returns no `team_id`, the error is `INTERNAL_ERROR` (`team_create returned no team_id`).
+
+This path differs from `teams.create_from_template`: it does not go through generic `tools.invoke` dispatch. The roster is placed in the task-local `ROSTER_INGRESS` and the `team_create` tool is called directly — **no JSON argument can select that registry branch**. The roster branch refuses outright when `team_create` is policy-configured for controlled dispatch (`team_create capability requires controlled dispatch`), and during execution it re-checks the cancel token and the policy, returning `PermissionDenied` (`roster creation admission revoked`) if admission was revoked.
+
+The two creation methods also differ in visibility handling: `teams.create_from_roster` is registered as `KeyChecked` in `method_visibility.rs` (the comment reads: creation checks the caller's admission to every selected agent), and it requires a bound connection (a viewer connection is denied outright); `teams.create_from_template` is **deliberately unregistered**, like `teams.create` and `teams.list_templates` — creation methods have no addressed existing record to check.
+
 #### teams.get
 
 Fetch a team's full record (team, members, and tasks).

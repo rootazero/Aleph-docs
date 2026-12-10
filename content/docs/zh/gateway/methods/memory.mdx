@@ -115,6 +115,25 @@ description: "记忆流水线 RPC 方法"
 
 **响应:** 成功时 `{ "status": "cancelled" }`;当没有 reembed 在运行时返回 `-32001: No reembed task is running`。
 
+### memory.reembed.status
+
+查询 reembed 迁移的当前状态。`task_id` 可选：不带时返回当前正在跑的任务，没有在跑的任务则退回最近一次已完成的任务；带 `task_id` 时只匹配那一个任务。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `task_id` | string | 否 | 只查这一个 reembed 任务 |
+
+**响应:** 按状态分四种：
+
+| 情况 | 响应 |
+|------|------|
+| 正在运行 | `{ "status": "running", "task_id": "...", "cancelling": false }`；当进度里 `total > 0` 时额外带 `progress: { "phase", "total", "completed", "failed" }` |
+| 已完成 | `{ "status": "finished", "task_id": "...", "outcome": { ... } }` |
+| 指定了 task_id 但查不到 | `{ "status": "not_found" }` |
+| 没指定 task_id 且既无运行也无完成记录 | `{ "status": "idle" }` |
+
+`cancelling` 是取消标记的实时值：调用 `memory.reembed.cancel` 之后、迁移真正停下来之前，它会先变成 `true`。这条方法在内存运行时的准入检查之前处理，所以即使内存后端不可用，也能问出「有没有迁移在跑」。
+
 ### memory.retrieve_with_trace
 
 运行真实的 `NoteFactRetrieval` 评分流水线,返回结果加上每阶段遥测,这样调试面板能看到某个事实为何浮现或未浮现。

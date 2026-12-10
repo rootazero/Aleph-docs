@@ -5,7 +5,7 @@ description: "面向聊天客户端的高层 RPC 方法：发送、中止、历�
 
 `chat.*` 是**面向聊天客户端的高层封装**，实现位于 `src/gateway/handlers/chat.rs`。它们不是另一套执行引擎——底层复用 [`agent.*`](./agent) 的执行适配器（`AgentRunManager`），只是把参数与响应收敛成聊天场景更简单的形状。
 
-方法全集见 `src/gateway/method_census.rs` 的 `RPC_METHOD_CENSUS`，七个方法全部为 `Class::Open`：
+方法全集见 `src/gateway/method_census.rs` 的 `RPC_METHOD_CENSUS`，十一个方法全部为 `Class::Open`（其中 `chat.transcript_details` 由协议 crate 的常量 `CHAT_TRANSCRIPT_DETAILS_METHOD` 登记）：
 
 | 方法 | 用途 |
 |---|---|
@@ -16,6 +16,9 @@ description: "面向聊天客户端的高层 RPC 方法：发送、中止、历�
 | `chat.rewind` | 从指定事件序号起回退对话（编辑重发的服务端一半） |
 | `chat.context_estimate` | 估算会话下一次 prompt 的上下文占用 |
 | `chat.transcript_details` | 按 run id 取回工具调用的**呈现层**变更（V1 聊天面板用） |
+| `chat.queue.withdraw` | 撤回面板草稿（转为可恢复，或直接丢弃） |
+| `chat.queue.recovery.read` | 分块读取可恢复草稿的内容 |
+| `chat.queue.recovery.ack` | 确认一次恢复，停止重复投递 |
 
 ## chat.send
 
@@ -141,6 +144,61 @@ description: "面向聊天客户端的高层 RPC 方法：发送、中止、历�
 
 这份投影由同一个共享模型绘制：[会话呈现](../../concepts/conversation-presentation)介绍了两个客户端共同渲染的行、工具分组、diff 行号槽与会话计划。
 
+## 聊天队列（忙时队列）
+
+会话正在跑 run 时，新消息不会被丢弃，而是进入**忙时队列**（`src/gateway/busy_queue/`）。下面三个方法构成队列的恢复面：撤回面板草稿、分块读回可恢复的草稿、确认一次恢复。它们都是 `Class::Open`，也都按 `session_key` 做可见性检查。
+
+三个方法共享同一组前置条件：
+
+- `session_key` 必须是规范 session key——`SessionKey::from_key_string` 解析后必须与原文逐字相同，否则按「找不到」处理。
+- 会话必须对调用方可见（`visibility::session_visible`）。不可见时返回 not-found 响应而不是「无权限」：调用方不该靠错误码区分「不存在」和「不归你」。
+- 运行期必须真的支持队列（`AgentRunManager::supports_chat_queue()`）。不支持时返回服务不可用（`Chat queue is unavailable`），而不是伪造一个空结果。
+- `run_id` 与 `idempotency_key` 必须是合法操作键：非空、不超过 256 字节、不含控制字符，否则 `INVALID_PARAMS`（`Invalid queue operation key`）。
+
+### chat.queue.withdraw
+
+撤回一个尚未启动的面板草稿。`action` 决定撤回后草稿的去向：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `session_key` | string | 是 | 规范 session key |
+| `run_id` | string | 是 | 要撤回的草稿 run id |
+| `action` | string | 是 | `edit`（转为可恢复草稿）或 `remove`（直接丢弃），对应 `busy_queue::recovery::WithdrawAction` |
+| `idempotency_key` | string | 是 | 幂等键；重复提交返回同一结果 |
+
+**响应:**
+
+- `action` 为 `edit` 时：`{ "status": "recoverable", "recovery_id": String, "byte_len": number }`。`recovery_id` 是随后两个恢复方法要用的句柄。
+- `action` 为 `remove` 时：`{ "status": "removed" }`。
+
+`edit` 会把整份草稿（消息与附件的 base64）编码成一份恢复载荷，因此有两道硬预算：附件字节必须在内存里仍在（否则返回 `Draft attachment bytes are unavailable; draft was kept queued`，草稿保持在队列里），恢复区也必须有容量（否则返回 `Draft recovery is full; draft was kept queued`）。草稿已经开始运行时不能撤回（`This draft has already started and cannot be withdrawn`）。
+
+### chat.queue.recovery.read
+
+分块读回一份可恢复草稿的内容。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `session_key` | string | 是 | 规范 session key |
+| `recovery_id` | string | 是 | 恢复句柄，来自 `chat.queue.withdraw` |
+| `offset` | number | 是 | 起始字节偏移 |
+
+**响应:** `{ "offset": number, "data_base64": string, "next_offset": number | null }`。`next_offset` 为 `null` 表示这是最后一块；偏移越界返回 `INVALID_PARAMS`（`Invalid recovery offset`）。
+
+### chat.queue.recovery.ack
+
+确认一次恢复，让这份草稿不再被重复投递。确认之后草稿从恢复区移除。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `session_key` | string | 是 | 规范 session key |
+| `recovery_id` | string | 是 | 恢复句柄 |
+| `idempotency_key` | string | 是 | 幂等键 |
+
+**响应:** `{ "status": "acknowledged" }`。重复确认同一 `idempotency_key` 返回同一结果，不会二次删除。
+
+队列拒绝（`recovery::REFUSED`，即 `Queued draft is unavailable`）时统一按 not-found 返回；其余失败是 `INVALID_PARAMS`。
+
 ## 可见性
 
-七个方法在 `src/gateway/method_visibility.rs` 里都是 `Treatment::KeyChecked`——是否能调用取决于调用方对目标会话的可见性，而不是方法本身是否公开。相关说明见 [JSON-RPC 错误模型](/zh/api/jsonrpc)。
+除 `chat.models.list`（`Treatment::OrgShared`）外，其余十个方法在 `src/gateway/method_visibility.rs` 里都是 `Treatment::KeyChecked`——是否能调用取决于调用方对目标会话的可见性，而不是方法本身是否公开。相关说明见 [JSON-RPC 错误模型](/zh/api/jsonrpc)。

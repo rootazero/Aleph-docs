@@ -185,7 +185,7 @@ Read the current OAuth state. If the cached token is expired, attempts a refresh
 
 | Namespace | Methods |
 |-----------|---------|
-| `embedding_providers.*` | `list` / `get` / `add` / `update` / `remove` / `setActive` / `test` / `presets` |
+| `embedding_providers.*` | `list` / `get` / `add` / `update` / `remove` / `setActive` / `test` / `presets` / `runtimeStatus` |
 | `generation_providers.*` | `list` / `get` / `create` / `update` / `delete` / `setDefault` / `test` / `voices` / `list_presets` |
 | `rerank_config.*` | `get` / `update` / `test` |
 | `runtimes.*` | `list` / `refresh` / `install` |
@@ -200,6 +200,36 @@ Read the current OAuth state. If the cached token is expired, attempts a refresh
 | `acp.*` | `list` / `get` / `create` / `update` / `delete` / `test` / `set_enabled` / `presets` / `presets_meta` / `acp.sessions.list` / `acp.sessions.cancel` / `acp.sessions.shutdown` (they belong to the `acp.*` namespace, not the top-level `sessions.*`; `cancel` is a cooperative fire-and-forget cancel, `shutdown` kills the ACP session for (harness, cwd, name) and is idempotent; only if an `AcpAdapterManager` was built) |
 
 Each sub-namespace follows the same vault-backed pattern (API keys and secrets live in `ai:<name>` / `embed:<id>` / `gen:<id>` / `web_fetch:<backend>` / `search:<backend>`, never in the persisted config).
+
+### embedding_providers.runtimeStatus
+
+Compare the embedding provider in the saved config with the one the runtime actually loaded. Operator-only (`Class::Admin`).
+
+**Response:**
+
+```json
+{
+  "saved_selector": "openai",
+  "desired_provider_id": "openai",
+  "live_provider_id": "openai",
+  "state": "ready"
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `saved_selector` | The active provider id stored in the config |
+| `desired_provider_id` | The provider that should actually take effect (`memory::embedding_resolver::resolve(settings).effective`) |
+| `live_provider_id` | The provider id the runtime currently loaded |
+| `state` | `ready` / `restart_required` / `unavailable` |
+
+The three states are decided like this:
+
+- `ready`: desired and live are the same provider, and the vault secret matches the live config field by field (`same_embedding_inputs` compares the id, whether the preset sends the dimensions parameter, `api_base`, the default model, `dimensions`, `batch_size`, `timeout_ms`, `max_input_chars`, and the key itself).
+- `restart_required`: desired and live are different providers, or the same provider with changed parameters or key — the config changed but the runtime has not reloaded it.
+- `unavailable`: no desired provider resolved, or the vault read failed (a failed read logs an `Embedding runtime status could not read the vault` warning).
+
+This method answers exactly the question "I changed the embedding config, why has it not taken effect?": when saved and desired agree but live differs, that is the signal that a restart or reload is needed.
 
 ## See Also
 

@@ -5,7 +5,7 @@ description: "High-level RPC methods for chat clients: send, abort, history, cle
 
 `chat.*` are **high-level wrappers for chat-facing clients**, implemented in `src/gateway/handlers/chat.rs`. They are not a second execution engine — they reuse the execution adapter behind [`agent.*`](./agent) (`AgentRunManager`), narrowing the parameters and responses into shapes that fit chat.
 
-The full set lives in `RPC_METHOD_CENSUS` (`src/gateway/method_census.rs`); all seven methods are `Class::Open`:
+The full set lives in `RPC_METHOD_CENSUS` (`src/gateway/method_census.rs`); all eleven methods are `Class::Open` (`chat.transcript_details` is registered through the protocol crate's `CHAT_TRANSCRIPT_DETAILS_METHOD` constant):
 
 | Method | Purpose |
 |---|---|
@@ -16,6 +16,9 @@ The full set lives in `RPC_METHOD_CENSUS` (`src/gateway/method_census.rs`); all 
 | `chat.rewind` | Drop the conversation from a given event seq onward (server half of edit-and-resend) |
 | `chat.context_estimate` | Estimate the next prompt's context occupancy |
 | `chat.transcript_details` | Fetch the **presentation-layer** changes of tool calls by run id (for the V1 chat panel) |
+| `chat.queue.withdraw` | Withdraw a panel draft (make it recoverable, or drop it) |
+| `chat.queue.recovery.read` | Read a recoverable draft back in chunks |
+| `chat.queue.recovery.ack` | Acknowledge one recovery so it is not redelivered |
 
 ## chat.send
 
@@ -141,6 +144,61 @@ The same presentation data is pushed on a connection under the `stream.chat_tool
 
 The projection is painted by one shared model: [Conversation Presentation](../../concepts/conversation-presentation) describes the rows, the tool groups, the diff gutter, and the session plan that both clients render.
 
+## Chat Queue (Busy Queue)
+
+While a session is running a turn, a new message is not dropped — it enters the **busy queue** (`src/gateway/busy_queue/`). The three methods below form its recovery surface: withdraw a panel draft, read a recoverable draft back in chunks, and acknowledge one recovery. All three are `Class::Open`, and all three check visibility against `session_key`.
+
+They share the same preconditions:
+
+- `session_key` must be a canonical session key — `SessionKey::from_key_string` must parse it and reproduce the input verbatim, otherwise it is treated as not found.
+- The session must be visible to the caller (`visibility::session_visible`). An invisible session returns a not-found response rather than a permission error: callers should not be able to tell "does not exist" from "not yours" by error code.
+- The runtime must actually support the queue (`AgentRunManager::supports_chat_queue()`). When it does not, the call returns service unavailable (`Chat queue is unavailable`) instead of fabricating an empty result.
+- `run_id` and `idempotency_key` must be valid operation keys: non-empty, at most 256 bytes, no control characters — otherwise `INVALID_PARAMS` (`Invalid queue operation key`).
+
+### chat.queue.withdraw
+
+Withdraw a panel draft that has not started yet. `action` decides where the draft goes after the withdrawal:
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `session_key` | string | yes | Canonical session key |
+| `run_id` | string | yes | Run id of the draft to withdraw |
+| `action` | string | yes | `edit` (turn it into a recoverable draft) or `remove` (drop it), matching `busy_queue::recovery::WithdrawAction` |
+| `idempotency_key` | string | yes | Idempotency key; a repeated call returns the same result |
+
+**Response:**
+
+- With `action` `edit`: `{ "status": "recoverable", "recovery_id": String, "byte_len": number }`. `recovery_id` is the handle the two recovery methods use.
+- With `action` `remove`: `{ "status": "removed" }`.
+
+`edit` encodes the whole draft (message plus base64 attachments) into one recovery payload, so two hard budgets apply. The attachment bytes must still be in memory (otherwise `Draft attachment bytes are unavailable; draft was kept queued`, and the draft stays queued), and the recovery area must have room (otherwise `Draft recovery is full; draft was kept queued`). A draft that already started cannot be withdrawn (`This draft has already started and cannot be withdrawn`).
+
+### chat.queue.recovery.read
+
+Read one recoverable draft back, in chunks.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `session_key` | string | yes | Canonical session key |
+| `recovery_id` | string | yes | Recovery handle from `chat.queue.withdraw` |
+| `offset` | number | yes | Starting byte offset |
+
+**Response:** `{ "offset": number, "data_base64": string, "next_offset": number | null }`. A `null` `next_offset` marks the last chunk; an out-of-range offset returns `INVALID_PARAMS` (`Invalid recovery offset`).
+
+### chat.queue.recovery.ack
+
+Acknowledge one recovery so the draft is not delivered again. The draft leaves the recovery area once acknowledged.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `session_key` | string | yes | Canonical session key |
+| `recovery_id` | string | yes | Recovery handle |
+| `idempotency_key` | string | yes | Idempotency key |
+
+**Response:** `{ "status": "acknowledged" }`. Repeating the same `idempotency_key` returns the same result and does not delete anything twice.
+
+A queue refusal (`recovery::REFUSED`, i.e. `Queued draft is unavailable`) is reported as not found; every other failure is `INVALID_PARAMS`.
+
 ## Visibility
 
-All seven methods are `Treatment::KeyChecked` in `src/gateway/method_visibility.rs` — whether a call succeeds depends on the caller's visibility into the target session, not on the method being public. See [JSON-RPC error model](/api/jsonrpc).
+Except for `chat.models.list` (`Treatment::OrgShared`), the other ten methods are `Treatment::KeyChecked` in `src/gateway/method_visibility.rs` — whether a call succeeds depends on the caller's visibility into the target session, not on the method being public. See [JSON-RPC error model](/api/jsonrpc).
