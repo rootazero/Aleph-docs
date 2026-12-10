@@ -14,7 +14,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | English | 中文 | 定义 |
 |---------|---------|------------|
 | **Agent** | 智能体 | 具有特定配置（模型、工具、提示词）的 AI 实例 |
-| **Harness** | 执行驱动 | 驱动 Agent 执行的 Think→Act 循环 |
+| **Harness** | 执行驱动 | 驱动 Agent 执行的 Think→Act 循环；见[执行驱动架构](/zh/architecture/harness) |
 | **Thinker** | 思考器 | LLM 交互层——提示词构建、模型路由、流式传输 |
 | **Orchestrator** | 编排器 | 解析 AgentDef + FlowSpec，组装依赖，调度到 Harness |
 | **Gateway** | 网关 | WebSocket 控制平面——路由、会话、事件、认证 |
@@ -86,6 +86,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | **Builtin Tool** | 内置工具 | 原生 Rust 工具实现 |
 | **MCP Tool** | MCP 工具 | 通过 Model Context Protocol 的外部工具 |
 | **Extension Tool** | 扩展工具 | 插件提供的工具（WASM / Node.js） |
+| **Plugin** | 插件 | 扩展宿主加载的包（运行时 `PluginKind {Wasm, Mcp, Static}`，见 `src/extension/types/plugins.rs`）：它只持有部署与生命周期状态，它提供的 Tool 由 `RuntimeOwner` 写进 `ToolHandlerRegistry`；参见[插件工具与能力契约](/zh/capabilities/plugin-package) |
 | **Skill** | 技能 | 添加工具的学习或安装能力 |
 | **Skill System** | 技能系统 | 技能发现、注册和生命周期的框架 |
 | **Tool Registry** | 工具注册表 | `ToolHandlerRegistry`（`src/tools/registry.rs`）——描述符驱动的工具真值源；模型可见的工具定义只是它的投影，不是第二套来源 |
@@ -140,7 +141,10 @@ description: "Aleph 概念的标准化术语和翻译"
 | **OwnershipChange** | 归属变更 | 能力归属的变更事件 |
 | **Backend / BackendLease** | 后端 / 后端租约 | 能力的实际实现来源及其租约；`BackendSourceEvidence` 记录来源证据（`src/capability/backend.rs`、`facade.rs`） |
 | **PolicyDenial** | 策略拒绝 | 策略引擎拒绝一次能力调用的结果（`src/capability/policy_runtime.rs`） |
-| **Zahir** | Zahir | 能力解析与分发的唯一活动宿主：`ZahirFacade`（`src/capability/zahir_facade.rs`）组合工具后端适配器（可调用工具的唯一真值源）与 `OwnershipTree`（归属 / 撤销 / 释放的唯一真值源），不持有第二套描述符或处理器表 |
+| **Zahir** | Zahir | 能力解析与分发的唯一活动宿主：`ZahirFacade`（`src/capability/zahir_facade.rs`）组合工具后端适配器（可调用工具的唯一真值源）与 `OwnershipTree`（归属 / 撤销 / 释放的唯一真值源），不持有第二套描述符或处理器表；见[能力平面](/zh/capabilities/capability-plane) |
+| **ToolBackendAdapter** | 工具后端适配器 | `src/capability/backend.rs`——Zahir 侧把 `ToolHandlerRegistry` 的条目适配成可调用工具的适配器；可调用工具的唯一真值源 |
+| **RuntimeOwner** | 运行时属主 | `src/extension/runtime_owner.rs`——插件运行时的属主：把 WASM 的 Cold 声明与 Ready 处理器写进 `ToolHandlerRegistry` |
+| **Capability Plane** | 能力平面 | Capability、Zahir、Harness、Plugin 的分工面：描述、解析、执行、供给四个方向；见[能力平面](/zh/capabilities/capability-plane) |
 | **Slot API** | 插槽 API | `crates/aleph-slot-api/`：插槽契约的唯一权威（错误、文本、工具、搜索 / 嵌入、频道、审批、取消、webhook、AI provider）。**无 I/O、无平台、无 LLM**，依赖方向单向：`alephcore → aleph-slot-api` |
 | **Capability Census** | 能力普查 | `src/capability/census.rs`——能力成员资格是**派生**出来的：一个句柄属于某个能力，当且仅当安装它的那份代码自己安装该能力；这份名单从不是手写的 |
 | **VersionedRegistry** | 版本化注册表 | `src/capability/versioned_registry.rs`——核心专用的不可变版本化状态发布原语，带重入保护（`ReentrancyGuard`） |
@@ -334,7 +338,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | Capability 生命周期状态机 | 能力解析结果 + 投影宿主 | 生命周期、激活、审计、授予与环境模块已删除；能力归属改由 `src/capability/ownership.rs` 与 `src/capability/projection_host.rs` 承担 |
 | `teams.run` | `teams.chat.send` / 协调任务 | 该方法从不存在——团队使用聊天线程 + 任务 |
 | `coordination: sequential\|parallel\|hierarchical` | 团队战略协调（队长先行规划） | 协调模式纯属虚构 |
-| DiminishingReturnsDetector | （已移除） | harness ratchet 收紧至当前 `CEILING`（`src/harness/tests/budget.rs:795`）；该硬停违反 R10 |
+| DiminishingReturnsDetector | （已移除） | harness ratchet 收紧至当前 `CEILING`（`src/harness/tests/budget.rs:825`）；该硬停违反 R10 |
 | Telegram 本地 pairing store | 路由器单源 pairing store | 频道本地 store 从未生效 |
 | Discord 平行嵌套配置层 | 路由器单源配置 | 平行层已删除 |
 | Provider 故障转移深克隆全会话 | 原子 regen marker + 单次克隆 | 性能/正确性修复 |

@@ -80,6 +80,23 @@ description: "查阅插件目录的清单格式、归一化字段与加载边界
 
 插件行通过 `import_diagnostics` 报告跳过的资源，包括 Pi 的可执行扩展或主题，以及 DeepSeek Harness 的运行时节点或动态 YAML。启用的 MCP 贡献遵守既有的就绪、信任和网络策略。支持的导入格式见 `docs/reference/PLUGIN_SYSTEM.md`。
 
+## 插件工具与能力契约
+
+插件的独立工具不走旁路：它们经能力契约发布，与内置工具共用同一份注册表。四个概念的分工见[能力平面](./capability-plane)。
+
+| 规则 | 含义 |
+|---|---|
+| 包只管部署与生命周期 | 安装包持有部署与生命周期状态；包中可独立发现和调用的 Tool 通过 Capability 契约发布。`RuntimeOwner` 把 WASM 的 Cold 声明与 Ready 处理器写入 `ToolHandlerRegistry`，获批的 Pi 命令由同一个注册表发布（`src/tools/registry.rs`）。 |
+| 每条 Tool 带身份 | 每条 Tool 记录携带 `PluginInstanceKey` 和逻辑名；已安装项目包的遮蔽状态随同一个注册修订发布。 |
+| Agent 读一整份修订 | Agent 从 `ProjectionHost` 读取一个完整修订（`src/capability/projection_host.rs`），而不是拼接多次增量。 |
+| 整包遮蔽 | 在授权项目中，已安装的同 ID 项目包遮蔽整个全局包，包括项目包停用或没有 Tool 的情况。 |
+| 名字冲突有定序 | 逻辑名冲突时保留内置工具优先和插件排序规则；一次请求共用 Agent 与 slash-skill 的名称限制；派发校验快照中的规范名与注册身份（`src/tools/scoped/dispatch.rs`）。 |
+| Cold 可就地升格 | 同一个 Cold owner 可以在首次调用时晋升到 Ready；重载更换注册身份后，旧请求必须重新投影。 |
+
+卸载是一次修订。项目包卸载时，目录投影保留提交前的完整 Tool 与遮蔽状态，实时准入在停止时拒绝调用；卸载扫描直接检查授权项目的两个托管目录。成功后，撤销 Tool 与更新遮蔽状态在同一修订生效。若清理失败，已停止的 Tool 撤销，项目包继续遮蔽（`src/extension/lifecycle.rs`）。
+
+MCP 客户端看得见可见性变化。静态插件改变可见工具集合时，授权的 MCP SSE 客户端收到 `notifications/tools/list_changed`，下一次 `tools/list` 返回更新后的目录；目录没有变化时不发通知（`src/gateway/mcp_face/mod.rs`）。
+
 ## 原生插件宿主
 
 插件不必跑在 Core 内部，也可以跑在外部智能体宿主里。插件包在 `alephNative` 中声明宿主，操作员再告诉 Aleph 该宿主需要哪些可执行文件。

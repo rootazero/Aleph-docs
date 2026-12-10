@@ -14,7 +14,7 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 | English | Chinese | Definition |
 |---------|---------|------------|
 | **Agent** | 智能体 | An AI instance with a specific configuration (model, tools, prompts) |
-| **Harness** | 执行驱动 | The Think→Act loop that drives agent execution |
+| **Harness** | 执行驱动 | The Think→Act loop that drives agent execution; see [Harness architecture](/architecture/harness) |
 | **Thinker** | 思考器 | The LLM interaction layer — prompt building, model routing, streaming |
 | **Orchestrator** | 编排器 | Resolves AgentDef + FlowSpec, assembles dependencies, dispatches to Harness |
 | **Gateway** | 网关 | WebSocket control plane — routing, sessions, events, authentication |
@@ -86,6 +86,7 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 | **Builtin Tool** | 内置工具 | Native Rust tool implementation |
 | **MCP Tool** | MCP 工具 | External tool via Model Context Protocol |
 | **Extension Tool** | 扩展工具 | Plugin-provided tool (WASM / Node.js) |
+| **Plugin** | 插件 | A package loaded by the extension host (runtime `PluginKind {Wasm, Mcp, Static}`, see `src/extension/types/plugins.rs`): it holds deployment and lifecycle state only, and the tools it provides reach `ToolHandlerRegistry` through its `RuntimeOwner`. See [Plugin tools and the capability contract](/capabilities/plugin-package) |
 | **Skill** | 技能 | A learned or installed capability that adds tools |
 | **Skill System** | 技能系统 | Framework for skill discovery, registration, and lifecycle |
 | **Tool Registry** | 工具注册表 | `ToolHandlerRegistry` (`src/tools/registry.rs`) — the descriptor-backed source of truth for tools; the tool definition the model sees is a projection of it, not a second source |
@@ -140,7 +141,10 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 | **OwnershipChange** | 归属变更 | The event emitted when a capability's ownership changes |
 | **Backend / BackendLease** | 后端 / 后端租约 | Where a capability is actually implemented, and the lease on it; `BackendSourceEvidence` records the source evidence (`src/capability/backend.rs`, `facade.rs`) |
 | **PolicyDenial** | 策略拒绝 | The result of the policy engine refusing a capability call (`src/capability/policy_runtime.rs`) |
-| **Zahir** | Zahir | The one live host for capability resolution and dispatch: `ZahirFacade` (`src/capability/zahir_facade.rs`) composes the tool backend adapter (the single source of truth for callable tools) with the `OwnershipTree` (the single source of truth for ownership / revocation / disposal), and keeps no second descriptor or handler map |
+| **Zahir** | Zahir | The one live host for capability resolution and dispatch: `ZahirFacade` (`src/capability/zahir_facade.rs`) composes the tool backend adapter (the single source of truth for callable tools) with the `OwnershipTree` (the single source of truth for ownership / revocation / disposal), and keeps no second descriptor or handler map; see [Capability Plane](/capabilities/capability-plane) |
+| **ToolBackendAdapter** | 工具后端适配器 | `src/capability/backend.rs` — the Zahir-side adapter that turns `ToolHandlerRegistry` entries into callable tools; the single source of truth for callable tools |
+| **RuntimeOwner** | 运行时属主 | `src/extension/runtime_owner.rs` — the plugin runtime's owner: it writes the WASM Cold declarations and Ready handlers into `ToolHandlerRegistry` |
+| **Capability Plane** | 能力平面 | The division of labour across Capability, Zahir, Harness and Plugin — describing, resolving, executing and supplying. See [Capability Plane](/capabilities/capability-plane) |
 | **Slot API** | 插槽 API | `crates/aleph-slot-api/`: the pure contract authority for the slot API (error, text, tool, search / embedding, channel, approval, cancellation, webhook, AI provider). **No I/O, no platform, no LLM**, with a one-way dependency: `alephcore → aleph-slot-api` |
 | **Capability Census** | 能力普查 | `src/capability/census.rs` — capability membership is **derived**: a handle belongs to a capability exactly when the code that installs it installs that capability; the list is never hand-written |
 | **VersionedRegistry** | 版本化注册表 | `src/capability/versioned_registry.rs` — the core-only immutable publication primitive for versioned state, with reentrancy protection (`ReentrancyGuard`) |
@@ -334,7 +338,7 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 | Capability lifecycle state machine | Capability resolution result + projection host | The lifecycle, activation, audit, grant and ambient modules were removed; capability ownership now lives in `src/capability/ownership.rs` and `src/capability/projection_host.rs` |
 | `teams.run` | `teams.chat.send` / Coord Tasks | Not a method — teams use the chat thread + tasks |
 | `coordination: sequential\|parallel\|hierarchical` | Team Strata (leader-first planning) | Coordination modes were fictional |
-| DiminishingReturnsDetector | (removed) | Harness ratchet tightened to the current `CEILING` (`src/harness/tests/budget.rs:795`); the hard stop inside the loop violates R10 |
+| DiminishingReturnsDetector | (removed) | Harness ratchet tightened to the current `CEILING` (`src/harness/tests/budget.rs:825`); the hard stop inside the loop violates R10 |
 | Telegram local pairing store | Router-singleton pairing store | Channel-local store never took effect |
 | Discord parallel nested config layers | Router-singleton config | Parallel layers removed |
 | Provider failover deep-clone whole session | Atomic regen marker + single clone | Performance and correctness fix |

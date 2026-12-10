@@ -80,6 +80,23 @@ The format adapters in `src/extension/manifest/adapters/` normalize supported pa
 
 The owning plugin row reports skipped resources in `import_diagnostics`, including Pi executable extensions or themes and DeepSeek Harness runtime nodes or dynamic YAML. Enabled MCP contributions use the normal readiness, trust, and network policies. The accepted import formats are documented in `docs/reference/PLUGIN_SYSTEM.md`.
 
+## Plugin tools and the capability contract
+
+A plugin's standalone tools take no side route: they are published through the capability contract and share one registry with built-in tools. See [Capability plane](./capability-plane) for how the four concepts divide the work.
+
+| Rule | What it means |
+|---|---|
+| The package owns deployment and lifecycle only | Installed packages hold deployment and lifecycle state; the Tools inside a package that are independently discoverable and callable are published through the Capability contract. `RuntimeOwner` writes the WASM Cold declarations and Ready handlers to `ToolHandlerRegistry`, and the same registry publishes approved Pi commands (`src/tools/registry.rs`). |
+| Every Tool carries identity | Each Tool record carries a `PluginInstanceKey` and a logical name; the shadowing state of an installed project package travels in the same registry revision. |
+| The Agent reads one complete revision | The Agent reads one complete revision from `ProjectionHost` (`src/capability/projection_host.rs`) instead of stitching several increments together. |
+| Shadowing is package-wide | In its authorized project, an installed project package with the same ID shadows the whole global package, including when the project package is disabled or carries no Tools. |
+| Name collisions have an order | Logical name collisions retain builtin precedence and plugin ordering; one request shares the name restrictions of the Agent and the slash-skill; dispatch checks the canonical name and the registration identity captured in the snapshot (`src/tools/scoped/dispatch.rs`). |
+| A Cold owner promotes on first call | The same Cold owner can be promoted to Ready on its first call; after a reload replaces the registration identity, older requests must be projected again. |
+
+Uninstall is one revision. During a project package uninstall, the catalog projection retains the complete pre-commit Tool and shadowing state, and live admission refuses calls as the producer stops; the uninstall scan checks both managed directories of the authorized project directly. On success, Tool withdrawal and the updated shadowing state take effect in the same revision. If cleanup fails, stopped Tools are withdrawn and the project package continues to shadow (`src/extension/lifecycle.rs`).
+
+MCP clients see visibility changes. When a static plugin changes its visible Tool set, authorized MCP SSE clients receive `notifications/tools/list_changed`, and the next `tools/list` returns the updated catalog; an unchanged catalog produces no notification (`src/gateway/mcp_face/mod.rs`).
+
 ## Native plugin hosts
 
 A plugin can run inside an external agent host instead of inside Core. The package declares the host in `alephNative`, and the operator points Aleph at the executables that host needs.
