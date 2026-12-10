@@ -1,0 +1,69 @@
+---
+title: 能力平面
+description: Harness、Zahir、Capability、Plugin 四个概念的分工：谁描述能力、谁发布它、谁撤销它、谁执行它。
+---
+
+能力平面不是 agent 的第六层，也不是某一层。它是一张横切构建主轴的网：凡是要触达自身之外的模块，都以「能力」的方式去取，而不是直接调用另一个模块。[运行分层](/zh/architecture/runtime-layers)沿 Prompt → Context → Harness → Loop → Graph 展开主轴；本页讲四个概念——**Capability**、**Zahir**、**Harness**、**Plugin**——如何分工，以及它们之间唯一的接缝：谁拥有发布与撤销。
+
+## 四个概念的分工
+
+| 概念 | 它回答什么 | 关键入口 | 源码锚点 |
+|---|---|---|---|
+| Capability | 有什么：描述符说明身份、作用域与行为面 | `CapabilityDescriptor`、`CapabilityKind` | `src/capability/descriptor.rs` |
+| Zahir | 怎么拿：范围化描述、解析、租约校验、受控激活 | `Zahir` trait、`ZahirFacade` | `src/capability/facade.rs`、`src/capability/zahir_facade.rs` |
+| Harness | 什么时候拿：模型决定动作，Harness 把它提交给执行 | `AgentHarness::run` | `src/harness/agent.rs` |
+| Plugin | 从哪来：清单声明贡献，宿主管发现、准入、加载与撤回 | `ExtensionManager` | `src/extension/` |
+
+四者不是四个平行模块，而是四个方向。Capability 是名词，Zahir 是取用的接口，Harness 是驱动的一轮，Plugin 是装配的来源。插件不绕过能力契约：它通过清单声明贡献，贡献最终落进与内置能力同一批生产注册表。
+
+`CapabilityKind` 是主分类（Tool、Terminal、Ui、Skill、Agent、Task、Plugin、Hook 等），`CapabilityFacet` 是与分类正交的行为轴（`Callable`、`EventSource`、`Subscription`、`ProviderLifecycle`、`ExternalEffect`）。一个 provider 可以同时是事件源和可调用操作，而不必假装自己是 Tool；`Scope::facet` 按行为面过滤描述符与受管的 Tool 视图。
+
+## 谁拥有发布与撤销
+
+能力平面没有第二份权威。生产来源自己拥有发布权：
+
+- `ToolHandlerRegistry` 拥有 Tool 的发布（`src/tools/registry.rs`）。
+- `ChannelRegistry` 拥有活跃 Channel 的注册（`src/gateway/channel_registry.rs`）。
+- `ProviderHandle` 拥有 provider 的阶段与代（`src/capability/provider.rs`）。
+- `OwnershipTree` 拥有生命周期与撤销（`src/capability/ownership.rs`）。
+
+MCP 与 Gateway 适配器从这些来源派生各自的对外目录，再叠加自己的协议访问规则；它们不维护第二份清单。`Zahir::subscribe` 把变更集合锚定在一份新鲜快照上；活跃 Tool 监听走 `ProjectionHost::attach`（`src/capability/projection_host.rs`），初始快照与后续变更来自同一次注册代，因此「描述符是第几代」与「处理器是第几代」永远一致。
+
+## Tool 注册流水线
+
+```text
+Tool registration
+  -> ToolCapabilityDescriptor + live handler (one atomic generation)
+  -> entries_snapshot() / revision change feed
+  -> model metadata | ToolCatalog | MCP bridge | Loop execution index
+  -> EffectScope-compatible registration disposer
+  -> recovery ReplayPolicy lookup (fail-closed until call-time revision exists)
+```
+
+五步各自解决一件事。描述符与活处理器在同一次注册代里原子生效，所以调用方不会看到「描述符已更新、处理器还是旧的」这种撕裂；快照与修订变更流是两条读取路径，快照给冷启动，变更流给增量；四个消费者（模型元数据、`ToolCatalog`、MCP 桥、Loop 执行索引）都从同一份注册表派生，不各自缓存；注销交给与 `EffectScope` 兼容的 disposer，插件卸载才能把副作用一起收回；恢复路径在调用期修订出现之前一律失败关闭。
+
+## 插件如何进入这条流水线
+
+插件通过清单声明贡献，扩展宿主校验声明后把组件交给对应的注册表（`src/extension/manifest/`、`src/extension/lifecycle.rs`）。可调用工具进入 `ToolHandlerRegistry` 后，`ToolBackendAdapter` 把注册项投影成运行时描述符（`src/capability/backend.rs`）；运行时的所有者绑定与租约仍由 Zahir 管理。
+
+上游提交 `d6f5b47521`（2026-12-09）把 Agent 侧的插件工具收敛到规范能力上：包本身只持有部署与生命周期状态，能被独立发现和调用的工具经能力契约发布。`RuntimeOwner` 把 Cold WASM 声明与 Ready 处理器写进 `ToolHandlerRegistry`，同一个注册表也发布经批准的 Pi 命令。由此得到三条规则：
+
+- **项目包遮蔽全局包。** 已安装的项目包在授权项目内遮蔽同 ID 的全局包，即使该包被禁用或不含任何工具。遮蔽是整包级的，不按工具逐个比较。
+- **卸载是一次修订。** 卸载提交前，目录保留完整的前置状态；生产停止后，活跃准入拒绝调用；工具撤回与随之而来的位置变更在同一次修订里生效。清理失败时，已停止的工具被撤回，项目包继续遮蔽。
+- **MCP 客户端看得到可见性变化。** 静态插件改变可见工具集合时，授权的 MCP SSE 客户端收到 `notifications/tools/list_changed`，下一次 `tools/list` 返回更新后的目录。目录没有变化时不发通知。
+
+## 各自不做的事
+
+| 概念 | 它不做 |
+|---|---|
+| Capability | 不实现调用，也不做准入判断；它只描述 |
+| Zahir | 不执行能力；它解析、校验租约、触发受控激活 |
+| Harness | 不判断意图、不给工具打分、不选错误恢复策略（见 `src/harness/CLAUDE.md`） |
+| Plugin | 不另有一份权威目录；它的贡献最终进生产注册表 |
+
+## 相关页面
+
+- [能力概览](./overview) — 能力契约与运行分层的关系
+- [能力模型](./capability-model) — 描述符、租约、provider 代与事件
+- [插件包](./plugin-package) — 清单格式与装配
+- [Harness](/zh/architecture/harness) — 一轮是怎么被驱动的

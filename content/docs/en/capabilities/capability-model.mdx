@@ -86,7 +86,7 @@ pub struct SchemaRef {
 ### Do not use surface as a projection marker
 
 <Callout type="warn" title="surface is not a projection marker">
-  The 2026-11-20 severed-wire audit recorded that the projection layer that would populate the `surface` field of `ProjectionMetadata` was not mounted (SW-08, open since C03-8 on 2026-10-30; `review-results/sev-wire-2026-11-20/cap-core-REPORT.md`). The live `project` implementation returns `ProjectionMetadata::default()`, so do not use `surface` to tell whether projection has happened (`src/capability/zahir_facade.rs`).
+  The 2026-11-20 severed-wire audit recorded that the projection layer that would populate the `surface` field of `ProjectionMetadata` was not mounted (SW-08, open since C03-8 on 2026-10-30; `review-results/sev-wire-2026-11-20/cap-core-REPORT.md`). The upstream commit `d318d79b89` (2026-12-10) removed `Zahir::project` and `TransportTarget`, so the production path no longer has a “project a catalog by transport type” step: every production descriptor is built with `ProjectionMetadata::default()`, and `surface` is always `None`. Do not use `surface` to tell whether projection has happened (`src/capability/descriptor.rs`, `src/capability/zahir_facade.rs`).
 </Callout>
 
 ## Ownership and lifetime
@@ -376,7 +376,23 @@ Server startup builds and mounts the stream (`src/bin/aleph-server/commands/star
 
 ## Zahir
 
-`Zahir` is a trait in `src/capability/facade.rs`: it defines a uniform interface for consumers to read capabilities, without implying that every transport is mounted. It never invokes a capability directly; it describes (`describe`), resolves into a lease (`resolve` / `validate_lease`), subscribes to change (`subscribe`), and projects (`project`), plus one entry point, `activate`, that runs a provider's activation hook.
+`Zahir` is a trait in `src/capability/facade.rs`: it defines a uniform interface for consumers to read capabilities, without implying that every transport is mounted. It never invokes a capability directly. The current interface has nine methods:
+
+| Method | What it does |
+|---|---|
+| `describe` | Lists the capabilities currently visible in a scope, with the committed cursor. |
+| `lookup_descriptor` | Reads one descriptor without activating the provider behind it. |
+| `lookup_descriptor_for_cache` | The same read, plus a verdict on whether that metadata may be cached. |
+| `descriptor_revision` | A metadata freshness hint, **not** an authorization decision; `None` makes the caller reload conservatively. |
+| `resolve` | Resolves into a lease that carries an owner generation, never a live handler. |
+| `validate_lease` | Re-checks the lease before use; it fails once the owner generation has advanced. |
+| `activate` | The one non-read operation: it runs the provider's activation hook before minting the lease. |
+| `subscribe` | Subscribes to the change stream. |
+| `subscribe_events` | Independent, live-only observation; a filter can never stand in for authorization. |
+
+`resolve` returns a lease rather than a live handler: the lease records the owner generation it was minted with, so a consumer can fail closed the moment that generation advances, and `validate_lease` rechecks it before use.
+
+The upstream commit `d318d79b89` (2026-12-10) removed `Zahir::project`, `TransportTarget`, and the `Projection` trait; all three had zero production callers in the repository. What remains is the projection host, `ProjectionHost` (`src/capability/projection_host.rs`), and `ProjectionHandle`; `ProjectionMetadata` still lives in the descriptor, but its `surface` field is always `None` on production paths. In other words, “projection” now means “mount a source as a runtime descriptor and track membership”, not “project one catalog per transport”.
 
 `ZahirFacade` (`src/capability/zahir_facade.rs`, module comment "The one live Zahir host") is its only live implementation. It is built by `ProjectionHost::mount*` (`src/capability/projection_host.rs`), and `aleph-server` calls `ProjectionHost::mount_with_runtime_and_events` at startup (`src/bin/aleph-server/commands/start/mod.rs`). It composes:
 
@@ -502,7 +518,7 @@ To recover the old implementation, use git: `git log --diff-filter=D -- src/capa
 
 | Design intent | Blueprint section | Closest current implementation |
 |---|---|---|
-| **Protocol as projection**: one description, many exits; a new protocol is just a new adapter, with no change to Core | Section 12, "协议是投影" (protocols are projections) | `TransportTarget` (`Mcp` / `AcpJson` / `StateDatabase`) and `Zahir::project` (`src/capability/facade.rs`), but `Projection` carries only a list of capability ids and the live implementation returns default `ProjectionMetadata` (`src/capability/zahir_facade.rs`) |
+| **Protocol as projection**: one description, many exits; a new protocol is just a new adapter, with no change to Core | Section 12, "协议是投影" (protocols are projections) | The removed `TransportTarget` (`Mcp` / `AcpJson` / `StateDatabase`) and `Zahir::project` (`src/capability/facade.rs`) no longer provide that axis: a generic transport projection has not been rebuilt, and today MCP and Gateway each derive their own catalog from the production sources (`src/gateway/mcp_provider/mod.rs`, `src/gateway/inbound_router/`) |
 | **Reversible / durable effect classification**: uniform undo on owner release; effects that cross an irreversible boundary follow an "intent → execute → result" sandwich | Section 9, "Reversible Effects 与 Durable Effects", subsection 9.4 | `CapabilityFacet::ExternalEffect` (`src/capability/descriptor.rs`), `EffectClaim`, and `OwnershipTree::dispose` (`src/capability/ownership.rs`); the reducer `src/capability/effect_claim.rs` is not wired yet |
 | **Dependency graph**: declared dependencies drive assembly order, revocation order, and `doctor` diagnostics; an unavailable dependency returns a structured "temporarily unavailable" error | Section 10, "Dependency Graph", subsection 10.2 | `Service` relation edges (`requires` / `provides` / `conflicts`, `crates/aleph-slot-api/src/capability.rs`) and `BackendLease`'s `required_resources` (`src/capability/facade.rs`); there is no separate dependency graph and no `doctor` diagnostic |
 

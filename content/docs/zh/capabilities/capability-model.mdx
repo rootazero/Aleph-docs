@@ -86,7 +86,7 @@ pub struct SchemaRef {
 ### 不要用 surface 判断是否已投影
 
 <Callout type="warn" title="surface 不是投影标记">
-  2026-11-20 的 severed-wire 审计记录，负责填写 `ProjectionMetadata` 的 `surface` 字段的投影层未挂载（SW-08，自 2026-10-30 的 C03-8 起未关闭，`review-results/sev-wire-2026-11-20/cap-core-REPORT.md`）。活实现的 `project` 返回 `ProjectionMetadata::default()`，不要把 `surface` 当成「已投影」标记（`src/capability/zahir_facade.rs`）。
+  2026-11-20 的 severed-wire 审计记录，负责填写 `ProjectionMetadata` 的 `surface` 字段的投影层未挂载（SW-08，自 2026-10-30 的 C03-8 起未关闭，`review-results/sev-wire-2026-11-20/cap-core-REPORT.md`）。上游 `d318d79b89`（2026-12-10）已删除 `Zahir::project` 与 `TransportTarget`，生产路径不再有「按传输类型投影目录」这一步：所有生产描述符都用 `ProjectionMetadata::default()` 构造，`surface` 恒为 `None`。不要把它当成「已投影」标记（`src/capability/descriptor.rs`、`src/capability/zahir_facade.rs`）。
 </Callout>
 
 ## 所有权与生命周期
@@ -376,7 +376,23 @@ pub struct BackendLease {
 
 ## Zahir
 
-`Zahir` 是 `src/capability/facade.rs` 里的 trait：它定义供消费方读取能力的统一接口，不代表每种传输都已挂载。它从不直接调用能力，只做描述（`describe`）、解析成租约（`resolve` / `validate_lease`）、订阅变更（`subscribe`）、投影（`project`），再加唯一一个会运行 provider 激活钩子的入口 `activate`。
+`Zahir` 是 `src/capability/facade.rs` 里的 trait：它定义供消费方读取能力的统一接口，不代表每种传输都已挂载。它从不直接调用能力。当前接口是九个方法：
+
+| 方法 | 作用 |
+|---|---|
+| `describe` | 列出作用域内当前可见的能力与已提交游标。 |
+| `lookup_descriptor` | 只读取一个描述符，不激活它背后的 provider。 |
+| `lookup_descriptor_for_cache` | 同一份读取，同时给出「这份元数据能否进缓存」的结论。 |
+| `descriptor_revision` | 元数据新鲜度提示，**不是**授权结论；`None` 时调用方保守重载。 |
+| `resolve` | 解析成带 owner generation 的租约，不返回活的 handler。 |
+| `validate_lease` | 使用前复核租约；owner generation 已推进就失败。 |
+| `activate` | 唯一的非只读操作：先跑 provider 的激活钩子再签发租约。 |
+| `subscribe` | 订阅变更流。 |
+| `subscribe_events` | 独立的、仅实时的观察；过滤条件不能充当授权。 |
+
+`resolve` 返回的是租约而不是活的 handler：租约记着签发时的 owner generation，消费方可以在该代次推进时 fail closed，使用前再由 `validate_lease` 复核一次。
+
+上游 `d318d79b89`（2026-12-10）已删除 `Zahir::project`、`TransportTarget` 与 `Projection` trait，三者在仓内的生产调用数是 0。保留下来的投影宿主是 `ProjectionHost`（`src/capability/projection_host.rs`）与 `ProjectionHandle`；描述符里的 `ProjectionMetadata` 仍在，但它的 `surface` 字段在生产路径上恒为 `None`。换句话说，「投影」现在指「把来源挂载成运行时描述符并跟踪成员关系」，不是「按传输类型投影一份目录」。
 
 `ZahirFacade`（`src/capability/zahir_facade.rs`，模块注释「The one live Zahir host」）是它唯一的活实现，由 `ProjectionHost::mount*`（`src/capability/projection_host.rs`）构造，`aleph-server` 启动时调用 `ProjectionHost::mount_with_runtime_and_events`（`src/bin/aleph-server/commands/start/mod.rs`）。它组合：
 
@@ -508,7 +524,7 @@ facade 在列举与解析时套用请求可见性（`src/capability/zahir_facade
 
 | 设计意图 | 蓝图章节 | 当前最接近的实现 |
 |---|---|---|
-| **协议即投影**：一份描述，多个出口；新协议只是新增一个 adapter，不动 Core | 第十二节「协议是投影」 | `TransportTarget`（`Mcp` / `AcpJson` / `StateDatabase`）与 `Zahir::project`（`src/capability/facade.rs`），但 `Projection` 只带能力 id 列表，而活实现返回默认 `ProjectionMetadata`（`src/capability/zahir_facade.rs`） |
+| **协议即投影**：一份描述，多个出口；新协议只是新增一个 adapter，不动 Core | 第十二节「协议是投影」 | 已删除的 `TransportTarget`（`Mcp` / `AcpJson` / `StateDatabase`）与 `Zahir::project`（`src/capability/facade.rs`）不再提供这条轴：通用传输投影尚未重建，现状是 MCP 与 Gateway 各自从生产来源派生目录（`src/gateway/mcp_provider/mod.rs`、`src/gateway/inbound_router/`） |
 | **可逆 / 持久效果分类**：owner 释放时统一撤销；跨不可逆边界的 effect 走「落盘意图 → 执行 → 落盘结果」三明治 | 第九节「Reversible Effects 与 Durable Effects」，9.4 | `CapabilityFacet::ExternalEffect`（`src/capability/descriptor.rs`）、`EffectClaim` 与 `OwnershipTree::dispose`（`src/capability/ownership.rs`）；reducer `src/capability/effect_claim.rs` 尚未接线 |
 | **依赖图**：声明依赖，用于装配顺序、撤销顺序与 `doctor` 诊断；依赖不可用时返回结构化「暂不可用」错误 | 第十节「Dependency Graph」，10.2 | `Service` 关系边（`requires` / `provides` / `conflicts`，`crates/aleph-slot-api/src/capability.rs`）与 `BackendLease` 的 `required_resources`（`src/capability/facade.rs`）；没有独立的依赖图，也没有 `doctor` 诊断 |
 

@@ -1,0 +1,69 @@
+---
+title: Capability Plane
+description: "How the four concepts — Harness, Zahir, Capability, Plugin — divide the work: who describes a capability, who publishes it, who revokes it, who executes it."
+---
+
+The capability plane is not a sixth layer of the agent, and it is not a layer at all. It is a mesh that cuts across the construction axis: every module that needs to reach outside itself takes what it needs *as a capability* instead of calling another module directly. [Runtime layers](/architecture/runtime-layers) walks the main axis — Prompt → Context → Harness → Loop → Graph. This page covers the four concepts — **Capability**, **Zahir**, **Harness**, **Plugin** — and the single seam between them: who owns publication and revocation.
+
+## How the four concepts divide the work
+
+| Concept | What it answers | Key entry point | Source anchor |
+|---|---|---|---|
+| Capability | What exists: the descriptor states identity, scope, and behavior facets | `CapabilityDescriptor`, `CapabilityKind` | `src/capability/descriptor.rs` |
+| Zahir | How to take it: scoped description, resolution, lease validation, controlled activation | `Zahir` trait, `ZahirFacade` | `src/capability/facade.rs`, `src/capability/zahir_facade.rs` |
+| Harness | When to take it: the model picks the action, the Harness submits it for execution | `AgentHarness::run` | `src/harness/agent.rs` |
+| Plugin | Where it comes from: the manifest declares contributions, the host owns discovery, admission, loading, and withdrawal | `ExtensionManager` | `src/extension/` |
+
+The four are not four parallel modules; they are four directions. Capability is the noun, Zahir is the interface for taking it, Harness is the turn that drives it, Plugin is the source that assembles it. A plugin does not bypass the capability contract: it declares contributions through its manifest, and those contributions end up in the same production registries as built-in capabilities.
+
+`CapabilityKind` is the primary classification (Tool, Terminal, Ui, Skill, Agent, Task, Plugin, Hook, and others), while `CapabilityFacet` is the behavior axis orthogonal to it (`Callable`, `EventSource`, `Subscription`, `ProviderLifecycle`, `ExternalEffect`). One provider can be both an event source and a set of callable operations without pretending to be a Tool; `Scope::facet` filters descriptions and hosted Tool views by behavior facet.
+
+## Who owns publication and revocation
+
+The capability plane has no second source of authority. The production source owns publication:
+
+- `ToolHandlerRegistry` owns Tool publication (`src/tools/registry.rs`).
+- `ChannelRegistry` owns live Channel registrations (`src/gateway/channel_registry.rs`).
+- `ProviderHandle` owns provider phase and generation (`src/capability/provider.rs`).
+- `OwnershipTree` owns lifetime and revocation (`src/capability/ownership.rs`).
+
+MCP and Gateway adapters derive their public catalogs from these sources and then apply their own protocol access rules; they keep no second inventory. `Zahir::subscribe` anchors its change set to a fresh snapshot, and live Tool watches go through `ProjectionHost::attach` (`src/capability/projection_host.rs`). The initial snapshot and the changes that follow it come from the same registration generation, so "which generation is this descriptor" and "which generation is this handler" can never disagree.
+
+## The Tool registration pipeline
+
+```text
+Tool registration
+  -> ToolCapabilityDescriptor + live handler (one atomic generation)
+  -> entries_snapshot() / revision change feed
+  -> model metadata | ToolCatalog | MCP bridge | Loop execution index
+  -> EffectScope-compatible registration disposer
+  -> recovery ReplayPolicy lookup (fail-closed until call-time revision exists)
+```
+
+Each of the five steps solves one thing. The descriptor and the live handler take effect atomically within a single registration generation, so a caller never sees "the descriptor is new but the handler is stale"; the snapshot and the revision change feed are two read paths, the snapshot for cold start and the feed for increments; the four consumers (model metadata, `ToolCatalog`, the MCP bridge, the Loop execution index) all derive from the same registry instead of caching their own; withdrawal goes through an `EffectScope`-compatible disposer so that plugin uninstall can reclaim the side effects with it; and the recovery path fails closed until a call-time revision exists.
+
+## How a plugin enters the pipeline
+
+A plugin declares its contributions in its manifest, and the extension host validates the declarations before handing the components to the matching registries (`src/extension/manifest/`, `src/extension/lifecycle.rs`). Once callable tools reach `ToolHandlerRegistry`, `ToolBackendAdapter` projects the registry entries into runtime descriptors (`src/capability/backend.rs`); owner binding and leases remain Zahir's job at runtime.
+
+Upstream commit `d6f5b47521` (2026-12-09) converged Agent-side plugin tools onto canonical capabilities: the package itself holds only deployment and lifecycle state, and tools that are independently discoverable and callable are published through the capability contract. `RuntimeOwner` writes Cold WASM declarations and Ready handlers into `ToolHandlerRegistry`, and the same registry publishes approved Pi commands. Three rules follow from that:
+
+- **A project package shadows the global package.** An installed project package shadows the global package with the same ID inside its authorized project, even when that package is disabled or carries no tools at all. Shadowing is package-wide, not tool-by-tool.
+- **Uninstall is one revision.** Before the uninstall commits, the catalog retains the complete pre-commit state; once production stops, live admission refuses calls; Tool withdrawal and the resulting placement take effect in a single revision. If cleanup fails, stopped Tools are withdrawn and the project package continues to shadow.
+- **MCP clients see visibility changes.** When a static plugin changes its visible Tool set, authorized MCP SSE clients receive `notifications/tools/list_changed`, and the next `tools/list` returns the updated catalog. An unchanged catalog produces no notification.
+
+## What each concept does not do
+
+| Concept | What it does not do |
+|---|---|
+| Capability | It does not implement the call and does not judge admission; it only describes |
+| Zahir | It does not execute capabilities; it resolves, validates leases, and triggers controlled activation |
+| Harness | It does not classify intent, score tools, or choose an error-recovery strategy (see `src/harness/CLAUDE.md`) |
+| Plugin | It does not keep a second authoritative catalog; its contributions end up in the production registries |
+
+## Related pages
+
+- [Capability overview](./overview) — the capability contract and how it relates to the runtime layers
+- [Capability model](./capability-model) — descriptors, leases, provider generations, and events
+- [Plugin package](./plugin-package) — manifest format and assembly
+- [Harness](/architecture/harness) — how one turn is driven
