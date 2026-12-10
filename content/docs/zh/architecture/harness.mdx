@@ -5,7 +5,11 @@ description: "Think→Act 循环驱动，12 文件 / 行数棘轮，资源声明
 
 # 工具链
 
-`AgentHarness` 驱动编排器分发的每一次 flow 的 **Think → Act** 循环。所有代理执行——包括子代理生成——都经过 `Orchestrator::dispatch` → `AgentHarnessRunner::run` → `AgentHarness`。工具链由编排器构建，接收预解析的依赖项（`SessionService`、`ToolService`、`Sandbox`、`AiProvider`，以及可选的 `PowerCapability`）。
+`AgentHarness` 驱动编排器分发的每一次 flow 的 **Think → Act** 循环。所有代理执行——包括子代理生成——都经过 `Orchestrator::dispatch` → `AgentHarnessRunner::run` → `AgentHarness`。工具链由编排器构建，接收 `HarnessDeps` 里预解析的依赖项。
+
+`HarnessDeps` 共 25 个字段（`src/harness/deps.rs:20`）。核心三项是 `session: Arc<dyn SessionService>`、`tools: Arc<dyn ToolService>`、`llm: Arc<dyn AiProvider>`；`trace_sink: Option<Arc<dyn TraceSink>>` 缺省时退回无操作追踪。其余按需注入、缺省即关闭：`tool_descriptor_lookup`、`robustness_profile`、`verifier_chain`、`context_budget` / `context_compactor` / `context_fabric`、`guardrails`、`system_prompt` 与 `system_prompt_parts`、`recall_context`、`max_iterations`、`power`、`stall_config`、`consecutive_failure_cap`、`turn_timeout`、`turn_budget` / `result_store`、`session_epoch_registrar`、`tool_signal_sink`、`in_flight_tool_calls`、`parallel_tool_concurrency`。
+
+工具链**没有** Sandbox 依赖项。沙箱属于工具层：`src/tools/scoped/dispatch.rs` 在执行入口做准入与隔离，工具链只看到「工具被执行并返回结果」这一件事。循环同样不直接引用 `crate::capability` / `crate::gateway` / `crate::extension` / `crate::builtin_tools`——`src/harness/tests/budget.rs` 的 `the_harness_names_no_concrete_backend` 用文本扫描守住这条边界：换掉或撤销一个能力时不必改循环代码。
 
 **位置**: `src/harness/`
 
@@ -46,16 +50,43 @@ description: "Think→Act 循环驱动，12 文件 / 行数棘轮，资源声明
 
 ```rust
 pub struct AgentHarness {
-    deps: HarnessDeps,                         // 构建时注入的所有依赖
-    stall_tracker: Option<StallTracker>,       // 失速检测的活动追踪器
-    hit_limit: AtomicBool,                     // 任何上限触发提前退出时置位
-    total_tokens: AtomicU64,                   // 整个 run 的累计 token
-    terminate_reason: Mutex<TerminateReason>,  // 精确的循环退出原因
-    tool_timeline: Mutex<Vec<ToolInvocation>>,  // 每个工具的耗时 / 成功
+    deps: HarnessDeps,                            // 构建时注入的所有依赖
+    stall_tracker: Option<StallTracker>,          // 失速检测的活动追踪器（无 stall_config 时为 None）
+    total_tokens: AtomicU64,                      // 整个 run 的累计 token（input+output+cache_read+cache_creation）
+    terminate_reason: Mutex<TerminateReason>,     // 精确的循环退出原因
+    tool_timeline: Mutex<Vec<ToolInvocation>>,    // 每个工具的耗时 / 成功
+    token_breakdown: Mutex<TokenBreakdown>,       // 逐组件 token 分解
+    last_turn_usage: Mutex<Option<TokenUsage>>,   // 最近一次 LLM 调用的原始用量（反映当前上下文占用）
+    started_at: OnceLock<Instant>,                // run() 的墙钟起点
+    final_session_id: Mutex<Option<SessionId>>,   // run() 结束时的会话 id（发生会话分裂时为子会话）
+    recent_failures: Mutex<HashSet<(String,String)>>, // 跨批去重：最近失败的 (工具名, 规范参数)
+    reactive_compact_attempts: AtomicU32,         // 反应式压缩救援的尝试次数
+    last_prompt_seq: AtomicU64,                   // 最近一轮提示覆盖到的持久化事件 seq
+    fold_nudge_tracker: Mutex<GrowthNudgeTracker>,// 折叠提示的 run 级计数
 }
 ```
 
 `AgentHarness` 除计数器外没有状态——所有真实状态都在 `SessionService`。依赖通过 `HarnessDeps` 在构建时注入。
+
+退出上限不再由独立的 `hit_limit: AtomicBool` 记录：唯一记录退出原因的是 `terminate_reason`，`hit_limit` 由它派生（`src/harness/agent.rs:237`）。
+
+---
+
+## 薄 Harness 哲学
+
+`src/harness/` 只承载一件事：**Think → Act 的轮次调度**。它不分析意图、不评估完成度、不按消息意图筛工具、不做安全评分、不选错误恢复策略——这些是模型一次推理的副产品。官方立场写在 `docs/reference/HARNESS_PHILOSOPHY.md`：运行时只做调度，不做推理；模型越强，Harness 越薄。
+
+循环允许做的"无脑"事只有这些：协议解析（把 provider 的流解析成 `UnifiedMessage` / `ContentBlock`）、事件追加（写进 `SessionEvent` 事件溯源流）、回调触发（`HarnessCallback` 让 UI 流式渲染）、取消信号（`CancellationToken`）、预算询问（调用 `context_budget.before_turn(...)`，但**不自己**决定何时压缩）、停止钩子（调用验证器链，但**不自己**决定接受还是拒绝）。
+
+判定标准只有一句：*"如果换成更强的模型，这一行还需要吗？"* 不需要就删掉。这条标准落到三处具体分工上：
+
+| 位置 | 循环做什么 | 循环不做什么 |
+|------|-----------|-------------|
+| 工具执行 | 提交模型选定的调用，接收结果 | 不判断调用是否"相关"——准入在工具层（`src/tools/scoped/` 的 allowlist / 权限 Deny / 健康三道静态 retain） |
+| 上下文压力 | 询问 `context_budget`，执行它给出的指令 | 不自己决定压缩还是分裂 |
+| 结束判定 | 模型显式 `stop` 才干净结束 | 不做完成度判断、不做安全打分 |
+
+边界由测试守住：`src/harness/tests/budget.rs` 的 `the_harness_names_no_concrete_backend` 断言 `src/harness/` 里不出现具体后端路径；`src/harness/CLAUDE.md` 要求新代码先回答三问（这是脚手架还是认知？更强的模型是否仍需要？已有几个真实消费者？）再决定去留。
 
 ---
 
@@ -93,7 +124,14 @@ pub enum HarnessError {
 
 ## 源映射
 
-`src/harness/` 由 `src/harness/tests/budget.rs` 棘轮锁定为 **12 文件**（`CEILING = 5535`）。第 13 个文件或任何行数增长都会让 `cargo test -p alephcore --lib` 失败。
+`src/harness/` 由 `src/harness/tests/budget.rs` 棘轮锁定。棘轮有两道断言：
+
+- **文件清单**：`BUDGETED` 点名 12 个文件（8 个顶层 + 4 个在 `agent/` 下），第 13 个文件即违规。
+- **行数上限**：`CEILING = 5077`，等于这 12 个文件按既定计法测出的总行数。
+
+计法写在 `budgeted_lines` 里：统计每个文件**首个顶格** `#[cfg(test)]` 之前的行；顶格匹配是刻意的——历史上按"任意缩进的 `#[cfg(test)]`"截断，把 `agent.rs` 尾部 846 行生产代码算成了测试代码，缺口因此长期无人发现。
+
+当前上游树的这 12 个文件按此计法恰好是 **5077 行**，与 `CEILING` 相等（`src/harness/tests/budget.rs:825`）。
 
 | 文件 | 角色 |
 |------|------|
@@ -111,6 +149,8 @@ pub enum HarnessError {
 | `src/harness/trace_sink.rs` | 可观察性的 `TraceSink` trait |
 
 内联测试已迁移至 `src/harness/tests/`，12 文件预算只衡量生产代码。
+
+**清单与目录已经不同步**：`src/harness/` 现在实际有 15 个 `.rs` 文件——`src/harness/agent/control.rs`、`src/harness/agent/phases.rs`、`src/harness/agent/remote.rs` 是后来加入的，没有进入 `BUDGETED` 名单。因此 `the_harness_is_still_exactly_the_twelve_files_r10_names` 在当前上游树上会失败（这 3 个文件算"新增"），而行数断言 `the_harness_line_budget_does_not_grow` 仍成立。文档如实记录这一状态；上游代码未因此改动。
 
 ---
 
@@ -157,8 +197,27 @@ pmset -g assertions | grep "Aleph agent loop"
 
 ---
 
+## 编排器桥接与用量结算
+
+编排器不直接调用 `AgentHarness`，而是通过 `src/orchestrator/harness_bridge/` 的 `AgentHarnessRunner` 实现 `HarnessRunner` trait，一次 flow 走五步：
+
+1. 校验 `spec.agent` 已在 `AgentRegistry` 注册；
+2. 绑定 provider——依次尝试 turn directive、session pin、`BrainRef`（`BrainRef::Strict` 由 `ModelOverrideProvider` 把模型钉在每一次请求上）；
+3. 把 `FlowInput` 作为 `UserMessage` 事件播种进会话；
+4. 运行内层 `AgentHarness` 循环至结束；
+5. 取最后一条 `AssistantMessage.text` 作为 `final_text`。
+
+用量在桥这一侧结算：`RunUsageSink` 实现 `TraceSink`，在循环发出 `LoopTraceEvent::ProviderUsage` 时累计 input / output / cache_read / cache_creation / thinking 分量 token，记录 provider 与实际派发模型，并按调用分别累计 `complete_calls`、`partial_calls`、`unpriced_calls`（`src/orchestrator/harness_bridge/run_usage.rs`）。
+
+成本是三态而不是布尔：`CostStatus::Complete` 表示价格齐全，`PartialMissingPrice` 表示部分调用缺价，`Unknown` 表示整体无法定价；完全没有定价调用时 `estimate()` 返回 `None`。缺价不会被悄悄当成零，调用方能区分"这次便宜"和"这次没算出来"。子代理另用自己的 sink 记账，汇总进团队用量报告。
+
+桥还把 `FlowOverrides::max_iterations` 串进 `HarnessDeps` 与提示里的预算块——模型看到的轮次上限就是循环真正执行的轮次上限。
+
+---
+
 ## 另请参阅
 
+- [能力平面](../capabilities/capability-plane) — Harness、Zahir、Capability、Plugin 四者的分工
 - [思考器](./thinker) — 提示组装 + LLM 交互
 - [分发器](./dispatcher) — `Orchestrator::dispatch`（FlowRequest → HarnessRunner）
 - [会话服务](./session-service) — 每个会话的仅追加事件日志

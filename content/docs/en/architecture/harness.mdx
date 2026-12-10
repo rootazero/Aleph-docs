@@ -5,7 +5,11 @@ description: "Think→Act loop driver, 12-file / line-count ratchet, resource-cl
 
 # Harness
 
-`AgentHarness` drives the **Think → Act** loop for every flow dispatched by the Orchestrator. All agent execution — including subagent spawning — routes through `Orchestrator::dispatch` → `AgentHarnessRunner::run` → `AgentHarness`. The harness is constructed by the orchestrator and receives pre-resolved dependencies (`SessionService`, `ToolService`, `Sandbox`, `AiProvider`, plus optional `PowerCapability`).
+`AgentHarness` drives the **Think → Act** loop for every flow dispatched by the Orchestrator. All agent execution — including subagent spawning — routes through `Orchestrator::dispatch` → `AgentHarnessRunner::run` → `AgentHarness`. The harness is constructed by the orchestrator and receives pre-resolved dependencies through `HarnessDeps`.
+
+`HarnessDeps` has 25 fields (`src/harness/deps.rs:20`). The core three are `session: Arc<dyn SessionService>`, `tools: Arc<dyn ToolService>`, and `llm: Arc<dyn AiProvider>`; `trace_sink: Option<Arc<dyn TraceSink>>` falls back to no-op tracing when absent. Everything else is opt-in and disabled by default: `tool_descriptor_lookup`, `robustness_profile`, `verifier_chain`, `context_budget` / `context_compactor` / `context_fabric`, `guardrails`, `system_prompt` and `system_prompt_parts`, `recall_context`, `max_iterations`, `power`, `stall_config`, `consecutive_failure_cap`, `turn_timeout`, `turn_budget` / `result_store`, `session_epoch_registrar`, `tool_signal_sink`, `in_flight_tool_calls`, `parallel_tool_concurrency`.
+
+The harness has **no** Sandbox dependency. Sandboxing belongs to the tool layer: `src/tools/scoped/dispatch.rs` performs admission and isolation at the execution entry point, and the harness only sees "a tool was executed and returned a result". The loop likewise never names `crate::capability` / `crate::gateway` / `crate::extension` / `crate::builtin_tools` — `the_harness_names_no_concrete_backend` in `src/harness/tests/budget.rs` scans for those paths and holds the boundary: replacing or withdrawing a capability must not require editing loop code.
 
 **Location**: `src/harness/`
 
@@ -46,16 +50,43 @@ PREPARE asks the context budget for pressure signals, picks the right paradigm, 
 
 ```rust
 pub struct AgentHarness {
-    deps: HarnessDeps,                         // All dependencies injected at construction
-    stall_tracker: Option<StallTracker>,       // Activity tracker for stall detection
-    hit_limit: AtomicBool,                     // Set when a cap forces early exit
-    total_tokens: AtomicU64,                   // Cumulative token usage across the run
-    terminate_reason: Mutex<TerminateReason>,  // Precise loop-exit cause
-    tool_timeline: Mutex<Vec<ToolInvocation>>,  // Per-tool duration / success
+    deps: HarnessDeps,                            // All dependencies injected at construction
+    stall_tracker: Option<StallTracker>,          // Activity tracker for stall detection (None without stall_config)
+    total_tokens: AtomicU64,                      // Cumulative token usage across the run (input+output+cache_read+cache_creation)
+    terminate_reason: Mutex<TerminateReason>,     // Precise loop-exit cause
+    tool_timeline: Mutex<Vec<ToolInvocation>>,    // Per-tool duration / success
+    token_breakdown: Mutex<TokenBreakdown>,       // Per-component token breakdown
+    last_turn_usage: Mutex<Option<TokenUsage>>,   // Raw usage of the most recent LLM call (current context occupancy)
+    started_at: OnceLock<Instant>,                // Wall-clock start of run()
+    final_session_id: Mutex<Option<SessionId>>,   // Session id at the end of run() (the child id after a split)
+    recent_failures: Mutex<HashSet<(String,String)>>, // Cross-batch dedup: recently failed (tool name, canonical args)
+    reactive_compact_attempts: AtomicU32,         // Reactive-compaction rescue attempts
+    last_prompt_seq: AtomicU64,                   // Persistent-event seq covered by the latest turn's prompt
+    fold_nudge_tracker: Mutex<GrowthNudgeTracker>,// Run-scoped counter for the growth-step fold nudge
 }
 ```
 
 `AgentHarness` is stateless beyond counters — all real state lives in `SessionService`. Dependencies are injected at construction via `HarnessDeps`.
+
+The exit cap is no longer tracked by a separate `hit_limit: AtomicBool` field: `terminate_reason` is the single record of why the run ended, and `hit_limit` is derived from it (`src/harness/agent.rs:237`).
+
+---
+
+## Thin Harness Philosophy
+
+`src/harness/` carries exactly one thing: **scheduling Think → Act turns**. It does not classify intent, does not judge completion, does not filter tools by message intent, does not score safety, and does not select a recovery strategy — those are by-products of one model inference. The official position is in `docs/reference/HARNESS_PHILOSOPHY.md`: the runtime schedules, it does not reason; the stronger the model, the thinner the harness.
+
+The "dumb" work the loop is allowed to do: protocol parsing (turning provider streams into `UnifiedMessage` / `ContentBlock`), event append (writing into the `SessionEvent` log), callback dispatch (`HarnessCallback` streams to the UI), cancellation (`CancellationToken`), budget consultation (calling `context_budget.before_turn(...)` **without** deciding when to compact), and stop hooks (consulting the verifier chain **without** deciding accept vs. reject).
+
+There is one test for every line in the loop: *"if a stronger model replaced this one, would this line still be needed?"* If not, delete it. That test lands on three concrete divisions of labour:
+
+| Site | What the loop does | What the loop does not do |
+|------|--------------------|----------------------------|
+| Tool execution | Submits the calls the model chose and receives the results | Does not judge whether a call is "relevant" — admission lives in the tool layer (`src/tools/scoped/`: allowlist, permission Deny, and health retain) |
+| Context pressure | Asks `context_budget` and executes the directive it returns | Does not decide between compaction and a session split |
+| Ending the run | Ends cleanly only when the model explicitly stops | Does no completion judgement and no safety scoring |
+
+Tests hold the boundary: `the_harness_names_no_concrete_backend` asserts that no concrete backend path appears under `src/harness/`, and `src/harness/CLAUDE.md` requires answering three questions before adding loop code — is this scaffolding or cognition? will a stronger model still need it? how many real consumers exist today?
 
 ---
 
@@ -93,7 +124,14 @@ The outer loop in `AgentHarness::run` repeatedly calls `run_turn_internal` until
 
 ## Source Map
 
-`src/harness/` is locked at **12 files** by the `src/harness/tests/budget.rs` ratchet (`CEILING = 5535`). A 13th file or any line growth fails `cargo test -p alephcore --lib`.
+`src/harness/` is locked by the `src/harness/tests/budget.rs` ratchet, which has two assertions:
+
+- **File set**: `BUDGETED` names 12 files (8 top-level + 4 under `agent/`); a 13th file is a violation.
+- **Line ceiling**: `CEILING = 5077`, which is exactly what those 12 files measure under the documented rule.
+
+The rule lives in `budgeted_lines`: count the lines of each file up to its **first column-0** `#[cfg(test)]`. The column-0 match is deliberate — an earlier rule that cut at any indented `#[cfg(test)]` counted 846 lines of production code in `agent.rs` as test code, which is why the overrun went unnoticed for months.
+
+On the current upstream tree those 12 files measure exactly **5077 lines**, equal to `CEILING` (`src/harness/tests/budget.rs:825`).
 
 | File | Role |
 |------|------|
@@ -111,6 +149,8 @@ The outer loop in `AgentHarness::run` repeatedly calls `run_turn_internal` until
 | `src/harness/trace_sink.rs` | `TraceSink` trait for observability |
 
 Inline tests were relocated to `src/harness/tests/` so the 12-file budget measures production code only.
+
+**The file list and the directory have drifted**: `src/harness/` now holds 15 `.rs` files — `src/harness/agent/control.rs`, `src/harness/agent/phases.rs`, and `src/harness/agent/remote.rs` were added later and never entered the `BUDGETED` list. `the_harness_is_still_exactly_the_twelve_files_r10_names` therefore fails on the current upstream tree (those three count as additions), while the line assertion `the_harness_line_budget_does_not_grow` still holds. This page records that state as-is; upstream code was not changed for it.
 
 ---
 
@@ -157,8 +197,27 @@ Implementation files:
 
 ---
 
+## Orchestrator Bridge and Usage Settlement
+
+The orchestrator never calls `AgentHarness` directly. `AgentHarnessRunner` in `src/orchestrator/harness_bridge/` implements the `HarnessRunner` trait, and one flow runs in five steps:
+
+1. Verify `spec.agent` is registered in `AgentRegistry`;
+2. Bind a provider — turn directive first, then session pin, then `BrainRef` (`BrainRef::Strict` pins the model on every request through `ModelOverrideProvider`);
+3. Seed the session with the `FlowInput` as a `UserMessage` event;
+4. Run the inner `AgentHarness` loop to completion;
+5. Take the last `AssistantMessage.text` as `final_text`.
+
+Usage is settled on the bridge side: `RunUsageSink` implements `TraceSink` and, whenever the loop emits `LoopTraceEvent::ProviderUsage`, accumulates input / output / cache_read / cache_creation / thinking tokens, records the provider and the model actually dispatched, and counts calls into `complete_calls`, `partial_calls`, and `unpriced_calls` (`src/orchestrator/harness_bridge/run_usage.rs`).
+
+Cost is a three-state value, not a boolean: `CostStatus::Complete` means the price is known, `PartialMissingPrice` means some calls lack a price, and `Unknown` means the total cannot be priced at all; when no call is priced `estimate()` returns `None`. A missing price is never silently treated as zero, so a caller can tell "this run was cheap" from "this run was not priced". Child agents keep their own sink and are folded into the team usage report.
+
+The bridge also threads `FlowOverrides::max_iterations` into `HarnessDeps` and into the budget block of the prompt, so the ceiling the model is told is the ceiling the loop enforces.
+
+---
+
 ## See Also
 
+- [Capability Plane](../capabilities/capability-plane) — How Harness, Zahir, Capability, and Plugin divide the work
 - [Thinker](./thinker) — Prompt assembly + LLM interaction
 - [Dispatcher](./dispatcher) — `Orchestrator::dispatch` (FlowRequest → HarnessRunner)
 - [Session Service](./session-service) — Append-only event log per session
