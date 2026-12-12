@@ -126,12 +126,12 @@ pub enum HarnessError {
 
 `src/harness/` 由 `src/harness/tests/budget.rs` 棘轮锁定。棘轮有两道断言：
 
-- **文件清单**：`BUDGETED` 点名 12 个文件（8 个顶层 + 4 个在 `agent/` 下），第 13 个文件即违规。
-- **行数上限**：`CEILING = 5077`，等于这 12 个文件按既定计法测出的总行数。
+- **文件清单**：`BUDGETED` 点名 15 个文件（8 个顶层 + 7 个在 `agent/` 下：`think`、`act`、`control`、`guardrails`、`phases`、`prompt`、`remote`），第 16 个文件即违规。
+- **行数上限**：`CEILING = 5784`，等于这 15 个文件按既定计法测出的总行数。
 
-计法写在 `budgeted_lines` 里：统计每个文件**首个顶格** `#[cfg(test)]` 之前的行；顶格匹配是刻意的——历史上按"任意缩进的 `#[cfg(test)]`"截断，把 `agent.rs` 尾部 846 行生产代码算成了测试代码，缺口因此长期无人发现。
+计法是**整文件行数**（`body.lines().count()`，不再按首个 `#[cfg(test)]` 截断；旧计法曾把 `agent.rs` 尾部 846 行生产代码算成测试代码，内联测试迁移后废弃）。
 
-当前上游树的这 12 个文件按此计法恰好是 **5077 行**，与 `CEILING` 相等（`src/harness/tests/budget.rs:825`）。
+当前上游树的这 15 个文件按此计法恰好是 **5784 行**，与 `CEILING` 相等（`src/harness/tests/budget.rs:810`）。断言函数为 `the_harness_inventory_matches_the_budget`（:849）与 `the_harness_line_budget_does_not_grow`（:867）。
 
 | 文件 | 角色 |
 |------|------|
@@ -139,8 +139,11 @@ pub enum HarnessError {
 | `src/harness/agent.rs` | `AgentHarness` 结构 + 外层 `run()` 循环 + grace-turn 槽位 |
 | `src/harness/agent/think.rs` | Think 阶段——LLM 调用、护栏、验证器派发、反应式压缩救援 |
 | `src/harness/agent/act.rs` | Act 阶段——工具执行 + 资源声明的并行派发 |
+| `src/harness/agent/control.rs` | 控制面（暂停 / 恢复 / 中止等外部控制） |
+| `src/harness/agent/phases.rs` | 阶段定义与阶段间过渡 |
 | `src/harness/agent/prompt.rs` | 每轮提示组装 |
 | `src/harness/agent/guardrails.rs` | 工具调用的 `Sanitize` / `Block` 后果 |
+| `src/harness/agent/remote.rs` | 远程（sandbox / 托管）运行适配 |
 | `src/harness/deps.rs` | `HarnessDeps`——依赖包 |
 | `src/harness/trait_def.rs` | `HarnessError`、`TurnState`、`TurnStep` |
 | `src/harness/callback.rs` | `HarnessCallback`——向网关的事件流式传输 |
@@ -148,9 +151,9 @@ pub enum HarnessError {
 | `src/harness/trace.rs` | 跟踪事件类型（DTO 转换在 `src/gateway/trace_protocol.rs`） |
 | `src/harness/trace_sink.rs` | 可观察性的 `TraceSink` trait |
 
-内联测试已迁移至 `src/harness/tests/`，12 文件预算只衡量生产代码。
+内联测试已迁移至 `src/harness/tests/`，15 文件预算只衡量生产代码。
 
-**清单与目录已经不同步**：`src/harness/` 现在实际有 15 个 `.rs` 文件——`src/harness/agent/control.rs`、`src/harness/agent/phases.rs`、`src/harness/agent/remote.rs` 是后来加入的，没有进入 `BUDGETED` 名单。因此 `the_harness_is_still_exactly_the_twelve_files_r10_names` 在当前上游树上会失败（这 3 个文件算"新增"），而行数断言 `the_harness_line_budget_does_not_grow` 仍成立。文档如实记录这一状态；上游代码未因此改动。
+**清单与目录已经同步**：`BUDGETED` 目前涵盖 `src/harness/` 下全部 15 个 `.rs` 文件（包含后加的 `agent/control.rs`、`agent/phases.rs`、`agent/remote.rs`），`the_harness_inventory_matches_the_budget` 与 `the_harness_line_budget_does_not_grow` 在当前上游树上均成立。
 
 ---
 

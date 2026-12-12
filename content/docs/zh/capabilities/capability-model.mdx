@@ -297,12 +297,10 @@ pub struct EffectClaim {
 }
 ```
 
-`OwnershipTree::claim` 对绑定记录一次 claim 并铸造新 `fence`。绑定缺失、能力已撤销、所属生命周期已处置、owner 不匹配或 fence 计数器耗尽时返回 `None`。`claim_state` 只在绑定仍存活且令牌对应的记录与当前绑定代、claim 的 owner 相符时返回 `ClaimState::Active`；撤销、处置、父级 bump 清除记录或查不到 claim 等情况返回 `Unknown`（`src/capability/ownership.rs`）。
+`OwnershipTree` 的每个绑定内嵌一张 `claims` 表，键是全局单调的 `FencingToken`，值记录签发时的绑定代与 owner（`src/capability/ownership.rs`）。`OwnershipTree::claim` 拒绝对已撤销、已处置或 owner 不符的绑定签发声明；签发时递增 `fencing_nonce`，把新 fence 连同当时的绑定代与 owner 记入 `claims` 表。`OwnershipTree::claim_state` 返回 `ClaimState`，只有两个取值：`Active`（声明针对的绑定仍存活、未撤销、未处置，且记录的代与 owner 与当前绑定一致）与 `Unknown`（其余一切情形——绑定不存在、能力已撤销、lifetime 已处置、代已推进或根本没有这条声明）。代推进或绑定移除会让该绑定下所有声明一起失效。这是 fail-closed 的：任何让绑定不再是签发时那个绑定的事件，都把声明降级为 `Unknown`，不需要逐个撤销。
 
-`src/capability/effect_claim.rs` 是针对 `SessionEvent::EffectClaim*` 事件历史的纯 reducer（状态 `Prepared` / `Claimed` / `Invoking` / `Succeeded` / `Failed` / `Unknown`），对重复的活跃 claim 与非法迁移保持 fail-closed。
-
-<Callout type="warn" title="effect_claim 尚未接线">
-  `src/capability/effect_claim.rs` 头注释写明：生产里没有构造 `SessionEvent::EffectClaim*` 的位置，所以这个 reducer 除了自己的测试外没有生产者也没有消费者，是有记录的延期（见 `AGENTS.md` 的 Capability Phase 4 一节），不是静默的死模块。因此「用 fence 把重复提交识别为重复」目前是 reducer 与 `OwnershipTree` 层面的契约，不是端到端生效的行为。
+<Callout type="warn" title="独立的 claim 事件 reducer 已删除">
+  早年为 `SessionEvent::EffectClaim*` 事件历史设计的独立纯 reducer（`Prepared` / `Claimed` / `Invoking` / `Succeeded` / `Failed` / `Unknown` 状态机）在 2026-12-11 的 `6aed350c4e`（retire dormant Zahir activation and effect reducers）中被删除——它自始至终没有生产者也没有消费者。效果声明的权威状态现在就是 `OwnershipTree` 内嵌的 `claims` 表与 `claim_state` 查询，见上文。
 </Callout>
 
 ## 后端证据与解析
@@ -338,10 +336,10 @@ pub struct BackendLease {
 
 | 变体 | 含义 |
 |---|---|
-| `Unknown` | 查找未命中、绑定缺失（且未撤销）、描述符新鲜度不符或任何无法归类的失败 |
-| `NotVisible` | 调用方的 由 `Reference` 的 `visibility` 字段指定的范围内该 id 没有绑定（仅 resolve） |
+| `Unknown` | 查找未命中、绑定缺失（且未撤销）、描述符新鲜度不符或任何无法归类的失败——fail-closed |
+| `NotVisible` | 调用方的 `Reference.visibility` 范围内该 id 没有绑定（仅 resolve） |
 | `Revoked` | 绑定已撤销 |
-| `StaleOwner` | 租约的所有权绑定或 `owner_generation` 与当前记录不一致（仅 validate） |
+| `StaleOwner` | 租约的 `owner_generation` 落后于当前 per-binding 代（仅 validate） |
 | `StaleProvider` | 租约签发后 provider 实例被停止或替换 |
 | `DependencyUnavailable { target, state }` | 依赖的 provider 可见但未就绪（`Cold` / `Starting` / `Stopping` / `Stopped` / `Failed` / `Disabled`）。能力仍列在清单里，调用被拒并带上依赖当前的状态 |
 
@@ -376,7 +374,7 @@ pub struct BackendLease {
 
 ## Zahir
 
-`Zahir` 是 `src/capability/facade.rs` 里的 trait：它定义供消费方读取能力的统一接口，不代表每种传输都已挂载。它从不直接调用能力。当前接口是九个方法：
+`Zahir` 是 `src/capability/facade.rs` 里的 trait：它定义供消费方读取能力的统一接口，不代表每种传输都已挂载。它从不直接调用能力。当前接口是八个方法：
 
 | 方法 | 作用 |
 |---|---|
@@ -386,13 +384,22 @@ pub struct BackendLease {
 | `descriptor_revision` | 元数据新鲜度提示，**不是**授权结论；`None` 时调用方保守重载。 |
 | `resolve` | 解析成带 owner generation 的租约，不返回活的 handler。 |
 | `validate_lease` | 使用前复核租约；owner generation 已推进就失败。 |
-| `activate` | 唯一的非只读操作：先跑 provider 的激活钩子再签发租约。 |
 | `subscribe` | 订阅变更流。 |
 | `subscribe_events` | 独立的、仅实时的观察；过滤条件不能充当授权。 |
+
+`activate` 在 `d318d79b89`（2026-12-10）后不再是 `Zahir` trait 的方法；trait 已收窄为上面的只读、签发与订阅接口。
 
 `resolve` 返回的是租约而不是活的 handler：租约记着签发时的 owner generation，消费方可以在该代次推进时 fail closed，使用前再由 `validate_lease` 复核一次。
 
 上游 `d318d79b89`（2026-12-10）已删除 `Zahir::project`、`TransportTarget` 与 `Projection` trait，三者在仓内的生产调用数是 0。保留下来的投影宿主是 `ProjectionHost`（`src/capability/projection_host.rs`）与 `ProjectionHandle`；描述符里的 `ProjectionMetadata` 仍在，但它的 `surface` 字段在生产路径上恒为 `None`。换句话说，「投影」现在指「把来源挂载成运行时描述符并跟踪成员关系」，不是「按传输类型投影一份目录」。
+
+### Zahir 拥有的资源投影
+
+能力平面上的资源并不都是 Tool 适配器出来的：Search provider、Channel 实例与 Gateway 网络访问是 2026-12 第二周起加入的**属主资源**，由 `ZahirFacade` 自己签发描述符（`describe_owned_resource` / `describe_owned_group`，`src/capability/zahir_facade.rs`），不是从 `ToolHandlerRegistry` 投影。它们与工具走同一套属主代与可见性规则（`owned_resource_visible`：可见范围相等 + 属主代存活 + 在作用域内），但在能力平面里以 `CapabilityKind::Resource` 出现：
+
+- **Search provider**（`a7d51e98d4`，2026-12-12）——每个已配置的搜索 provider 是一项能力：kind 为 `Resource`，id 位于 `aleph/search/providers/<name>`，生命周期为 `Runtime`，属主为 `OwnerRef::Runtime`（`src/search/capability.rs`）。wire schema 是静态的 `SearchProvider` 契约（`contract_version: 1`、`operation: "search"`、`transport: "core"`）；描述符响应不会泄露 provider 凭证，测试里专门断言响应字符串不含 secret。Gateway 的 `capabilities.describe` 按 `aleph/search/providers` 命名空间枚举它们（`src/gateway/handlers/capabilities.rs`），成员角色不可见。
+- **Channel 实例**（`a7d51e98d4` + `0b5e8f314d`，2026-12-12）——每个已配置的频道实例是一项能力：kind 为 `Resource`，id 位于 `aleph/gateway/channels/<hash>`（名称是 `aleph/gateway/channels\0` 加频道 id 的 SHA-256 十六进制，因此**不含明文频道 id**），`provider_status` 携带 `channel_id`、`platform` 与 `state`。wire schema 是静态的 `ChannelInstance` 契约（`contract_version: 1`、`operations: ["channels.status", "channel.start", "channel.stop", "channel.send"]`、`argument: "channel_id"`，`src/gateway/channel_registry/capability.rs`）。发现面在 `capabilities.describe` 里按 `aleph/gateway/channels` 命名空间枚举；生命周期为 `Runtime`，属主为 `OwnerRef::Runtime`。
+- **Gateway 网络访问**（`acebbb641f`，2026-12-11）——operator 在本地设置里写入的「是否对外开网络」被持久化为一项能力：id 为 `aleph/gateway/network`，setting id 为 `gateway:network`（`src/gateway/network_access.rs`）。wire schema 记录 `setting_id`、可写的 `settings` 方法（`capabilities.settings.list` / `capabilities.settings.set`）、覆盖的传输（`http` / `websocket`）以及应用方式（`apply: "live_with_desktop_ipc"`）。启动模式决定缺省：`Server` 默认开，`NativeLocal` 默认关，`DesktopIpcOnly` 永远不监听网络；关掉网络时没有 Desktop IPC 端点会直接报错。
 
 `ZahirFacade`（`src/capability/zahir_facade.rs`，模块注释「The one live Zahir host」）是它唯一的活实现，由 `ProjectionHost::mount*`（`src/capability/projection_host.rs`）构造，`aleph-server` 启动时调用 `ProjectionHost::mount_with_runtime_and_events`（`src/bin/aleph-server/commands/start/mod.rs`）。它组合：
 
@@ -485,7 +492,7 @@ facade 在列举与解析时套用请求可见性（`src/capability/zahir_facade
 | `src/capability/grant.rs` | 2026-11-25 收敛已删除 | `GrantRegistry` 未挂载；沙箱审批走 `src/sandbox/exec_approval/grants.rs` 的 `GrantStore` |
 | `src/capability/lifecycle.rs` | 2026-11-25 收敛已删除 | 旧能力生命周期状态机；职责由 provider 生命周期与约束附件承担 |
 | `src/capability/activation.rs` | 2026-11-25 收敛已删除 | 旧激活控制器与 scoped tool 兼容入口；职责由 `PolicyAttachment` 承担 |
-| `src/capability/effect_claim.rs` | reducer 未接线 | 头注释：无生产 `EffectClaim*` 构造点 |
+| `src/capability/effect_claim.rs` | 2026-12-11 已删除 | `6aed350c4e`：reducer 从未接线，删除；效果声明由 `OwnershipTree::claim` / `claim_state` 承担，见「效果声明」一节 |
 
 ### 能力 UI 表面
 
@@ -525,7 +532,7 @@ facade 在列举与解析时套用请求可见性（`src/capability/zahir_facade
 | 设计意图 | 蓝图章节 | 当前最接近的实现 |
 |---|---|---|
 | **协议即投影**：一份描述，多个出口；新协议只是新增一个 adapter，不动 Core | 第十二节「协议是投影」 | 已删除的 `TransportTarget`（`Mcp` / `AcpJson` / `StateDatabase`）与 `Zahir::project`（`src/capability/facade.rs`）不再提供这条轴：通用传输投影尚未重建，现状是 MCP 与 Gateway 各自从生产来源派生目录（`src/gateway/mcp_provider/mod.rs`、`src/gateway/inbound_router/`） |
-| **可逆 / 持久效果分类**：owner 释放时统一撤销；跨不可逆边界的 effect 走「落盘意图 → 执行 → 落盘结果」三明治 | 第九节「Reversible Effects 与 Durable Effects」，9.4 | `CapabilityFacet::ExternalEffect`（`src/capability/descriptor.rs`）、`EffectClaim` 与 `OwnershipTree::dispose`（`src/capability/ownership.rs`）；reducer `src/capability/effect_claim.rs` 尚未接线 |
+| **可逆 / 持久效果分类**：owner 释放时统一撤销；跨不可逆边界的 effect 走「落盘意图 → 执行 → 落盘结果」三明治 | 第九节「Reversible Effects 与 Durable Effects」，9.4 | `CapabilityFacet::ExternalEffect`（`src/capability/descriptor.rs`）、`EffectClaim` 与 `OwnershipTree::dispose`（`src/capability/ownership.rs`）；独立的 claim 事件 reducer 已删除（2026-12-11），声明状态由 `OwnershipTree::claim` / `claim_state` 承担 |
 | **依赖图**：声明依赖，用于装配顺序、撤销顺序与 `doctor` 诊断；依赖不可用时返回结构化「暂不可用」错误 | 第十节「Dependency Graph」，10.2 | `Service` 关系边（`requires` / `provides` / `conflicts`，`crates/aleph-slot-api/src/capability.rs`）与 `BackendLease` 的 `required_resources`（`src/capability/facade.rs`）；没有独立的依赖图，也没有 `doctor` 诊断 |
 
 > **状态：规划中** — 通用重放、外部副作用 exactly-once、通用持久调度、完整 ACP server gate 以及其余 kind backend 都尚未构建。Zahir 一节描述的有界试点是目前唯一已落地的重放路径。

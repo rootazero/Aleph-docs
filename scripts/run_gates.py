@@ -75,7 +75,7 @@ def main() -> int:
         ("G4 双语门", [sys.executable, str(SCRIPTS / "freshness_audit.py"), "--check", "bilingual", "--docs", args.docs, *update]),
     ]
     if args.build:
-        checks.append(("G5 构建门", ["bash", "-lc", "pnpm exec next build && pnpm exec tsc --noEmit && pnpm exec eslint"]))
+        checks.append(("G5 构建门", ["bash", "-lc", "npx pnpm exec next build && npx pnpm exec tsc --noEmit && npx pnpm exec eslint"]))
 
     print("== Aleph 文档九道门 ==")
     failed = 0

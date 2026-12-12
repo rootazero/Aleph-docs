@@ -297,12 +297,10 @@ pub struct EffectClaim {
 }
 ```
 
-`OwnershipTree::claim` records a claim against a binding and mints a fresh `fence`. It returns `None` if the binding is missing, the capability is revoked, its lifetime has been disposed, the owner does not match, or the fence counter is exhausted. `claim_state` returns `ClaimState::Active` only if the binding is still live and the fence record matches the binding’s current generation and the claim’s owner. Revocation, disposal, a parent bump that clears the record, or a missing claim all yield `Unknown` (`src/capability/ownership.rs`).
+`OwnershipTree` embeds a `claims` table in every binding: the key is a globally monotone `FencingToken`, the value records the binding generation and owner at issuance (`src/capability/ownership.rs`). `OwnershipTree::claim` refuses to issue a claim for a revoked, disposed, or owner-mismatched binding; on issue it increments `fencing_nonce` and records the new fence together with the binding generation and owner. `OwnershipTree::claim_state` returns a two-valued `ClaimState`: `Active` (the binding the claim names is still live, not revoked, not disposed, and its recorded generation and owner match the current binding) and `Unknown` (everything else — no such binding, the capability is revoked, the lifetime is disposed, the generation has advanced, or no such claim exists). Bumping the generation or removing the binding invalidates every claim under it. This is fail-closed: any event that makes the binding no longer the binding the claim was issued against demotes the claim to `Unknown`, without needing per-claim revocation.
 
-`src/capability/effect_claim.rs` is a pure reducer over `SessionEvent::EffectClaim*` event histories (states `Prepared` / `Claimed` / `Invoking` / `Succeeded` / `Failed` / `Unknown`) that stays fail-closed on duplicate active claims and illegal migrations.
-
-<Callout type="warn" title="effect_claim is not wired yet">
-  The header comment of `src/capability/effect_claim.rs` says there is no production construction point for `SessionEvent::EffectClaim*`, so the reducer has no producer and no consumer outside its own tests. It is a documented deferral (see the Capability Phase 4 section of `AGENTS.md`), not a silent dead module. So "recognize a duplicate submission by its fence" is currently a contract of the reducer and `OwnershipTree`, not an end-to-end behavior.
+<Callout type="warn" title="The standalone claim-event reducer is deleted">
+  The standalone pure reducer designed for `SessionEvent::EffectClaim*` event histories (the `Prepared` / `Claimed` / `Invoking` / `Succeeded` / `Failed` / `Unknown` state machine) was deleted on 2026-12-11 in `6aed350c4e` (retire dormant Zahir activation and effect reducers) — it never had a producer or a consumer. The authoritative state of an effect claim is now the `claims` table embedded in `OwnershipTree` and the `claim_state` query, above.
 </Callout>
 
 ## Backend evidence and resolution
@@ -376,7 +374,7 @@ Server startup builds and mounts the stream (`src/bin/aleph-server/commands/star
 
 ## Zahir
 
-`Zahir` is a trait in `src/capability/facade.rs`: it defines a uniform interface for consumers to read capabilities, without implying that every transport is mounted. It never invokes a capability directly. The current interface has nine methods:
+`Zahir` is a trait in `src/capability/facade.rs`: it defines a uniform interface for consumers to read capabilities, without implying that every transport is mounted. It never invokes a capability directly. The current interface has eight methods:
 
 | Method | What it does |
 |---|---|
@@ -386,13 +384,22 @@ Server startup builds and mounts the stream (`src/bin/aleph-server/commands/star
 | `descriptor_revision` | A metadata freshness hint, **not** an authorization decision; `None` makes the caller reload conservatively. |
 | `resolve` | Resolves into a lease that carries an owner generation, never a live handler. |
 | `validate_lease` | Re-checks the lease before use; it fails once the owner generation has advanced. |
-| `activate` | The one non-read operation: it runs the provider's activation hook before minting the lease. |
 | `subscribe` | Subscribes to the change stream. |
 | `subscribe_events` | Independent, live-only observation; a filter can never stand in for authorization. |
+
+`activate` is no longer a `Zahir` trait method after `d318d79b89` (2026-12-10); the trait narrowed to the read, issuance, and subscription surface above.
 
 `resolve` returns a lease rather than a live handler: the lease records the owner generation it was minted with, so a consumer can fail closed the moment that generation advances, and `validate_lease` rechecks it before use.
 
 The upstream commit `d318d79b89` (2026-12-10) removed `Zahir::project`, `TransportTarget`, and the `Projection` trait; all three had zero production callers in the repository. What remains is the projection host, `ProjectionHost` (`src/capability/projection_host.rs`), and `ProjectionHandle`; `ProjectionMetadata` still lives in the descriptor, but its `surface` field is always `None` on production paths. In other words, “projection” now means “mount a source as a runtime descriptor and track membership”, not “project one catalog per transport”.
+
+### Zahir-owned resource projections
+
+Not every resource on the capability plane comes out of the Tool adapter: since the second week of 2026-12, three **owned resources** are minted by `ZahirFacade` itself (`describe_owned_resource` / `describe_owned_group`, `src/capability/zahir_facade.rs`) rather than projected from the `ToolHandlerRegistry`. They obey the same ownership-generation and visibility rules as tools (`owned_resource_visible`: equal visibility scope + live ownership generation + in scope), but appear on the plane as `CapabilityKind::Resource`:
+
+- **Search providers** (`a7d51e98d4`, 2026-12-12) — each configured search provider is a capability: kind `Resource`, id under `aleph/search/providers/<name>`, lifetime `Runtime`, owner `OwnerRef::Runtime` (`src/search/capability.rs`). The wire schema is a static `SearchProvider` contract (`contract_version: 1`, `operation: "search"`, `transport: "core"`); the descriptor response never leaks provider credentials, and a test asserts the response string contains no secret. The Gateway's `capabilities.describe` enumerates them under the `aleph/search/providers` namespace (`src/gateway/handlers/capabilities.rs`); member roles see none of them.
+- **Channel instances** (`a7d51e98d4` + `0b5e8f314d`, 2026-12-12) — each configured channel instance is a capability: kind `Resource`, id under `aleph/gateway/channels/<hash>` (the name is the SHA-256 hex of `aleph/gateway/channels\0` plus the channel id, so it **does not contain the plaintext channel id**), and `provider_status` carries `channel_id`, `platform`, and `state`. The wire schema is a static `ChannelInstance` contract (`contract_version: 1`, `operations: ["channels.status", "channel.start", "channel.stop", "channel.send"]`, `argument: "channel_id"`, `src/gateway/channel_registry/capability.rs`). The discovery face is `capabilities.describe` under the `aleph/gateway/channels` namespace; lifetime is `Runtime`, owner is `OwnerRef::Runtime`.
+- **Gateway network access** (`acebbb641f`, 2026-12-11) — the operator's local “open network ingress” setting is persisted as a capability: id `aleph/gateway/network`, setting id `gateway:network` (`src/gateway/network_access.rs`). The wire schema records the `setting_id`, the writable `settings` methods (`capabilities.settings.list` / `capabilities.settings.set`), the covered transports (`http` / `websocket`), and how it is applied (`apply: "live_with_desktop_ipc"`). The launch mode sets the default: `Server` defaults to on, `NativeLocal` defaults to off, `DesktopIpcOnly` never listens on the network; disabling network without a Desktop IPC endpoint is a hard error.
 
 `ZahirFacade` (`src/capability/zahir_facade.rs`, module comment "The one live Zahir host") is its only live implementation. It is built by `ProjectionHost::mount*` (`src/capability/projection_host.rs`), and `aleph-server` calls `ProjectionHost::mount_with_runtime_and_events` at startup (`src/bin/aleph-server/commands/start/mod.rs`). It composes:
 
@@ -479,7 +486,7 @@ This table distinguishes production wiring, test-only logic, and retained contra
 | `src/capability/grant.rs` | Removed by the 2026-11-25 convergence | `GrantRegistry` was unmounted; sandbox approval uses `GrantStore` in `src/sandbox/exec_approval/grants.rs` |
 | `src/capability/lifecycle.rs` | Removed by the 2026-11-25 convergence | The old capability lifecycle state machine; its duties are now the provider lifecycle and the constraint attachment |
 | `src/capability/activation.rs` | Removed by the 2026-11-25 convergence | The old activation controller and the scoped-tool compatibility entry point; its duty is now `PolicyAttachment` |
-| `src/capability/effect_claim.rs` | Reducer not wired | Header: no production `EffectClaim*` construction point |
+| `src/capability/effect_claim.rs` | Deleted on 2026-12-11 | `6aed350c4e`: the reducer was never wired and was deleted; effect claims are now `OwnershipTree::claim` / `claim_state` — see "Effect claims" |
 
 ### The capability UI surface
 
@@ -519,7 +526,7 @@ To recover the old implementation, use git: `git log --diff-filter=D -- src/capa
 | Design intent | Blueprint section | Closest current implementation |
 |---|---|---|
 | **Protocol as projection**: one description, many exits; a new protocol is just a new adapter, with no change to Core | Section 12, "协议是投影" (protocols are projections) | The removed `TransportTarget` (`Mcp` / `AcpJson` / `StateDatabase`) and `Zahir::project` (`src/capability/facade.rs`) no longer provide that axis: a generic transport projection has not been rebuilt, and today MCP and Gateway each derive their own catalog from the production sources (`src/gateway/mcp_provider/mod.rs`, `src/gateway/inbound_router/`) |
-| **Reversible / durable effect classification**: uniform undo on owner release; effects that cross an irreversible boundary follow an "intent → execute → result" sandwich | Section 9, "Reversible Effects 与 Durable Effects", subsection 9.4 | `CapabilityFacet::ExternalEffect` (`src/capability/descriptor.rs`), `EffectClaim`, and `OwnershipTree::dispose` (`src/capability/ownership.rs`); the reducer `src/capability/effect_claim.rs` is not wired yet |
+| **Reversible / durable effect classification**: uniform undo on owner release; effects that cross an irreversible boundary follow an "intent → execute → result" sandwich | Section 9, "Reversible Effects 与 Durable Effects", subsection 9.4 | `CapabilityFacet::ExternalEffect` (`src/capability/descriptor.rs`), `EffectClaim`, and `OwnershipTree::dispose` (`src/capability/ownership.rs`); the standalone `SessionEvent::EffectClaim*` reducer was deleted in `6aed350c4e`, and claim state is carried by `OwnershipTree::claim` / `claim_state` |
 | **Dependency graph**: declared dependencies drive assembly order, revocation order, and `doctor` diagnostics; an unavailable dependency returns a structured "temporarily unavailable" error | Section 10, "Dependency Graph", subsection 10.2 | `Service` relation edges (`requires` / `provides` / `conflicts`, `crates/aleph-slot-api/src/capability.rs`) and `BackendLease`'s `required_resources` (`src/capability/facade.rs`); there is no separate dependency graph and no `doctor` diagnostic |
 
 > **Status: planned** — general replay, external-effect exactly-once, a universal durable scheduler, the full ACP server gate, and the remaining kind backends are not built. The scoped pilot described under Zahir is the only shipped replay path.

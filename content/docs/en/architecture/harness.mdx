@@ -126,12 +126,12 @@ The outer loop in `AgentHarness::run` repeatedly calls `run_turn_internal` until
 
 `src/harness/` is locked by the `src/harness/tests/budget.rs` ratchet, which has two assertions:
 
-- **File set**: `BUDGETED` names 12 files (8 top-level + 4 under `agent/`); a 13th file is a violation.
-- **Line ceiling**: `CEILING = 5077`, which is exactly what those 12 files measure under the documented rule.
+- **File set**: `BUDGETED` names 15 files (8 top-level + 7 under `agent/`: `think`, `act`, `control`, `guardrails`, `phases`, `prompt`, `remote`); a 16th file is a violation.
+- **Line ceiling**: `CEILING = 5784`, which is exactly what those 15 files measure under the documented rule.
 
-The rule lives in `budgeted_lines`: count the lines of each file up to its **first column-0** `#[cfg(test)]`. The column-0 match is deliberate — an earlier rule that cut at any indented `#[cfg(test)]` counted 846 lines of production code in `agent.rs` as test code, which is why the overrun went unnoticed for months.
+The rule is a **whole-file line count** (`body.lines().count()`; it no longer truncates at the first `#[cfg(test)]` — the old rule had counted 846 lines of production code in `agent.rs` as test code, and was retired when inline tests moved out).
 
-On the current upstream tree those 12 files measure exactly **5077 lines**, equal to `CEILING` (`src/harness/tests/budget.rs:825`).
+On the current upstream tree those 15 files measure exactly **5784 lines**, equal to `CEILING` (`src/harness/tests/budget.rs:810`). The asserting tests are `the_harness_inventory_matches_the_budget` (:849) and `the_harness_line_budget_does_not_grow` (:867).
 
 | File | Role |
 |------|------|
@@ -139,8 +139,11 @@ On the current upstream tree those 12 files measure exactly **5077 lines**, equa
 | `src/harness/agent.rs` | `AgentHarness` struct + outer `run()` loop + grace-turn slot |
 | `src/harness/agent/think.rs` | Think phase — LLM call, guardrails, verifier dispatch, reactive-compact rescue |
 | `src/harness/agent/act.rs` | Act phase — tool execution + resource-claim parallel dispatch |
+| `src/harness/agent/control.rs` | Control surface (pause / resume / abort and other external control) |
+| `src/harness/agent/phases.rs` | Phase definitions and transitions |
 | `src/harness/agent/prompt.rs` | Per-turn prompt assembly |
 | `src/harness/agent/guardrails.rs` | Tool-call `Sanitize` / `Block` outcomes |
+| `src/harness/agent/remote.rs` | Remote (sandbox / hosted) run adaptation |
 | `src/harness/deps.rs` | `HarnessDeps` — dependency bundle |
 | `src/harness/trait_def.rs` | `HarnessError`, `TurnState`, `TurnStep` |
 | `src/harness/callback.rs` | `HarnessCallback` — event streaming to the gateway |
@@ -148,9 +151,9 @@ On the current upstream tree those 12 files measure exactly **5077 lines**, equa
 | `src/harness/trace.rs` | Trace event types (DTO conversion lives in `src/gateway/trace_protocol.rs`) |
 | `src/harness/trace_sink.rs` | `TraceSink` trait for observability |
 
-Inline tests were relocated to `src/harness/tests/` so the 12-file budget measures production code only.
+Inline tests were relocated to `src/harness/tests/` so the 15-file budget measures production code only.
 
-**The file list and the directory have drifted**: `src/harness/` now holds 15 `.rs` files — `src/harness/agent/control.rs`, `src/harness/agent/phases.rs`, and `src/harness/agent/remote.rs` were added later and never entered the `BUDGETED` list. `the_harness_is_still_exactly_the_twelve_files_r10_names` therefore fails on the current upstream tree (those three count as additions), while the line assertion `the_harness_line_budget_does_not_grow` still holds. This page records that state as-is; upstream code was not changed for it.
+**The file list and the directory are in sync**: `BUDGETED` now covers all 15 `.rs` files under `src/harness/` (including the later `agent/control.rs`, `agent/phases.rs`, and `agent/remote.rs`), and both `the_harness_inventory_matches_the_budget` and `the_harness_line_budget_does_not_grow` hold on the current upstream tree.
 
 ---
 

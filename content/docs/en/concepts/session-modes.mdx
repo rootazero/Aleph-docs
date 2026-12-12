@@ -1,0 +1,117 @@
+---
+title: "Session modes"
+description: "How the chat, work, code, and design modes partition the tool surface, resolve the per-turn mode, persist it on the session, and how Panel and TUI switch it."
+---
+
+A session mode decides which tools the next request presents to the model and appends one mode line to the system prompt. A mode only changes tool presentation and prompt wording. It never changes execution authority: approval is decided by the execution tier and the approval gates, the allowed tool set by tool permissions, and file and network boundaries by the sandbox. The default mode is `work`.
+
+All four modes are defined in one file, `src/config/types/policies/session_mode.rs`: the `SessionMode` enum, the per-mode partition tables, `effective_core_tools`, and `defers_tool`. Adding a tool family touches that file and nothing else.
+
+## The four modes
+
+| Mode | Purpose | Change relative to `[tools] core` | Deferred tools |
+| --- | --- | --- | --- |
+| `chat` | Conversation and memory | Subtracts `bash`, `code_exec`, `file_write`, `file_edit`, `file_ops` | Desktop, browser, team, task, node, generation, scheduling and automation families |
+| `work` | Multi-step work and deliverables (default) | No change | Browser satellite tools only |
+| `code` | Software development | Adds `apply_patch`, `ctx_search`, `codemode`, `code_worker_start`, `code_worker_status`, `code_worker_apply` | Desktop, generation, meetings |
+| `design` | Agreeing, previewing, iterating and delivering a visual need | Adds `canvas`, `browser_companion`, `browser_screenshot`, `file_read`, `file_write`, `file_edit`, `apply_patch`, `artifact_publish` | Desktop, scheduling, automation, meetings |
+
+### Deferred sets per mode
+
+- **`chat`**: `desktop`, `browser`, `team`, `task`, `node`, `image_generate`, `video_generate`, `audio_generate`, `speech_generate`, `pdf_generate`, `cron_manage`, `hooks`, `automation`, `heartbeat`, `goal`, `loop`, `workflow`, `google_meet`, `hub`, `skill_install`, `skill_manage`, `a2a`, `acp`, `gateway_route`, `apply_patch`, `code_check`, `strategy`, `vault_store`, `session_collaborate`, `session_turn`, `canvas`, plus the exact names `media` and `media_send`.
+- **`code`**: `desktop`, `image_generate`, `video_generate`, `audio_generate`, `speech_generate`, `google_meet`, plus `media` and `media_send`.
+- **`design`**: `desktop`, `cron_manage`, `automation`, `heartbeat`, `google_meet`, plus `media` and `media_send`.
+
+### Partition rules
+
+- A family name matches on `_` word boundaries: `desktop` matches `desktop` and `desktop_som`, not `desktops`.
+- Exact names keep individual members of a family. `media` and `media_send` are handled that way, which is why `media_understand` stays available in `chat` and `code`.
+- `tool_search`, `get_tool_schema`, `ask_user`, `session_set_mode`, and `self_config` are never deferred in any mode.
+- The browser core `browser_open`, `browser_snapshot`, `browser_exec` is resident. Every other browser satellite tool is deferred in all four modes, `work` included.
+- MCP-qualified names (`{server}__{tool}`) are exempt from the builtin partition tables. Deferring an MCP tool is controlled only by `[tools] defer_mcp_tools`.
+- A mode leaves the core set untouched when `[tools] core` is empty or `["*"]`. An empty set is the sentinel that turns progressive disclosure off, and a mode cannot switch it back on.
+- `artifact_publish` is not deferred by any mode.
+- The partition is static: the rules never look at message content, and `src/harness/` contains no mode code.
+
+## The mode prompt line
+
+`SessionMode::prompt_line` returns one line per mode. It is rendered together with the execution tier line in `OperatingEnvelopeLayer` (priority `1758`, `LayerStability::Dynamic`). Both lines live in the dynamic layer rather than the cache-stable security layer because a mode can flip every turn, and writing into the stable prefix would invalidate the whole provider prefix cache.
+
+All four lines tell the model to call `session_set_mode` only when the user asks for a switch. Subagents use the shorter `subagent_prompt_line`, which does not carry that contract.
+
+## Resolution and persistence
+
+- **Three-level resolution**: explicit request value, then the stored session value, then the global default. A team session forces the request value to Work.
+- **Entry point**: the `mode` parameter of `agent.run` is a mode id string. An unknown id is an error, never a silent fallback. For `chat.send` the mode sits inside the `agent` object.
+- **Storage**: `sessions.patch` writes `metadata.session_mode`; the session list and history read `mode` back.
+- **Fixed mode**: `fixed_mode` is enforced by Core, and both session patches and entry requests that would override it are rejected.
+- **When it applies**: the mode is read only while building the next turn's tool surface, so a switch takes effect on the next turn.
+- **Draft sessions**: a conversation with no session record writes nothing to storage and carries the mode with the first message.
+
+## Where it lands in the run loop
+
+| Location | Role |
+| --- | --- |
+| `src/gateway/execution_engine/turn_mode.rs` | Resolves the turn mode, reads the stored session value, writes the mode back to the session |
+| `src/gateway/execution_engine/run_loop/inner.rs` | Computes the core set for the mode, merges deferred tools into the deferred table, and pushes `tool_search` into the core set when disclosure is on |
+| `src/teams/run_mode.rs` | Pins team runs to Work and refuses to defer the team tool surface by mode |
+| `src/thinker/layers/operating_envelope.rs` | Renders the mode prompt line |
+| `src/agents/subagent_tool/mod.rs` | Wires the parent turn's mode into the subagent prompt |
+
+`codemode` and the three worker tools are available in Code mode only; other modes filter them out at registration, and Code mode also swaps in the Code-specific tool service.
+
+## Client entry points
+
+### Panel
+
+- The mode picker lists the four modes from the `modes` field of `config.get_tool_permissions`. A missing field is an error, not an empty list.
+- `/mode` shows help, `/mode <id>` switches, and `/mode default` clears the session override and returns to the inherited value.
+- A first-turn draft carries the mode with the first message; an existing session goes through `sessions.patch`.
+- A fixed-mode conversation reports that it is fixed to that mode and refuses the switch.
+- The direct aliases from the command catalog (`/chat`, `/work`, `/code`, `/design`) switch the mode as well. Arguments report usage, a run in progress reports that the mode can change after the current turn ends, and a pending attachment is submitted separately.
+
+### TUI
+
+- `/mode` is a static entry. With no argument it shows the current mode and the usage line; `/mode default` returns to the global default, shown as `default (<id>)`.
+- `/chat`, `/work`, `/code`, and `/design` switch directly and take no arguments; an argument reports `Usage: /design`.
+- A draft session only sets the first-turn mode; an existing session writes `metadata.session_mode` and reads it back to confirm.
+- A fixed-mode conversation refuses the switch.
+
+### Command catalog
+
+`commands.list` is built by Core: it first drops any node named `mode` or named after a mode id, then adds one mode-set action per mode plus one `mode` configure action whose parameter hint is `[{choices}|default]`. Clients handle those actions themselves instead of going through `tools.invoke`.
+
+### Global default
+
+`[policies] mode` is the global default mode, and `config.update_tool_permissions` can change it.
+
+## Orchestration tools in Code mode
+
+- **`codemode`**: composes authorized tool calls inside QuickJS with `await describe()`, `describe(id)`, `call(id, input)`, and `emit(value)`; `Promise.all` runs calls concurrently. Each invocation is its own VM: the script, a single host reply, and the total output are each capped at 64 KiB, with at most 32 host requests and 4 in-flight sub-calls, 2 VM slots globally, a 32 MiB heap and a 512 KiB stack per VM, and a deadline of the earlier of the upstream deadline and 30 seconds.
+- **Workers**: `code_worker_start` starts at most 4 workers on a native model or a configured ACP harness, all sharing one Git baseline with their own worktrees. `code_worker_status` queries with the same `operation_id`. `code_worker_apply` takes an artifact id, an absolute target path, and an apply operation id; the target must belong to a repository the session trusts, the worktree must be clean, and HEAD must match the candidate baseline. Success stages the result in Git, and a receipt that cannot be verified returns `uncertain`.
+
+## The Design mode workflow
+
+1. Agree on the design brief, constraints, and acceptance criteria.
+2. `browser_companion` starts a managed preview, and the Prototype preview opens in the right workspace of native desktop Chat. After confirming that the frame is safe to display, open it and select an element. The locator and bounds go into the message and the JPEG is sent as an image attachment. The crop in the draft can be inspected or removed, and the element details are kept when the crop is unavailable.
+3. Review and edit through Chat and Canvas, which keeps its revision conflict checks. Publish the final file with `artifact_publish` and download it from Conversation Files. The optional `diagram` argument accepts the Mermaid flowchart subset the shared layout engine supports, and the generated HTML uses inline SVG so it opens offline.
+
+A preview runtime needs a valid `[gateway] browser_viewer_origin` and an enabled `policies.browser.enabled`, and it can start on demand. Managed launch also requires Sandbox Provider support for `Managed`, which the current macOS platform table enables. A preview resource starts `Pending` and becomes `Safe` after a decision on its current revision; a refresh removes the old frame first, a resource that returns to `Pending` needs another confirmation, and a removed resource clears the selection. The element picker lives in native desktop Chat; Web Panel and TUI support Design mode, feedback, and the existing artifact surfaces.
+
+## Boundaries with the other knobs
+
+Mode sits beside the execution tier, thinking level, memory mode, and model pin as a per-turn knob, and it uses the same request value, stored value, global default pipeline. Mode is not a security boundary: it neither narrows tool permissions nor relaxes approval.
+
+## Troubleshooting
+
+- **A tool is missing from the list**: check the current mode first. Deferred tools are found through `tool_search`.
+- **A switch did not take effect**: the mode is read on the next turn.
+- **The model switched and it flipped back**: check whether the send path carried the first-turn mode value again. A draft session carries the mode only when there is no session record.
+- **An MCP tool got deferred**: MCP deferral depends only on `[tools] defer_mcp_tools`, never on the mode.
+- **A new tool family is not deferred**: change the single file `session_mode.rs`.
+
+## Planned
+
+Candidates that are not implemented: per-message mode, per-workspace sticky mode, a one-step side branch to chat from work and code, transcript density tiers, a work right-pane artifact ledger, and custom modes.
+
+Status: planned

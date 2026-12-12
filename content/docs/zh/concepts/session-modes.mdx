@@ -1,0 +1,117 @@
+---
+title: "会话模式"
+description: "chat、work、code、design 四档模式如何分区工具呈现、解析每轮模式、写入会话元数据，以及 Panel 与 TUI 的切换入口。"
+---
+
+会话模式（session mode）决定下一轮请求向模型呈现哪些工具，并在系统提示里追加一行模式说明。模式只影响工具呈现与提示语，不改变执行权限：审批由执行档位与审批门裁决，工具允许集由工具权限裁决，文件与网络边界由沙箱裁决。默认模式是 `work`。
+
+四档模式的全部定义集中在 `src/config/types/policies/session_mode.rs`：`SessionMode` 枚举、各档的分区表、`effective_core_tools` 与 `defers_tool` 都在这一个文件里。新增工具族要改的地方只有这一处。
+
+## 四档模式
+
+| 模式 | 定位 | 相对 `[tools] core` 的变化 | 延迟的工具 |
+| --- | --- | --- | --- |
+| `chat` | 对话与记忆 | 减去 `bash`、`code_exec`、`file_write`、`file_edit`、`file_ops` | 桌面、浏览器、团队、任务、节点、生成、调度与自动化等大族 |
+| `work` | 多步骤工作与交付（默认） | 不增减 | 仅 browser 卫星工具 |
+| `code` | 软件开发 | 追加 `apply_patch`、`ctx_search`、`codemode`、`code_worker_start`、`code_worker_status`、`code_worker_apply` | 桌面、生成、会议 |
+| `design` | 视觉需求的确认、预览、迭代与交付 | 追加 `canvas`、`browser_companion`、`browser_screenshot`、`file_read`、`file_write`、`file_edit`、`apply_patch`、`artifact_publish` | 桌面、调度、自动化、会议 |
+
+### 各档延迟清单
+
+- **`chat`**：`desktop`、`browser`、`team`、`task`、`node`、`image_generate`、`video_generate`、`audio_generate`、`speech_generate`、`pdf_generate`、`cron_manage`、`hooks`、`automation`、`heartbeat`、`goal`、`loop`、`workflow`、`google_meet`、`hub`、`skill_install`、`skill_manage`、`a2a`、`acp`、`gateway_route`、`apply_patch`、`code_check`、`strategy`、`vault_store`、`session_collaborate`、`session_turn`、`canvas`，以及精确名 `media` 与 `media_send`。
+- **`code`**：`desktop`、`image_generate`、`video_generate`、`audio_generate`、`speech_generate`、`google_meet`，以及 `media` 与 `media_send`。
+- **`design`**：`desktop`、`cron_manage`、`automation`、`heartbeat`、`google_meet`，以及 `media` 与 `media_send`。
+
+### 分区规则
+
+- 族名按 `_` 词边界匹配：`desktop` 命中 `desktop` 与 `desktop_som`，不命中 `desktops`。
+- 精确名用于保留族内的个别成员。`media` 与 `media_send` 就是这样处理的，所以 `media_understand` 在 `chat` 与 `code` 里仍然保留。
+- `tool_search`、`get_tool_schema`、`ask_user`、`session_set_mode`、`self_config` 在任何模式都不延迟。
+- browser 核心 `browser_open`、`browser_snapshot`、`browser_exec` 常驻；其余 browser 卫星工具在四种模式下都延迟，`work` 也不例外。
+- MCP 限定名（`{server}__{tool}`）整体豁免内建分区表。MCP 工具的延迟只由 `[tools] defer_mcp_tools` 控制。
+- `[tools] core` 为空或为 `["*"]` 时模式不改核心集。空集是渐进披露关闭的哨兵，模式不能把它重新打开。
+- `artifact_publish` 不被任何模式延迟。
+- 分区是静态的：规则不看消息内容，`src/harness/` 里没有模式相关代码。
+
+## 模式提示行
+
+`SessionMode::prompt_line` 为每档返回一行说明，与执行档位提示行一起渲染在 `OperatingEnvelopeLayer`（priority `1758`，`LayerStability::Dynamic`）。这两行放在动态层而不是缓存稳定的安全层，是因为模式每轮可翻，写进稳定前缀会把整段 provider 前缀缓存作废。
+
+四行提示语都要求模型只在用户明确要求时调用 `session_set_mode`。子代理用 `subagent_prompt_line` 的短版，不带这句契约。
+
+## 解析与持久化
+
+- **三级解析**：请求显式值 → 会话存储值 → 全局默认。团队会话的请求值被强制为 Work。
+- **入口**：`agent.run` 的 `mode` 参数是模式 id 字符串，未知 id 直接报错，不静默回退。`chat.send` 的模式在 `agent` 对象里。
+- **存储**：`sessions.patch` 写 `metadata.session_mode`，会话列表与历史读回 `mode`。
+- **固定模式**：`fixed_mode` 由 Core 强制，会话 patch 与入口请求都拒绝覆盖。
+- **生效时机**：模式只在构建下一轮工具面时读取，切换在下一轮生效。
+- **草稿会话**：尚无会话记录时不写存储，模式随首条消息一起提交。
+
+## 在运行循环里的落点
+
+| 位置 | 作用 |
+| --- | --- |
+| `src/gateway/execution_engine/turn_mode.rs` | 解析本轮模式、读会话存储值、把模式写回会话 |
+| `src/gateway/execution_engine/run_loop/inner.rs` | 按模式计算核心集、把延迟工具并入延迟表、在披露开启时把 `tool_search` 推进核心集 |
+| `src/teams/run_mode.rs` | 团队运行固定 Work，并拒绝按模式延迟团队工具面 |
+| `src/thinker/layers/operating_envelope.rs` | 渲染模式提示行 |
+| `src/agents/subagent_tool/mod.rs` | 把父轮模式焊给子代理提示 |
+
+`codemode` 与三个 worker 工具只在 Code 模式可用，其余模式在注册阶段被过滤；Code 模式还会把工具服务换成 Code 专用实现。
+
+## 客户端入口
+
+### Panel
+
+- 模式选择器列出四档，目录来自 `config.get_tool_permissions` 返回的 `modes`；缺字段视为错误，不是空列表。
+- `/mode` 显示帮助，`/mode <id>` 切换，`/mode default` 清除会话覆盖、回到继承值。
+- 首轮草稿把模式随首条消息提交；已有会话走 `sessions.patch`。
+- 固定模式的会话提示「此会话固定为 X 模式。」并拒绝切换。
+- 命令目录里的直接别名（`/chat`、`/work`、`/code`、`/design`）同样切换模式。带参数时报用法，轮次进行中提示「当前轮次结束后可切换模式。」，需要附件时单独提交。
+
+### TUI
+
+- `/mode` 是静态条目。无参数显示当前模式与用法，`/mode default` 回到全局默认（显示为 `default (<id>)`）。
+- `/chat`、`/work`、`/code`、`/design` 直接切换，不接受参数，带参数提示 `Usage: /design`。
+- 草稿会话只设置首轮模式；已有会话写 `metadata.session_mode` 并回读确认。
+- 固定模式的会话拒绝切换。
+
+### 命令目录
+
+`commands.list` 由 Core 生成：先剔除名为 `mode` 或与任一模式 id 同名的节点，再为每档加一条模式设置动作，并加一条 `mode` 配置动作（参数提示 `[{choices}|default]`）。客户端自己处理这些动作，不走 `tools.invoke`。
+
+### 全局默认
+
+`[policies] mode` 是全局默认模式，`config.update_tool_permissions` 可以修改。
+
+## Code 模式的编排工具
+
+- **`codemode`**：在 QuickJS 里用 `await describe()`、`describe(id)`、`call(id, input)`、`emit(value)` 组合已授权的工具调用，`Promise.all` 可以并发。每次调用是独立 VM：脚本、单个宿主回复与总输出各限 64 KiB，最多 32 条宿主请求、4 个在途子调用，全局 2 个 VM 槽，每 VM 堆 32 MiB、栈 512 KiB，时限取上游期限与 30 秒中较早者。
+- **Worker**：`code_worker_start` 最多 4 个 worker，可指定原生模型或已配置的 ACP harness，共享同一个 Git 基线、各自独立 worktree。`code_worker_status` 用同一个 `operation_id` 查询。`code_worker_apply` 接受产物 ID、绝对目标路径与应用操作 ID，目标必须属于当前会话受信任的仓库、工作区干净、HEAD 匹配候选基线，成功后进入 Git 暂存区，回执无法核实时返回 `uncertain`。
+
+## Design 模式的工作流
+
+1. 确认设计需求、限制与验收标准。
+2. `browser_companion` 启动受管预览，在原生桌面 Chat 的右工作区打开「原型预览」。确认画面可以显示后打开并点选元素，定位与边界写入消息，JPEG 作为图片附件发送。草稿里的截图可以预览或移除，截图不可用时保留元素描述。
+3. 用 Chat 与 Canvas 评审修改，画布沿用版本冲突检查。最终文件通过 `artifact_publish` 发布，在会话文件里下载。可选的 `diagram` 参数接受共享布局器支持的 Mermaid 流程图子集，生成的 HTML 内联 SVG，可离线打开。
+
+预览运行时需要有效的 `[gateway] browser_viewer_origin` 与已启用的 `policies.browser.enabled`，可按需启动；受管启动还要求 Sandbox Provider 支持 `Managed`，当前 macOS 平台表支持。预览资源先处于 `Pending`，用户按当前资源版本确认后变为 `Safe`；刷新先撤下旧画面，资源退回 `Pending` 需要重新确认，资源移除会清除选择。点选控件只在原生桌面 Chat，Web Panel 与 TUI 支持 Design 模式、反馈与产物入口。
+
+## 与其他旋钮的边界
+
+模式与执行档位、思考档位、记忆模式、模型固定并列为每轮可翻的旋钮，走同一条「请求值 → 存储值 → 全局默认」管道。模式不是安全边界：它不收紧工具权限，也不放宽审批。
+
+## 排查
+
+- **工具不在列表里**：先看当前模式。被延迟的工具用 `tool_search` 查找。
+- **切了没生效**：模式在下一轮才读取。
+- **模型切了又跳回**：检查发送路径是否又带上了首轮的模式值。草稿会话只在没有会话记录时携带模式。
+- **MCP 工具被收起**：MCP 延迟只看 `[tools] defer_mcp_tools`，与模式无关。
+- **新增工具族没被收起**：只改 `session_mode.rs` 一处。
+
+## 规划中
+
+尚未实现的候选项：按消息选模式、按工作区粘住模式、work 与 code 一键旁支 chat、transcript 密度档、work 右栏产物台账、自定义模式。
+
+状态：规划中
