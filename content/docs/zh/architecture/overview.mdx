@@ -7,7 +7,7 @@ Aleph 组织为五个水平阶段，形成一个清晰的处理管道：**接口
 
 这条管道是**请求路径** —— 消息经过的顺序。它不是 Agent 的构建主轴。构建主轴见[运行分层](/zh/architecture/runtime-layers)：Prompt → Context → Harness → Loop → Graph，每层只有一个归属。
 
-要深入了解各个子系统，请参阅[网关架构](./gateway)、[工具链](./harness)、[会话服务](./session-service)、[工具架构](./tools)和[记忆系统](./memory)。
+要深入了解各个子系统，请参阅[网关架构](./gateway)、[工具链](./harness)、[会话服务](./session-service)、[工具架构](./tools)和[记忆系统](./memory)。能力描述符、provider、owner binding、lease 与调用准入的分工见[能力体系](../capabilities/overview)和[能力模型](../capabilities/capability-model)。
 
 ## 设计理念
 
@@ -39,7 +39,7 @@ Aleph 的架构建立在四个原则之上，这些原则指导每一个设计�
 │  │      桌面宿主 (NSH)       │  │ CLI │  │ TUI │  │Telegram │  │ Discord │  │
 │  │      aleph-nsh-shell      │  │     │  │     │  │Interface│  │Interface│  │
 │  │ ┌───────────────────────┐ │  └──┬──┘  └──┬──┘  └────┬────┘  └────┬────┘  │
-│  │ │   面板 Panel (WASM)   │ │     │        │          │            │       │
+│  │ │ 面板 Panel (TSX+NSH) │ │     │        │          │            │       │
 │  │ │  interfaces/panel   │ │     │        │          │            │       │
 │  │ └───────────────────────┘ │     │        │          │            │       │
 │  └─────────────┬─────────────┘     │        │          │            │       │
@@ -110,7 +110,7 @@ Aleph 的架构建立在四个原则之上，这些原则指导每一个设计�
 
 最顶层包含所有客户端。每个客户端——无论是桌面宿主承载的 Panel、终端 CLI / TUI 还是 Telegram/Discord 机器人——都连接到同一个网关，使用同一套 JSON-RPC 2.0 协议。既有入口是经过认证的 WebSocket 端点 `ws://127.0.0.1:18790/ws`（路由注册在 `src/gateway/server/mod.rs`）。
 
-**桌面宿主（NSH）。** 原生桌面宿主是"最后一公里原生壳"：`desktop/nsh-shell`，crate `aleph-nsh-shell`，基于 NSH 0.8.0（`desktop/nsh-shell/Cargo.toml`）。它提供：
+**桌面宿主（NSH）。** 原生桌面宿主是"最后一公里原生壳"：`desktop/nsh-shell`，crate `aleph-nsh-shell`，基于 NSH 0.10.0（`desktop/nsh-shell/Cargo.toml`）。它提供：
 - 原生窗口承载 Panel（本机目标为 `http://127.0.0.1:18790`，见 `shared/client/src/connection_target.rs`）
 - 系统托盘（`desktop/nsh-shell/src/app.rs` 中的 `set_tray`）
 - 经 Panel 桥接转发的 OS 通知（`desktop/nsh-shell/src/panel_bridge.rs`，协议类型在 `shared/protocol/src/panel_shell.rs`）
@@ -162,17 +162,17 @@ Aleph 的架构建立在四个原则之上，这些原则指导每一个设计�
 | **Loop** | 跨轮的目标、唤醒与策略 | `src/looping/`、`src/goal/`、`src/strategy/` |
 | **Graph** | 跨循环的治理拓扑 | `src/loop_graph/` |
 
-由此有两个结论。第一，网关与编排器是**请求路径**阶段，不是构建层：它们负责路由和分发，但不负责思考。第二，能力平面（`src/capability/`）横切所有构建层 —— 一切外部可组合之物都是 Capability，无论由哪一层挂载。逐层展开见[运行分层](/zh/architecture/runtime-layers)。
+由此有两个结论。第一，网关与编排器是**请求路径**阶段，不是构建层：它们负责路由和分发，但不负责思考。第二，能力平面（`src/capability/`）横切所有构建层 —— 一切外部可组合之物都是 Capability，无论由哪一层挂载。生产路径以 descriptor → owner binding → resolve/claim → BackendLease → RunningCapabilityCall 为主线，并处理 revision、provider generation 与降级；`ModeHost` 与 `ContextLayerHost` 使用私有控制面，思考轴则由 `ThinkLevel` / `ThinkingProfile` 和模型目录单独解析，不存在生产 `ThinkHost`。逐层展开见[运行分层](/zh/architecture/runtime-layers)，生命周期见[能力体系](../capabilities/overview)。
 
 ---
 
 ## 模块依赖关系
 
-下图展示了 Rust 模块在编译时如何相互依赖。`gateway` crate 是入口点；它分支到接口、路由和编排器。编排器分发到工具链，工具链驱动记忆和执行子系统。`workflow` 模块将声明式模板编译到现有的 `coord_tasks` DAG 中，由 `TeamDispatcher` 执行（参见 [工作流](./workflow)）。
+下图展示的是 **`alephcore` crate 内部模块**的编译期依赖，不是把 `src/gateway/`、`src/orchestrator/` 误画成独立 crate。`gateway` 模块是入口点；它分支到接口、路由和编排器，编排器再通过 Harness 驱动记忆、能力与执行子系统。`workflow` 模块将声明式模板编译到现有的 `coord_tasks` DAG 中，由 `TeamDispatcher` 执行（参见 [工作流](./workflow)）。独立 workspace crate 的边界见[工作空间结构](#工作空间结构)。
 
 ```
                     ┌─────────────┐
-                    │   gateway   │ ← 入口点 (聊天入口, 协议适配器)
+                    │   gateway   │ ← alephcore 内入口模块 (聊天入口, 协议适配器)
                     └──────┬──────┘
                            │ FlowRequest
            ┌────────────────┼────────────────┐
@@ -182,13 +182,16 @@ Aleph 的架构建立在四个原则之上，这些原则指导每一个设计�
      │interfaces │    │  routing  │    │orchestrator│
      └───────────┘    └───────────┘    └─────┬─────┘
                                              │ HarnessRunner::run
-                             ┌────────────────┼────────────────┐
-                             │                │                │
-                              ▼                ▼                ▼
-                        ┌───────────┐    ┌───────────┐    ┌───────────┐
-                        │  harness  │    │  memory   │    │   exec    │
-                        └─────┬─────┘    └───────────┘    └───────────┘
-                              │
+             ┌───────────────┬─┴──────────────┬────────────────┐
+             ▼               ▼                ▼                ▼
+       ┌───────────┐   ┌───────────┐    ┌───────────┐    ┌───────────┐
+       │  harness  │   │capability │    │  memory   │    │   exec    │
+       └─────┬─────┘   └─────┬─────┘    └───────────┘    └───────────┘
+             │               │
+             │         ┌─────┴─────┬──────────┐
+             │         ▼           ▼          ▼
+             │      ModeHost  ContextLayerHost
+             │
              ┌────────────────┼────────────────┐
              │                │                │
              ▼                ▼                ▼
@@ -280,7 +283,7 @@ Aleph 的架构建立在四个原则之上，这些原则指导每一个设计�
 | **verification** | `src/verification/` | Verifier 链（`StopHookVerifier` / `ToolLoopVerifier` / 模型 robustness profile） |
 | **wizard** | `src/wizard/` | 向导流程（RPC 驱动的 `wizard.next` 会话，非 CLI `aleph wizard` 子命令） |
 | **executor** | `src/executor/` | 内置工具注册表（`builtin_registry/`）+ `ToolRegistry` trait；桌面平台实现在此组合根按目标 OS 注入 |
-| **capability** | `src/capability/` | 进程全局能力句柄（可判定是否已安装）、激活 / 审计 / 普查 |
+| **capability** | `src/capability/` | descriptor、revision、owner binding、lease、调用准入、provider generation；ModeHost 与 ContextLayerHost 私有控制面 |
 | **clarification** | `src/clarification/` | 人在回路澄清：挂起的 agent 回合向人提问并解析回答 |
 | **scope** | `src/scope/` | 数据隔离的作用域词汇与环境归属 |
 | **spend** | `src/spend/` | 按主体与整机的 USD 花费上限 |
@@ -308,8 +311,10 @@ Aleph 的架构建立在四个原则之上，这些原则指导每一个设计�
     │
     ▼
 ┌─────────────────────────────────────────────────────┐
-│ 编排器                                              │
+│ 编排器与轮次模式解析                                │
 │   • 解析 AgentDef + FlowSpec                        │
+│   • Auto 新用户轮经 ModeHost router 选固定模式       │
+│   • 固定模式/恢复/后台路径按规则跳过 Auto             │
 │   • 构建 HarnessDeps (SessionService, ToolService, │
 │     Sandbox, AiProvider)                            │
 │   • 分发到 HarnessRunner::run                       │
@@ -492,7 +497,7 @@ aleph/
 │   ├── workflow/           # 声明式工作流模板、编译、.workflow.js 互操作
 │   └── ...                 # 其余模块见上方「核心模块」表
 ├── desktop/
-│   ├── nsh-shell/          # 桌面宿主 aleph-nsh-shell（NSH 0.8.0，薄壳）
+│   ├── nsh-shell/          # 桌面宿主 aleph-nsh-shell（NSH 0.10.0，薄壳）
 │   ├── host/               # aleph-desktop-host：本机 Gateway 准入探测
 │   ├── shared/             # aleph-desktop：DesktopPlatform + *Capability trait、Swift 助手客户端
 │   ├── macos/              # macOS 平台实现（bridge/ 为 Swift 助手）
@@ -507,13 +512,15 @@ aleph/
 │   ├── cli/                # 终端客户端
 │   ├── tui/                # TUI 客户端
 │   └── panel/              # Panel（TypeScript + Rust 绑定，crate aleph-panel-ui）
-├── crates/                 # provider crate：browser、sandbox、voice、MCP、skills、subagents、terminal 等
+├── crates/                 # 可复用边界：slot-api、framing、generation-api、harness-runtime、provider-ipc 等
 ├── docs/                   # 架构文档和设计规范
 └── plugins/                # 插件示例和 SDK
 ```
 
 
 工作空间根 `Cargo.toml` 定义共享依赖版本，以便所有成员保持同步。
+
+根 `alephcore` 包聚合主要业务模块；`crates/aleph-slot-api`、`crates/aleph-framing`、`crates/aleph-generation-api`、`crates/aleph-harness-runtime`，以及 `crates/aleph-sandbox-provider` / `crates/aleph-sandbox-provider-ipc` 这类成对的 provider 包，才是可被其他包独立缓存的 workspace crate。仅在根包内移动模块不会自动改善编译复用。编译证据与开发入口见[构建指南](../development/building)。
 
 ---
 
@@ -657,11 +664,15 @@ Aleph 通过分层协议适配器架构支持多个 AI 提供商：
 
 ---
 
-## 26.7.x 补充
+## 架构补充
 
 ### 第三双生子：会话模式
 
-`chat` / `work` / `code` / `design` 是与 `exec_tier`、`think_level` 并列的**第三个**用户可调维度。它**只对工具呈现面**做静态分区（progressive-disclosure 核心集 + deferred-tool 层级），不影响权限。可在 Panel composer pill、Settings → Policies（全局默认）、`/mode` 或 `session_set_mode` 工具里切换。每个模式在 `OperatingEnvelopeLayer` 追加一行提示；右侧面板的内容由 slot registry 决定，不随模式改变行为。分区表、提示行与切换入口见[会话模式](../concepts/session-modes)。
+`auto` + `chat` / `work` / `code` / `design` / `research` 是与 `exec_tier`、`think_level` 并列的**第三个**用户可调维度。默认 Auto 为每个新用户轮选择一个固定模式；解析后的模式**只对工具呈现面**做静态分区（progressive-disclosure 核心集 + deferred-tool 层级），不影响权限。可在 Panel composer pill、Settings → Policies（全局默认）、`/mode` 或 `session_set_mode` 工具里切换。每个模式在 `OperatingEnvelopeLayer` 追加提示；右侧面板的内容由 slot registry 决定，不随模式改变行为。分区表、Auto 路由与切换入口见[会话模式](../concepts/session-modes)。
+
+### 能力生产生命周期
+
+`src/capability/` 以不可变 descriptor 声明事实；owner binding、`BackendLease`、`CapabilityRevision` 与 provider generation 共同防止旧 reader 或旧 provider 静默继续。`RunningCapabilityCall` 把调用准入保持到真实操作完成；订阅锚定同一快照，必要时返回 `Invalidated` 要求重新描述。ModeHost 与 ContextLayerHost 有各自私有控制面；ThinkLevel 不走 Capability 激活生命周期。详见[能力体系](../capabilities/overview)。
 
 ### 治理拓扑层（loop_graph）
 

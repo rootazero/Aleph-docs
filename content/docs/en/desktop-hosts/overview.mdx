@@ -5,7 +5,7 @@ description: NSH desktop releases, Gateway connections, the local service, the n
 
 ## How the desktop app runs
 
-The Aleph desktop app uses NSH 0.8.0 (`desktop/nsh-shell/Cargo.toml`). NSH manages windows, the tray, shortcuts, notifications, and device credentials. A separate `aleph-server` process provides inference, tools, state, and the Gateway.
+The Aleph desktop app uses NSH 0.10.0 (`desktop/nsh-shell/Cargo.toml`). NSH manages windows, the tray, shortcuts, notifications, and device credentials. A separate `aleph-server` process provides inference, tools, state, and the Gateway.
 
 The app mounts the Panel as an NSH application. Bundled and Local targets use Desktop IPC for Panel RPCs when available. The local default origin is `http://127.0.0.1:18790/`. A Remote target connects from the native app over an authenticated WebSocket to its saved HTTPS Gateway origin. The Gateway also serves the browser build under `/v1/panel` when `panel_web_dir` points at a built copy, and the release `aleph-server` embeds it through `bundled-web-panel` (`src/gateway/config.rs`, `src/gateway/server/connection/web_v1.rs`). See the launch wiring in `desktop/nsh-shell/src/launch.rs`, `desktop/nsh-shell/src/app.rs` and `desktop/nsh-shell/src/panel_host.rs`. [Panel Host](./panel) covers the native surface and host functions.
 
@@ -80,7 +80,7 @@ The host-side query command is `--desktop-ipc-status <socket>`: it reads the Gat
 - The arguments must be exactly this pair (the flag plus one endpoint); on Unix the endpoint must be an absolute path with a file name, on Windows it must be an explicit local named pipe; combining it with QA configuration is refused.
 - The handshake uses `ProtocolVersion { major: 1, minor: 0 }`, client name `aleph-nsh-shell`, `ui_runtime: "nsh"` and an empty feature list.
 - The `health` call times out after 5 seconds and closing the connection after 2 seconds; the response must have `status == "healthy"` and a non-empty `timestamp`, otherwise the query fails.
-- On non-Unix platforms it fails immediately with `Desktop IPC is unavailable on this platform`. That refusal comes from the client-side availability gate, not from missing implementation code: the Windows named-pipe endpoint validation is in the tree (`shared/client/src/local_ipc/windows.rs`), it is simply unreachable while the gate is false.
+- The current `aleph_client::local_ipc::AVAILABLE` gate is true on Unix and Windows. Windows queries use the named-pipe implementation in `shared/client/src/local_ipc/windows.rs`; explicit QA configuration, an invalid endpoint, or an unavailable platform implementation can still fail, but being non-Unix is no longer itself a refusal.
 
 The Gateway being queried must have been started beforehand with the server-side `--desktop-ipc <endpoint>`; see the transport matrix on the [Panel host](./panel) page.
 
@@ -97,12 +97,12 @@ The server-side switch is `aleph-server`'s `--desktop-ipc <endpoint>`. It belong
 | Dimension | Unix | Windows |
 |---|---|---|
 | Endpoint shape | Unix domain socket, absolute path | Named pipe, path prefix `\\.\pipe\` |
-| Available in production | Yes | No: both opt-in commands are refused |
+| Available in production | Yes, with explicit opt-in | Yes, with explicit opt-in; `AVAILABLE = cfg!(any(unix, windows))` |
 | Endpoint validation | Absolute path; the parent directory must be owned by the current uid with mode exactly `0700`; the parent must not be swapped after canonicalization | Must carry the `\\.\pipe\` prefix; the pipe name must be non-empty, must not end in `.` or a space, must keep name plus prefix within 256 UTF-16 code units, and must contain no control characters and none of `\ / :` |
 | Authentication | Same account: the peer uid must match this process | Same account: the pipe object's owner SID must equal the server's account SID, and the server then compares the impersonated client account; the client pins the server process with `GetNamedPipeServerProcessId` and re-checks that process's account and that it is still alive |
 | Listener implementation | `src/gateway/server/connection/local_ipc.rs` | `src/gateway/server/connection/local_ipc/windows.rs` |
 | Client implementation | the `unix` module in `shared/client/src/local_ipc.rs` | `shared/client/src/local_ipc/windows.rs` |
-| Host status query | `desktop/nsh-shell/src/ipc_status.rs` | the Windows branch of the same file (in the tree, but behind the gate) |
+| Host status query | `desktop/nsh-shell/src/ipc_status.rs` | the Windows branch of the same file, using the named-pipe client and same-account authentication |
 
 The validations in the matrix are implemented on the client side, one set per platform:
 
@@ -119,21 +119,19 @@ Windows is not a separate protocol. Admitted connections reuse the same RPC loop
 - The first frame is `system.hello`; subsequent requests use the shared `V1_METHODS` allowlist. See [Protocol v1](../gateway/protocol-v1) and `src/gateway/server/connection/mod.rs`.
 - A connection grants no network-origin privileges: `NO_NETWORK_ORIGIN` is 0.0.0.0 (`src/gateway/server/connection/local_ipc.rs`).
 
-### Why the Windows production entry point is still closed
+### Current Windows status and acceptance boundary
 
-The Windows named-pipe implementation is complete: the client, the Gateway listener, the host CLI validation and the QA script are all in the tree (`qa/nsh_desktop_ipc_windows.py`). What is closed is the **production entry point**, and the reason is stated plainly: the independent-account authorization evidence is not complete yet. The code repository commit `5d89d7aff` says "Keep production Windows Desktop IPC disabled until its independent-account authorization evidence is complete."
+The Windows named-pipe client, Gateway listener, host CLI validation, and QA script (`qa/nsh_desktop_ipc_windows.py`) are all on the production path. `shared/client/src/local_ipc.rs` currently defines `AVAILABLE` as `cfg!(any(unix, windows))`. `src/bin/aleph-server/main.rs` and `src/gateway/server/mod.rs` still check that gate and require explicit opt-in before mounting; omitting `--desktop-ipc` does not open a local listener.
 
-`docs/reference/DESKTOP_SHELL.md` records the same thing: the Windows production entry point still refuses both opt-in commands, and the named-pipe acceptance receipt keeps candidate evidence separate from the missing alternate-account gate — candidate results do not substitute for alternate-account acceptance.
+On 2026-12-13, commits `5449ec676c` and `ba7f85164e` completed the independent-account authorization acceptance and enabled the production entry point. The security boundary remains the **same Windows account**: the pipe DACL, owner SID, server-process identity, and impersonated client account are checked together. This is neither anonymous local access nor a grant of network-origin privileges.
 
-<Callout type="info" title="Evidence-layer receipt">
-The 2026-11-23 receipt (`docs/superpowers/runs/2026-11-23-nsh-panel-s1b-windows-named-pipe-verification.md`) records what was measured **at that time**: the refusal baseline held on both binaries, a diagnostic build with the gate temporarily flipped did connect, and the security-boundary checks were spelled out. It describes a point-in-time experiment, not the current production state.
+<Callout type="info" title="A historical receipt is not current state">
+The 2026-11-23 receipt (`docs/superpowers/runs/2026-11-23-nsh-panel-s1b-windows-named-pipe-verification.md`) records **that date's** refusal baseline, temporary diagnostic build, and missing alternate-account evidence. It no longer describes a closed production entry point; current state is defined by `AVAILABLE` and the acceptance commits above.
 </Callout>
-
-The way out is to complete the authorization acceptance for an independent (alternate) account. Until then the availability gate `AVAILABLE` stays `cfg!(unix)` (`shared/client/src/local_ipc.rs`).
 
 ## Release platforms
 
-The release workflow builds NSH 0.8.0 packages for macOS arm64, Linux x64, and Windows x64. `scripts/nsh_package.sh` runs `nsh package` and adds `aleph-server`. The macOS package also includes `AlephBridge`. See `.github/workflows/aleph-app-release.yml` and [Building](../development/building).
+The release workflow builds NSH 0.10.0 packages for macOS arm64, Linux x64, and Windows x64. `scripts/nsh_package.sh` runs `nsh package` and adds `aleph-server`. The macOS package also includes `AlephBridge`. See `.github/workflows/aleph-app-release.yml` and [Building](../development/building).
 
 - [Panel Host](./panel) — release and development renderers
 - [Protocol v1](../gateway/protocol-v1) — Desktop IPC and Web v1

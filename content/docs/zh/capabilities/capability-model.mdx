@@ -5,7 +5,7 @@ description: "运行时能力描述符、所有权、可见性、策略与后端
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-本页解决一个问题：Aleph 运行时里的一个「能力」（capability）由什么构成，它怎么被授权、怎么被撤销，以及消费方怎样避免拿到陈旧的 handler。代码位于 `src/capability/`（33 个文件）与契约 crate `crates/aleph-slot-api/`。
+本页解决一个问题：Aleph 运行时里的一个「能力」（capability）由什么构成，它怎么被授权、怎么被撤销，以及消费方怎样避免拿到陈旧的 handler。代码位于 `src/capability/` 与契约 crate `crates/aleph-slot-api/`；文件数量会随实现演进，不属于接口契约。
 
 <Callout type="warn" title="先读这一条">
   2026-11-25 的**能力收敛**删掉了 `src/capability/` 里几组「写好了、测过了，但没有挂到生产路径上」的模块：旧的 ambient / audit / grant 模块，以及能力自身的生命周期与激活状态机。能力的「活 / 死」现在由 provider 生命周期承载（见「Provider 生命周期与代」）。
@@ -29,7 +29,7 @@ Zahir::validate_lease──复核──▶ 使用前再检查一次，失效即�
 
 ### 契约 crate 与运行时的边界
 
-`crates/aleph-slot-api/src/` 下有 33 个 Rust 源文件，其中 `crates/aleph-slot-api/src/browser/mod.rs` 组织浏览器契约。依赖只从 `alephcore` 指向 `aleph-slot-api`。契约 crate 不做 I/O，不依赖平台、LLM 或 Tokio runtime（只使用 Tokio 的 `sync`），也不持有隐藏状态；`alephcore::error` 是重新导出，不是第二份定义（`crates/aleph-slot-api/src/lib.rs`）。
+`crates/aleph-slot-api/src/browser/mod.rs` 组织浏览器契约。依赖只从 `alephcore` 指向 `aleph-slot-api`。契约 crate 不做 I/O，不依赖平台、LLM 或 Tokio runtime（只使用 Tokio 的 `sync`），也不持有隐藏状态；`alephcore::error` 是重新导出，不是第二份定义（`crates/aleph-slot-api/src/lib.rs`）。
 
 `crates/aleph-slot-api/src/capability.rs` 定义各宿主共享的能力标识和服务图关系；`crates/aleph-slot-api/src/descriptor.rs` 是工具注册表描述符、重放与实现契约的权威类型定义。`ContractVersion` 是槽位契约的类型（`crates/aleph-slot-api/src/slot.rs`），不是协议常量 `HOOK_CONTRACT_VERSION`（`shared/protocol/src/hook.rs`）。
 
@@ -143,6 +143,17 @@ pub enum OwnershipChange {
 ```
 
 （源码为多行写法，这里压缩。）它在 `OwnershipTree` 自己的互斥锁内、与状态变更同一个临界区里发出，是树的变更方法**唯一**对观察者可见的副作用面。订阅用 `OwnershipTree::subscribe_changes`，它**不经过**全局事件总线、会话事件存储或审批权威。订阅是纯观察：不改状态、不推进 nonce、不注册绑定；接收方落后时会得到滞后计数，应据此从新快照重新对账。
+
+### 注册身份与精确替换
+
+owner binding 不只看 `OwnerRef` 名字。`OwnershipTree` 为每个 `TreeIdentity` 持有独立身份，内部 `RegistrationToken` 同时记录 capability/visibility、owner/lifetime、generation 和 binding nonce。这样旧 token 或另一棵树的 token 不能提交/撤销当前注册。
+
+同一 capability 的重注册有两条不同路径：
+
+- **owner + lifetime 相同**：保留 incumbent generation 和 live effect claims，避免把相同授权事实误判为换代。
+- **owner 或 lifetime 不同**：替换 binding 并清除 claims，但不因此推进整棵树的 epoch。
+
+特殊注册还有 `SpecialRegistrationHandle`：`dispose` 只在 registry 中仍是该 handle 创建的精确 revision 时删除；同名后代注册不受旧 handle 影响。这些是 Core 内部 incarnation 防护，不是外部客户端授权令牌。
 
 ### Provider 生命周期与代
 

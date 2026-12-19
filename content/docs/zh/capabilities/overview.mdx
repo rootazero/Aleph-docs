@@ -1,46 +1,112 @@
 ---
-title: 一切可外部组合的东西都是能力
-description: Aleph 如何跨运行时边界描述、发现、调用、观察与管理能力。
+title: 能力体系
+description: Capability 的描述符、provider、租约、替换、调用准入与内建模式。
 ---
 
-凡是 Agent、Runtime 或其他系统需要动态发现、调用、替换、订阅或管理的功能，都是 **Capability（能力）**。同一个 provider 可以通过能力契约公开可调用操作和事件，消费方通过描述符了解这些行为。设计见 `docs/research/Everything-externally-composable-is-a-Capability.md`。
+# 能力体系（Capability）
 
-## 能力契约
+Aleph 的 Capability 生产模型是「**描述符 + provider + 租约 + 调用准入**」。工具、会话模式、UI、资源与其他宿主功能可以动态发现和替换，但不必共享同一种调用形状或可见范围。
 
-`CapabilityDescriptor` 标识一个能力，并记录它的 schema、修订号、所有者、生命周期和可见性。种类（`CapabilityKind`）用于分类，行为面（`CapabilityFacet`）描述消费方可使用的行为。`Ui` 或 `Terminal` 等种类可以组合多个行为面，包括 `Callable`、`EventSource`、`Subscription`、`ProviderLifecycle` 和 `ExternalEffect`（`src/capability/descriptor.rs`）。
+> **先读边界**：Zahir 是 Core 内的能力门面，不是另一套网络协议；解析只读取已安装声明的元数据，不要求激活 provider。完整类型与策略细节见[能力模型](./capability-model)和[能力平面](./capability-plane)。
 
-| 消费方操作 | 运行时边界 |
-|---|---|
-| 发现 | 通过已挂载的后端或协议投影读取描述符和快照，后端应用可见性与作用域。 |
-| 调用 | 经 Zahir 解析能力。后端租约绑定所有者代，运行时策略在使用前判断是否准入。 |
-| 订阅 | 能力变更经事件路径发布，并按连接的受众过滤。 |
-| 管理 | provider 注册表负责激活与生命周期，撤销或所有者换代会使既有租约失效。 |
-| 替换 | 槽位契约标识组装位置。可配置替换与统一槽位目录见[槽位与替换](./slots-and-replacement)。 |
+## 1. 当前生产路径
 
-## 能力平面在运行分层中的位置
+一次普通调用经过以下边界：
 
-能力平面不是 agent 的第六层。它横切整条构建主轴 —— Prompt、Context、Harness、Loop、Graph —— 因为每个需要外部事物的层，都是以能力的方式去取，而不是直接调用另一个模块。[运行分层](/zh/architecture/runtime-layers)展开这条主轴，本页讲的是它下面的那层平面；Capability、Zahir、Harness、Plugin 四个概念的分工见[能力平面](./capability-plane)。
+```text
+describe / lookup ──> CapabilityDescriptor
+                           │
+resolve ──> BackendLease ──> validate_lease
+                           │
+                    policy admission
+                           │
+                 RunningCapabilityCall
+                           │
+                  handler / provider
+                           │
+                 operation fully ends
+```
 
-由此有两个结论。第一，**工具只是能力的一种，不是唯一一种**：`CapabilityKind` 还覆盖 `Terminal`、`Ui`、`Skill`、`Agent`、`Task`、`EventSource`、`Subscription`、`Plugin` 与 `Hook`（`src/capability/descriptor.rs`）。第二，契约正是实现可替换的原因 —— 描述符、它的所有者、可见性与租约保持稳定，背后的东西则可以换掉。
+- `describe` 返回某个 visibility scope 下的冻结目录快照；`lookup_descriptor` 只取元数据，**不激活 provider**。
+- `resolve` 返回 `BackendLease`，不是可直接使用的裸 handler。租约记录 descriptor revision、owner generation、provider/source evidence 等身份。
+- `validate_lease` 在使用时重新检查代际；目录中存在同名能力不等于旧租约仍有效。
+- policy admission 通过后才产生 `RunningCapabilityCall`。它内部共享 `CallReservation`，必须保留到真实操作（包括异步取消）结束，而不是外层 RPC 一返回就释放。
+- 能力不存在、不可见、租约过期和策略拒绝是不同失败；调用方不能把「同名 id 已注册」当作授权证明。
 
-| 层 | 如何触达自身之外 |
-|---|---|
-| Prompt | 通过文本。它向模型描述能力，本身不调用能力。 |
-| Context | 通过上下文能力织面（`src/context/fabric.rs`）—— 一条声明过的线协议，只有一个准入口，而不是直接调用模块。 |
-| Harness | 通过能力：工具（`ToolService`）、终端会话（`CapabilityKind::Terminal`）、记忆后端。 |
-| Loop | 通过进程内存储与调度器，本身不拥有外部副作用。 |
-| Graph | 通过自己的存储（`src/loop_graph/store.rs`）。它回答拓扑问题；每个语义裁决仍是普通 LLM 轮次。 |
+## 2. 描述符与可见性
 
-## 生产路径
+`CapabilityDescriptor`（`src/capability/descriptor.rs`）包含：
 
-运行时门面可解析已挂载的 Tool、provider、特殊和记忆后端。作用域工具、终端与 Shell 操作，以及运行时拥有的 `aleph/ui` 表面各有执行入口。其余种类由契约命名，可执行适配器需等对应后端挂载。[能力模型](./capability-model)列出了已挂载路径与仍处于设计阶段的工作。
+- 稳定 `CapabilityId` 与 `CapabilityKind`；
+- 单调 `CapabilityRevision`；
+- `LifetimeScope` 与 `OwnerRef`；
+- `VisibilityScope`；
+- schema 引用、services、projection metadata 与 facets。
 
-插件通过清单声明贡献组件。扩展宿主校验这些声明并将组件发布到对应的运行时注册表。可调用工具随后可经工具后端投影为运行时描述符。[插件包](./plugin-package)介绍清单与发布方式，[扩展](../concepts/extensions)说明注册与生命周期。
+`VisibilityScope` 可以按 principal、workspace、session、kind/id 和 approval context 限定目录投影。它控制**谁能看到和解析什么**，不是把私有 handler 变成公共 API。kind 与 facet 也不是同一维度：例如会话模式是 `CapabilityKind::Task`，同时带 `CapabilityFacet::Callable`。
 
-## 相关页面
+## 3. Owner、代际与注册令牌
 
-- [能力模型](./capability-model) — 描述符、租约、provider 代与事件
-- [能力平面](./capability-plane) — Capability、Zahir、Harness、Plugin 的分工与发布所有权
-- [能力启停](./activation) — 每个能力背后的持久开关
-- [信任与后端](./trust-and-backends) — 后端证据与调用边界
-- [槽位与替换](./slots-and-replacement) — 槽位契约与组装规划
+`OwnershipTree` 是 owner binding 的唯一运行时权威。bump、revoke、dispose 和 source publication 都通过它修改 binding；`BackendLease.owner_generation` 在使用时与这棵树核对。
+
+内部的 `RegistrationToken` 将一次注册绑定到具体 `TreeIdentity`、capability/visibility、owner/lifetime、generation 与 binding nonce。`TreeIdentity` 按指针身份比较，因此来自另一棵树的同名字段令牌不能通过校验。
+
+- 同一 capability 以**相同 owner + lifetime** 重注册，保留 incumbent generation 和 live effect claims。
+- 以**不同 owner 或 lifetime** 注册会替换 binding 并清除 claims，但不会凭空推进整棵树 epoch。
+- `SpecialRegistrationHandle::dispose` 只移除自己创建的精确 revision；旧 handle 不能误删后来的同名注册。
+
+这些令牌是 Core 内部防误删/防跨树提交的机制，不是客户端可伪造的授权凭据。
+
+## 4. 替换与快照
+
+替换不是一个可以笼统承诺「原子且无停机」的操作，必须看具体宿主：
+
+- registry revision 单调递增，descriptor/source evidence 让旧 reader 和新实现可区分。
+- policy source 的新 capture 可以继承同一来源的 active-call 计数；旧操作仍计入 quota，直到真正完成。
+- `ModeHost` 在私有 lifecycle lock 中串行执行注册替换和 snapshot 捕获，但**不**把模型推理放进这把锁。
+- 同 ID 模式替换会先确认 revision 有余量，再 unregister 旧实现并 register 新实现。若后半步失败，旧实现已经撤下，不提供隐式回滚；Auto 随后按不可用能力处理并回退 Chat。
+- snapshot 中的 descriptor 与 lease 属于同一代；安装完成后才重新取快照，避免 purpose 来自旧实现、instruction 却来自新实现。
+
+因此，调用方应重新 describe/resolve 并验证新 lease，而不是缓存一个 handler 无限复用。
+
+## 5. 目录订阅与事件
+
+`Zahir::subscribe` 返回 `CapabilityChangeStream`。初始目录快照带 committed cursor；后续变化沿游标提交。接收方落后或无法证明连续时收到 `Invalidated`，必须用新 snapshot + delta 重新同步，不能从空目录假装重启。
+
+独立的 scoped event subscription 用于观察策略拒绝、约束冲突等事件。过滤器和可见性只决定事件能否被观察，**不提供授权**，也不能代替调用时的 lease 与 admission 检查。
+
+## 6. 内建模式与相邻系统
+
+### ModeHost
+
+`src/capability/mode.rs` 将 `chat`、`work`、`code`、`design`、`research` 安装到 `aleph/modes`，另有 router。每个固定模式是私有 `Task + Callable` 能力；公开 purpose 供路由，私有 instruction 只交给执行。router 与目标模式 lease 都必须有效，选择仍只能落在固定模式集合。详见[会话模式](../concepts/session-modes)。
+
+### ThinkLevel 不是 ThinkHost
+
+当前思考轴由 `ThinkLevel`、`ThinkingProfile` 和模型目录解析实现，并不存在一个名为 `ThinkHost` 的生产能力宿主。不要把七档思考级别写成 reserve/activate 生命周期。
+
+### Context Layer 有独立控制面
+
+`ContextLayerHost` 管理授权原文、视图折叠与 continuation；插件通过 `ContextProgress` 报告进度。它不是可以绕过 Core owner 读取全部原文的通用 capability 目录。详见[运行分层](../architecture/runtime-layers)。
+
+## 7. 在现有系统中定位
+
+| 关注点 | 主要实现 |
+|--------|----------|
+| descriptor、revision、lease | `src/capability/descriptor.rs`、`facade.rs` |
+| owner binding 与 RegistrationToken | `src/capability/ownership.rs` |
+| provider registry 与特殊注册 handle | `src/capability/provider_registry.rs`、`special.rs` |
+| 策略、admission 与 RunningCapabilityCall | `src/capability/policy.rs`、`policy_runtime.rs` |
+| Zahir 门面与目录快照 | `src/capability/zahir_facade.rs` |
+| 固定模式与 router | `src/capability/mode.rs` |
+| 上下文授权与折叠 | `src/context/` |
+
+阅读实现时，先区分「descriptor」「provider」「owner binding」「lease」「running call」。大多数生命周期错误都来自把这些层混为一谈。
+
+## 相关文档
+
+- [能力模型](./capability-model)
+- [能力平面](./capability-plane)
+- [插槽与替换](./slots-and-replacement)
+- [架构总览](../architecture/overview)
+- [会话模式](../concepts/session-modes)

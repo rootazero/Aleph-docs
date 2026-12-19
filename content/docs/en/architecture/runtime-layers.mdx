@@ -27,6 +27,12 @@ This axis is not the same thing as the request path. The request path (Interface
 
 **Boundary.** The context layer decides what to keep and how to carry it, not what is true. It compacts; it does not judge whether the work is good. External context capabilities reach the system through exactly one funnel: `ContextCapabilityRequest::admit` takes a host-authenticated `AuthenticatedCaller` and returns an `AdmittedContextCall`, whose fields cannot be built directly by a caller. Native Rust execution stays on the in-process preflight stage; everything that runs outside the process — WASM, MCP, Node or HTTP, any out-of-process worker — speaks the serde JSON contract in `src/context/fabric.rs`.
 
+**Originals and projection.** `RawSnapshot` in `src/session/raw_view.rs` is Core's authorized, ordered snapshot of source events, not a grant to open arbitrary sources. `ViewFold` in `src/context/compact/view.rs` selects eligible historical spans and records the summary, source digest, and producer version; `SessionService::commit_folds` atomically commits a Core-prepared proposal **without retiring source events**. A projected budget may fold a whole exchange, but cannot split a tool call from its result or turn historical summaries into system instructions or new tool calls.
+
+**Plugins and authorization.** `ContextMode::{Off,BuiltinAllowed,PluginOnly}` selects the implementations available to this session. Every operation still validates the `AuthenticatedCaller`, session epoch, authorization version, and branch; replacing the built-in with a plugin neither widens the visible originals nor permits reading another tool's archived result.
+
+**Progress and continuation.** `ContextProgress` distinguishes `Window`, `Queued`, `Running`, `Committed`, `Skipped`, `Failed`, and `Cancelled`. Progress carries token estimates, versions, and journal spans, never summaries or transcript text. Live operations publish through agent trace; `chat.tail` accepts `context_progress: true` to recover a receipt after revalidating the current producer, branch, and authorization. `continued = true` means only that the same run produced another provider response after the commit, so "compacted" is not misreported as "continued".
+
 ---
 
 ## Harness

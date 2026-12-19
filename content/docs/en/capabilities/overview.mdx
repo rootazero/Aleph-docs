@@ -1,46 +1,112 @@
 ---
-title: Everything externally composable is a Capability
-description: How Aleph describes, discovers, invokes, observes, and manages capabilities across runtime boundaries.
+title: Capability System
+description: Capability descriptors, providers, leases, replacement, call admission, and built-in modes.
 ---
 
-A feature that an Agent, Runtime, or another system needs to discover, invoke, replace, subscribe to, or manage is a **Capability**. A provider can expose callable operations and events through the same capability contract. The descriptor gives consumers a shared vocabulary for both behaviors. The design is documented in `docs/research/Everything-externally-composable-is-a-Capability.md`.
+# Capability System
 
-## The capability contract
+Aleph's production Capability model is **descriptor + provider + lease + call admission**. Tools, session modes, UI, resources, and other host functions can be discovered and replaced dynamically without sharing one invocation shape or visibility scope.
 
-A `CapabilityDescriptor` identifies a capability and records its schema, revision, owner, lifetime, and visibility. Its kind (`CapabilityKind`) classifies the capability, while its facets (`CapabilityFacet`) describe the behaviors available to consumers. A kind such as `Ui` or `Terminal` can have several facets, including `Callable`, `EventSource`, `Subscription`, `ProviderLifecycle`, and `ExternalEffect` (`src/capability/descriptor.rs`).
+> **Boundary first**: Zahir is the in-Core Capability facade, not another network protocol; resolution reads installed declaration metadata and does not require provider activation. See [Capability model](./capability-model) and [Capability plane](./capability-plane) for the complete types and policy rules.
 
-| Consumer action | Runtime boundary |
-|---|---|
-| Discover | Read descriptors and snapshots through the mounted backend or protocol projection. The backend applies visibility and scope. |
-| Invoke | Resolve the capability through Zahir. The backend lease ties the resolution to an owner generation, and runtime policy checks admission before use. |
-| Subscribe | Capability changes are published through the event path and filtered for the connection's audience. |
-| Manage | The provider registry owns activation and lifecycle. Revocation or a change in owner generation invalidates existing leases. |
-| Replace | The slot contract identifies the assembly point. Configurable replacement and a unified slot catalog are described in [Slots and Replacement](./slots-and-replacement). |
+## 1. Current Production Path
 
-## Where the capability plane sits
+An ordinary call crosses these boundaries:
 
-The capability plane is not a sixth layer of the agent. It cuts across the whole build axis — Prompt, Context, Harness, Loop, Graph — because every layer that needs something outside itself reaches for it as a capability instead of calling into another module. [Runtime Layers](/architecture/runtime-layers) lays out that axis; this page covers the plane underneath it, and [Capability Plane](./capability-plane) covers how Capability, Zahir, Harness, and Plugin divide the work.
+```text
+describe / lookup ──> CapabilityDescriptor
+                           │
+resolve ──> BackendLease ──> validate_lease
+                           │
+                    policy admission
+                           │
+                 RunningCapabilityCall
+                           │
+                  handler / provider
+                           │
+                 operation fully ends
+```
 
-Two consequences follow. First, **a tool is one kind of capability, not the only kind**: `CapabilityKind` also covers `Terminal`, `Ui`, `Skill`, `Agent`, `Task`, `EventSource`, `Subscription`, `Plugin`, and `Hook` (`src/capability/descriptor.rs`). Second, the contract is what makes an implementation replaceable — the descriptor, its owner, its visibility, and its lease stay stable while the thing behind them changes.
+- `describe` returns a frozen catalog snapshot for one visibility scope. `lookup_descriptor` reads metadata and **does not activate the provider**.
+- `resolve` returns a `BackendLease`, not a bare live handler. The lease records descriptor revision, owner generation, provider/source evidence, and related identity.
+- `validate_lease` checks generations again at use time. A same-name entry in the catalog does not make an old lease valid.
+- Successful policy admission produces a `RunningCapabilityCall`. It shares an internal `CallReservation` that must remain held until the real operation, including asynchronous cancellation, finishes—not merely until the outer RPC returns.
+- Missing, invisible, stale, and policy-denied capabilities are different failures. A registered same-name id is not proof of authorization.
 
-| Layer | How it reaches outside itself |
-|---|---|
-| Prompt | Through text. It describes capabilities to the model; it does not invoke them. |
-| Context | Through the context capability fabric (`src/context/fabric.rs`) — a declared wire contract with a single admission funnel, not a direct module call. |
-| Harness | Through capabilities: tools (`ToolService`), terminal sessions (`CapabilityKind::Terminal`), memory backends. |
-| Loop | Through in-process stores and the scheduler. It owns no external side effect of its own. |
-| Graph | Through its own store (`src/loop_graph/store.rs`). It answers topology questions; every semantic verdict stays an ordinary LLM turn. |
+## 2. Descriptors and Visibility
 
-## Production paths
+`CapabilityDescriptor` (`src/capability/descriptor.rs`) contains:
 
-The runtime facade resolves mounted Tool, provider, special, and memory backends. Scoped tools, terminal and shell operations, and the runtime-owned `aleph/ui` surface have their own execution entry points. Other kinds can be named by the contract while their capability-layer adapters await mounting. [Capability Model](./capability-model) lists the mounted paths and the remaining design work.
+- a stable `CapabilityId` and `CapabilityKind`;
+- a monotonic `CapabilityRevision`;
+- `LifetimeScope` and `OwnerRef`;
+- `VisibilityScope`;
+- schema references, services, projection metadata, and facets.
 
-A plugin contributes components through manifest declarations. The extension host validates and registers those components in the appropriate runtime registries. A callable tool can then be projected through the tool backend as a runtime descriptor. Plugin composition starts with [Plugin Packages](./plugin-package), with registration and lifecycle covered in [Extensions](../concepts/extensions).
+`VisibilityScope` can restrict the catalog projection by principal, workspace, session, kind/id, and approval context. It controls **who can see and resolve what**; it does not turn a private handler into a public API. Kind and facet are separate dimensions: a session mode, for example, is `CapabilityKind::Task` with `CapabilityFacet::Callable`.
 
-## Related pages
+## 3. Owners, Generations, and Registration Tokens
 
-- [Capability Model](./capability-model) — descriptors, leases, provider generations, and events
-- [Capability Plane](./capability-plane) — how Capability, Zahir, Harness, and Plugin divide the work and who owns publication
-- [Capability Activation](./activation) — the durable switches behind every capability
-- [Trust and Backends](./trust-and-backends) — backend evidence and invocation boundaries
-- [Slots and Replacement](./slots-and-replacement) — slot contracts and assembly plans
+`OwnershipTree` is the sole runtime authority for owner bindings. Bump, revoke, dispose, and source publication mutate bindings through this tree, and `BackendLease.owner_generation` is checked against it at use time.
+
+The internal `RegistrationToken` binds one registration to an exact `TreeIdentity`, capability/visibility, owner/lifetime, generation, and binding nonce. `TreeIdentity` uses pointer identity, so a token from another tree cannot pass by presenting identical field values.
+
+- Re-registering the same capability with the **same owner + lifetime** retains the incumbent generation and live effect claims.
+- Registering with a **different owner or lifetime** replaces the binding and clears its claims without spuriously advancing the whole tree epoch.
+- `SpecialRegistrationHandle::dispose` removes only the exact revision it created; an old handle cannot delete a later same-name registration.
+
+These tokens are Core-internal protection against cross-tree commits and accidental deletion, not client-forgeable authorization credentials.
+
+## 4. Replacement and Snapshots
+
+Replacement is not universally atomic or downtime-free; the concrete host defines its boundary:
+
+- Registry revisions increase monotonically, and descriptor/source evidence distinguishes old readers from new implementations.
+- A newer capture of a policy source can inherit that source's active-call count. Old operations continue to consume quota until they actually finish.
+- `ModeHost` serializes registration replacement and snapshot capture under a private lifecycle lock, but does **not** hold that lock during model inference.
+- Same-id mode replacement checks revision headroom, unregisters the old implementation, then registers the new one. If the latter step fails, the old implementation is already withdrawn; there is no implicit rollback, and Auto handles the unavailable mode by falling back to Chat.
+- Descriptors and leases in one snapshot belong to the same generation. A fresh snapshot is captured after installation so purpose cannot come from the old implementation while instruction comes from the new one.
+
+Callers should describe/resolve again and validate a new lease instead of caching one handler indefinitely.
+
+## 5. Catalog Subscriptions and Events
+
+`Zahir::subscribe` returns a `CapabilityChangeStream`. The initial catalog snapshot carries a committed cursor, and subsequent changes commit along that cursor. A receiver that falls behind or cannot prove continuity receives `Invalidated` and must resynchronize from a new snapshot + delta; it must not pretend to restart from an empty catalog.
+
+Independent scoped event subscriptions observe facts such as policy refusals and constraint conflicts. Filters and visibility determine only what can be observed. They **do not grant authorization** and cannot replace lease and admission checks at invocation time.
+
+## 6. Built-in Modes and Adjacent Systems
+
+### ModeHost
+
+`src/capability/mode.rs` installs `chat`, `work`, `code`, `design`, and `research` in `aleph/modes`, plus a router. Each fixed mode is a private `Task + Callable` capability. Its public purpose informs routing, while its private instruction goes only to execution. Both router and target-mode leases must be valid, and selection remains restricted to the fixed set. See [Session modes](../concepts/session-modes).
+
+### ThinkLevel Is Not ThinkHost
+
+The thinking axis currently uses `ThinkLevel`, `ThinkingProfile`, and model-catalog resolution. There is no production Capability host named `ThinkHost`; the seven thinking levels do not follow a reserve/activate lifecycle.
+
+### Context Layer Has Its Own Control Plane
+
+`ContextLayerHost` manages authorized raw history, view folds, and continuation, while plugins report `ContextProgress`. It is not a general Capability catalog through which a plugin can bypass the Core owner and read all raw history. See [Runtime layers](../architecture/runtime-layers).
+
+## 7. Finding the Implementation
+
+| Concern | Primary implementation |
+|---------|------------------------|
+| Descriptors, revisions, leases | `src/capability/descriptor.rs`, `facade.rs` |
+| Owner bindings and RegistrationToken | `src/capability/ownership.rs` |
+| Provider registry and special registration handles | `src/capability/provider_registry.rs`, `special.rs` |
+| Policy, admission, and RunningCapabilityCall | `src/capability/policy.rs`, `policy_runtime.rs` |
+| Zahir facade and catalog snapshots | `src/capability/zahir_facade.rs` |
+| Fixed modes and router | `src/capability/mode.rs` |
+| Context authorization and folds | `src/context/` |
+
+When reading the implementation, distinguish **descriptor**, **provider**, **owner binding**, **lease**, and **running call** first. Most lifecycle bugs come from conflating these layers.
+
+## Related Documents
+
+- [Capability model](./capability-model)
+- [Capability plane](./capability-plane)
+- [Slots and replacement](./slots-and-replacement)
+- [Architecture overview](../architecture/overview)
+- [Session modes](../concepts/session-modes)

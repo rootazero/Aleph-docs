@@ -7,7 +7,7 @@ Aleph is organized into five horizontal stages that form a clean processing pipe
 
 This pipeline is the **request path** — the order in which a message travels. It is not the axis along which the agent is built. For that, see [Runtime Layers](/architecture/runtime-layers): Prompt → Context → Harness → Loop → Graph, each with one owner and one job.
 
-For deeper dives into individual subsystems, see [Gateway Architecture](./gateway), [Harness](./harness), [Session Service](./session-service), [Tool Architecture](./tools), and [Memory System](./memory).
+For deeper dives into individual subsystems, see [Gateway Architecture](./gateway), [Harness](./harness), [Session Service](./session-service), [Tool Architecture](./tools), and [Memory System](./memory). For the split between capability descriptors, providers, owner bindings, leases, and call admission, see [Capability system](../capabilities/overview) and [Capability model](../capabilities/capability-model).
 
 ## Design Philosophy
 
@@ -39,7 +39,7 @@ The five stages below are the request path. They describe where a message goes, 
 │  │    Desktop Host (NSH)     │  │ CLI │  │ TUI │  │Telegram │  │ Discord │  │
 │  │      aleph-nsh-shell      │  │     │  │     │  │Interface│  │Interface│  │
 │  │ ┌───────────────────────┐ │  └──┬──┘  └──┬──┘  └────┬────┘  └────┬────┘  │
-│  │ │     Panel (WASM)      │ │     │        │          │            │       │
+│  │ │   Panel (TSX+NSH)    │ │     │        │          │            │       │
 │  │ │  interfaces/panel   │ │     │        │          │            │       │
 │  │ └───────────────────────┘ │     │        │          │            │       │
 │  └─────────────┬─────────────┘     │        │          │            │       │
@@ -110,7 +110,7 @@ The five stages below are the request path. They describe where a message goes, 
 
 The topmost layer contains all client applications. Every client — the Panel hosted by the desktop host, the terminal CLI / TUI, or a Telegram/Discord bot — connects to the same Gateway and speaks the same JSON-RPC 2.0 protocol. The established entry point is the authenticated WebSocket endpoint `ws://127.0.0.1:18790/ws` (route registered in `src/gateway/server/mod.rs`).
 
-**Desktop host (NSH).** The native desktop host is the "last-mile native shell": `desktop/nsh-shell`, crate `aleph-nsh-shell`, built on NSH 0.8.0 (`desktop/nsh-shell/Cargo.toml`). It provides:
+**Desktop host (NSH).** The native desktop host is the "last-mile native shell": `desktop/nsh-shell`, crate `aleph-nsh-shell`, built on NSH 0.10.0 (`desktop/nsh-shell/Cargo.toml`). It provides:
 - A native window hosting the Panel (`http://127.0.0.1:18790` for the local target, see `shared/client/src/connection_target.rs`)
 - A system tray (`set_tray` in `desktop/nsh-shell/src/app.rs`)
 - OS notifications forwarded through the Panel bridge (`desktop/nsh-shell/src/panel_bridge.rs`, protocol types in `shared/protocol/src/panel_shell.rs`)
@@ -121,7 +121,7 @@ The topmost layer contains all client applications. Every client — the Panel h
 
 The release workflow (`.github/workflows/aleph-app-release.yml`) packages NSH.
 
-Crucially, the host contains **no business logic and no business UI**. All product UI (chat, memory, settings) lives in the Panel (`interfaces/panel`, WASM served by the core); NSH hosts the same Panel rather than a second business UI (`docs/reference/DESKTOP_SHELL.md`). All reasoning, tools, and state live in `aleph-server`. This separation means:
+Crucially, the host contains **no business logic and no business UI**. All product UI (chat, memory, settings) lives in the Panel (`interfaces/panel`, a TSX application with thin NSH/Rust bindings); browsers and NSH host the same Panel rather than a second business UI (`docs/reference/DESKTOP_SHELL.md`). All reasoning, tools, and state live in `aleph-server`. This separation means:
 - The host can be updated independently of the core
 - The core can run headless on a server while the host connects remotely
 - The same core serves the desktop host, CLI, and messaging bots simultaneously
@@ -162,17 +162,17 @@ The build axis is five layers, each with a single owner:
 | **Loop** | Goals, wakes, and strategies across turns | `src/looping/`, `src/goal/`, `src/strategy/` |
 | **Graph** | Governance topology across loops | `src/loop_graph/` |
 
-Two consequences follow. First, the Gateway and Orchestrator are *request-path* stages, not build layers: they route and dispatch, but they do not think. Second, the capability plane (`src/capability/`) cuts across every build layer — anything externally composable is a Capability, whichever layer mounts it. [Runtime Layers](/architecture/runtime-layers) develops this axis layer by layer.
+Two consequences follow. First, the Gateway and Orchestrator are *request-path* stages, not build layers: they route and dispatch, but they do not think. Second, the capability plane (`src/capability/`) cuts across every build layer — anything externally composable is a Capability, whichever layer mounts it. Production follows descriptor → owner binding → resolve/claim → BackendLease → RunningCapabilityCall, with revision, provider-generation, and degradation handling. `ModeHost` and `ContextLayerHost` use private control planes; the thinking axis is resolved separately through `ThinkLevel` / `ThinkingProfile` and the model catalog, with no production `ThinkHost`. [Runtime Layers](/architecture/runtime-layers) develops the build axis; see the [Capability system](../capabilities/overview) for lifecycle details.
 
 ---
 
 ## Module Dependencies
 
-The following diagram shows how Rust modules depend on each other at compile time. The `gateway` crate is the entry point; it fans out into interfaces, routing, and the orchestrator. The orchestrator dispatches to the harness, which drives memory and execution subsystems. The `workflow` module compiles declarative templates into the existing `coord_tasks` DAG executed by the `TeamDispatcher` (see [Workflow](./workflow)).
+The following diagram shows compile-time dependencies among **modules inside the `alephcore` crate**, not independent `gateway` or `orchestrator` crates. The `gateway` module is the entry point; it fans out into interfaces, routing, and the orchestrator. The orchestrator dispatches to the Harness, which drives memory, capabilities, and execution. The `workflow` module compiles declarative templates into the existing `coord_tasks` DAG executed by the `TeamDispatcher` (see [Workflow](./workflow)). Independent workspace-crate boundaries appear under [Workspace Structure](#workspace-structure).
 
 ```
                     ┌─────────────┐
-                    │   gateway   │ ← Entry point (chat ingress, protocol adapters)
+                    │   gateway   │ ← alephcore entry module (chat ingress, protocol adapters)
                     └──────┬──────┘
                            │ FlowRequest
            ┌────────────────┼────────────────┐
@@ -181,14 +181,17 @@ The following diagram shows how Rust modules depend on each other at compile tim
      ┌───────────┐    ┌───────────┐    ┌───────────┐
      │interfaces │    │  routing  │    │orchestrator│
      └───────────┘    └───────────┘    └─────┬─────┘
-                                             │ HarnessRunner::run
-                            ┌────────────────┼────────────────┐
-                            │                │                │
-                             ▼                ▼                ▼
-                       ┌───────────┐    ┌───────────┐    ┌───────────┐
-                       │  harness  │    │  memory   │    │   exec    │
-                       └─────┬─────┘    └───────────┘    └───────────┘
-                             │
+                             │ HarnessRunner::run
+             ┌───────────────┬─┴──────────────┬────────────────┐
+             ▼               ▼                ▼                ▼
+       ┌───────────┐   ┌───────────┐    ┌───────────┐    ┌───────────┐
+       │  harness  │   │capability │    │  memory   │    │   exec    │
+       └─────┬─────┘   └─────┬─────┘    └───────────┘    └───────────┘
+             │               │
+             │         ┌─────┴─────┬──────────┐
+             │         ▼           ▼          ▼
+             │      ModeHost  ContextLayerHost
+             │
             ┌────────────────┼────────────────┐
             │                │                │
             ▼                ▼                ▼
@@ -280,7 +283,7 @@ The following diagram shows how Rust modules depend on each other at compile tim
 | **verification** | `src/verification/` | Verifier chain (`StopHookVerifier` / `ToolLoopVerifier` / model robustness profile) |
 | **wizard** | `src/wizard/` | Wizard flows (RPC-driven `wizard.next` sessions; no CLI `aleph wizard` subcommand) |
 | **executor** | `src/executor/` | Built-in tool registry (`builtin_registry/`) + the `ToolRegistry` trait; the desktop platform implementation is injected here at the composition root per target OS |
-| **capability** | `src/capability/` | Process-global capability handles that can report whether they were installed; activation / audit / census |
+| **capability** | `src/capability/` | Descriptors, revisions, owner bindings, leases, call admission, provider generations; private ModeHost and ContextLayerHost control planes |
 | **clarification** | `src/clarification/` | Human-in-the-loop clarification: a parked agent turn asks the human and interprets the answer |
 | **scope** | `src/scope/` | Scope vocabulary and ambient attribution for data isolation |
 | **spend** | `src/spend/` | Per-principal and machine-total USD spend ceilings |
@@ -308,8 +311,10 @@ Client Request (JSON-RPC over WebSocket)
     │
     ▼
 ┌─────────────────────────────────────────────────────┐
-│ Orchestrator                                        │
+│ Orchestrator + turn-mode resolution                 │
 │   • Resolve AgentDef + FlowSpec                     │
+│   • Route new Auto user turns through ModeHost      │
+│   • Skip Auto for fixed/resumed/background paths    │
 │   • Build HarnessDeps (SessionService, ToolService, │
 │     Sandbox, AiProvider)                            │
 │   • Dispatch to HarnessRunner::run                  │
@@ -492,7 +497,7 @@ aleph/
 │   ├── workflow/           # Declarative workflow templates, compilation, .workflow.js interop
 │   └── ...                 # Remaining modules: see the Core Modules table above
 ├── desktop/
-│   ├── nsh-shell/          # Desktop host aleph-nsh-shell (NSH 0.8.0, thin shell)
+│   ├── nsh-shell/          # Desktop host aleph-nsh-shell (NSH 0.10.0, thin shell)
 │   ├── host/               # aleph-desktop-host: local Gateway admission probe
 │   ├── shared/             # aleph-desktop: DesktopPlatform + *Capability traits, Swift helper client
 │   ├── macos/              # macOS platform implementation (bridge/ is the Swift helper)
@@ -507,13 +512,15 @@ aleph/
 │   ├── cli/                # Terminal client
 │   ├── tui/                # TUI client
 │   └── panel/              # Panel (TypeScript + Rust binding, crate aleph-panel-ui)
-├── crates/                 # Provider crates: browser, sandbox, voice, MCP, skills, subagents, terminal, …
+├── crates/                 # Reusable boundaries: slot-api, framing, generation-api, harness-runtime, provider-ipc, …
 ├── docs/                   # Architecture docs and design specs
 └── plugins/                # Plugin examples and SDK
 ```
 
 
 The workspace root `Cargo.toml` defines shared dependency versions so all members stay in sync.
+
+The root `alephcore` package aggregates most product modules. `crates/aleph-slot-api`, `crates/aleph-framing`, `crates/aleph-generation-api`, `crates/aleph-harness-runtime`, and paired provider packages such as `crates/aleph-sandbox-provider` / `crates/aleph-sandbox-provider-ipc` are workspace crates that other packages can cache independently. Moving modules inside the root package does not itself improve build reuse. See [Building](../development/building) for the measured evidence and development entry points.
 
 ---
 
@@ -656,11 +663,15 @@ The `PolicyEngine` performs stateless permission checks at the Executor level, e
 For the authoritative system architecture, see the canonical [Architecture Reference](https://github.com/rootazero/Aleph/blob/main/docs/reference/ARCHITECTURE.md) in the source repository.
 ---
 
-## 26.7.x Addendum
+## Architecture Addendum
 
 ### The Third Twin: Session Mode
 
-`chat` / `work` / `code` / `design` is the **third** user-adjustable axis alongside `exec_tier` and `think_level`. It statically partitions the tool **presentation** surface only (progressive-disclosure core set + deferred-tool tier), never permissions. Switchable from the Panel composer pill, from Settings → Policies (global default), from `/mode`, or via the `session_set_mode` tool. Each mode adds one prompt line at `OperatingEnvelopeLayer`; the right pane takes its content from the slot registry and does not change behavior by mode. See [Session modes](../concepts/session-modes) for the partition tables, the prompt line, and the switch entry points.
+`auto` plus `chat` / `work` / `code` / `design` / `research` is the **third** user-adjustable axis alongside `exec_tier` and `think_level`. Auto selects a fixed mode for each new user turn; the resolved mode statically partitions the tool **presentation** surface only (progressive-disclosure core set + deferred-tool tier), never permissions. Switch from the Panel composer pill, Settings → Policies (global default), `/mode`, or the `session_set_mode` tool. Each mode adds instructions at `OperatingEnvelopeLayer`; the right pane takes its content from the slot registry and does not change behavior by mode. See [Session modes](../concepts/session-modes) for partitions, Auto routing, and switch entry points.
+
+### Production Capability Lifecycle
+
+`src/capability/` uses immutable descriptors to declare facts; owner bindings, `BackendLease`, `CapabilityRevision`, and provider generations stop stale readers or providers from silently continuing. `RunningCapabilityCall` keeps call admission alive until the real operation completes. Subscriptions anchor to one snapshot and return `Invalidated` when the consumer must describe again. ModeHost and ContextLayerHost have private control planes; ThinkLevel does not use a Capability activation lifecycle. See the [Capability system](../capabilities/overview).
 
 ### Loop-Graph Governance Layer (`loop_graph`)
 

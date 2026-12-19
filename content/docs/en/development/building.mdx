@@ -93,9 +93,36 @@ Aleph/
     └── panel/                   # NSH Panel application (TypeScript + Rust binding)
 ```
 
+### Core workspace boundaries and build reuse
+
+The root `alephcore` package still aggregates the server, harness, gateway, and other modules. **Moving a module does not automatically create a reusable compilation unit.** A downstream crate can remain cached only when the final binary's code has actually moved into a workspace crate and callers use a stable crate boundary.
+
+The important boundaries under `crates/`:
+
+| Crate | Responsibility |
+|-------|----------------|
+| `aleph-slot-api` | Core-facing slot API shared by the server, harness, and `aleph-nsh-shell` |
+| `aleph-framing` | Bounded length-prefixed UTF-8 frames shared by production clients and servers; IPC test stubs do not replace the production implementation |
+| `aleph-generation-api` | Common generation request/response contracts between providers and consumers |
+| `aleph-harness-runtime` | Independent crate boundary for Harness execution runtime code |
+| `aleph-provider-ipc` | Provider subprocess protocol and IPC types |
+
+In this week's `59b61ff558` framing experiment, one specific protocol change reduced the number of libraries requiring recompilation from **4→3** while retaining the sandbox IPC cache. This is **dependency-isolation evidence**, not a stable wall-clock speedup: the measured wall-clock difference was +0.092590 seconds with overlapping samples.
+
+`09ad673019` extracted the middle of `shared/client` requests into the non-generic `request_value`, avoiding three callers' duplicated `async move` state-machine monomorphization. The corresponding LLVM IR fell from 73,329 to 27,910 lines (**−61.939%**). Less IR demonstrates generated-code deduplication; by itself it does not prove faster full builds or application startup.
+
+### Development builds and the NSH fast entry point
+
+The root `Cargo.toml` enables `incremental = true` under `[profile.dev]` and retains line-table debug information. Incremental compilation avoids repeated work but increases disk use under `target/debug/incremental`; clearing the build cache makes the next build cold.
+
+- `just nsh-dev`: builds and stages the required artifacts before starting the shared development configuration; `just shell-dev` remains a compatibility alias.
+- `just nsh-dev-fast`: uses the same startup recipe but skips prebuilding and staging. Use it only when existing artifacts still match the source; use the full `nsh-dev` after source changes or for the first launch.
+
+The measured pre-launch median fell from 69.232215 seconds to 0.070955 seconds because **the pre-launch work was skipped**. This is not a full application-startup speedup.
+
 ### Package the NSH desktop app
 
-Install NSH 0.8.0 and run `just shell-build` on the target platform. It builds the Panel web package and `aleph-server`, then runs `nsh package` through `scripts/nsh_package.sh` and adds the server to the app under `target/nsh-out/`. The macOS package also includes `AlephBridge`. `just shell-dev` starts the development host with `nsh run` (`justfile`).
+Install NSH 0.10.0 and run `just shell-build` on the target platform. It builds the Panel web package and `aleph-server`, then runs `nsh package` through `scripts/nsh_package.sh` and adds the server to the app under `target/nsh-out/`. The macOS package also includes `AlephBridge`. Use `just nsh-dev` (or the `just shell-dev` alias) for development; only use `just nsh-dev-fast` to skip prebuilding when artifacts are current (`justfile`).
 
 Release CI builds the NSH web package with `scripts/nsh_web_package.sh`, uploads it as an artifact, and only then packages for macOS arm64, Linux x64, and Windows x64 (`.github/workflows/aleph-app-release.yml`). [Panel Host](../desktop-hosts/panel) covers the optional TSX AppView.
 

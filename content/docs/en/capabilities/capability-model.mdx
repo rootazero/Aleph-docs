@@ -5,7 +5,7 @@ description: "Reference for runtime capability descriptors, ownership, visibilit
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-This page answers one question: what makes up a runtime "capability" in Aleph, how it is authorized and revoked, and how a consumer avoids ending up with a stale handler. The code lives in `src/capability/` (33 files) and the contract crate `crates/aleph-slot-api/`.
+This page answers one question: what makes up a runtime "capability" in Aleph, how it is authorized and revoked, and how a consumer avoids ending up with a stale handler. The code lives in `src/capability/` and the contract crate `crates/aleph-slot-api/`; the exact file count evolves and is not an interface contract.
 
 <Callout type="warn" title="Read this first">
   The 2026-11-25 **capability convergence** removed several modules from `src/capability/` that were "written and tested but not mounted on a production path": the old ambient / audit / grant modules, plus the capability's own lifecycle and activation state machines. A capability's "alive or dead" state is now carried by the provider lifecycle (see "Provider lifecycle and generations").
@@ -29,7 +29,7 @@ See `src/capability/ownership.rs` for the binding and `src/capability/zahir_faca
 
 ### The boundary between the contract crate and the runtime
 
-`crates/aleph-slot-api/src/` contains 33 Rust source files, with the browser contracts organized under `crates/aleph-slot-api/src/browser/mod.rs`. The dependency runs one way, from `alephcore` to `aleph-slot-api`. The contract crate does no I/O, has no platform or LLM dependencies, uses Tokio’s `sync` feature but not its runtime, and holds no hidden state. `alephcore::error` re-exports the contract types rather than defining them a second time (`crates/aleph-slot-api/src/lib.rs`).
+Browser contracts are organized under `crates/aleph-slot-api/src/browser/mod.rs`. The dependency runs one way, from `alephcore` to `aleph-slot-api`. The contract crate does no I/O, has no platform or LLM dependencies, uses Tokio’s `sync` feature but not its runtime, and holds no hidden state. `alephcore::error` re-exports the contract types rather than defining them a second time (`crates/aleph-slot-api/src/lib.rs`).
 
 `crates/aleph-slot-api/src/capability.rs` defines capability identity and service-graph relations shared by all hosts. `crates/aleph-slot-api/src/descriptor.rs` is the authoritative definition of tool-registry descriptors, replay contracts, and implementation contracts. `ContractVersion` is the slot contract type (`crates/aleph-slot-api/src/slot.rs`), not the protocol constant `HOOK_CONTRACT_VERSION` (`shared/protocol/src/hook.rs`).
 
@@ -143,6 +143,17 @@ pub enum OwnershipChange {
 ```
 
 (Multi-line in the source; condensed here.) It is emitted under `OwnershipTree`'s own mutex, in the same critical section that mutates state, and is the **only** observer-visible side effect of the tree's mutation methods. Observers subscribe through `OwnershipTree::subscribe_changes`; the stream does **not** route through any global bus, session event store, or approval authority. Subscribing is pure observation: it changes no state, does not advance the nonce, and registers no binding. A receiver that falls behind gets a lagged count and should reconcile against a fresh snapshot.
+
+### Registration identity and exact replacement
+
+An owner binding is not identified by the `OwnerRef` name alone. Each `OwnershipTree` has a distinct `TreeIdentity`, and the internal `RegistrationToken` also records capability/visibility, owner/lifetime, generation, and binding nonce. An old token or a token from another tree therefore cannot commit or withdraw the current registration.
+
+Re-registering the same capability follows two different paths:
+
+- **Same owner + lifetime**: retain the incumbent generation and live effect claims instead of misclassifying the same authorization fact as a new generation.
+- **Different owner or lifetime**: replace the binding and clear claims without advancing the whole tree epoch.
+
+Special registrations also have `SpecialRegistrationHandle`: `dispose` removes an entry only while its exact revision is still the one created by that handle. A later same-name registration is unaffected by an old handle. These are Core-internal incarnation guards, not external client authorization tokens.
 
 ### Provider lifecycle and generations
 

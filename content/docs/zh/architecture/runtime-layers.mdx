@@ -27,6 +27,12 @@ Aleph 的运行时沿着一条主轴构建：**Prompt → Context → Harness �
 
 **边界。** Context 层决定保留什么、如何搬运，不判断事情的对错。它负责压缩，不负责评判工作质量。外部上下文能力只经由一条通道进入系统：`ContextCapabilityRequest::admit` 接受经宿主认证的 `AuthenticatedCaller`，返回 `AdmittedContextCall`，其字段无法由调用方直接构造。原生 Rust 执行留在进程内的预检阶段；凡是跑在进程之外的东西——WASM、MCP、Node 或 HTTP、任何进程外工作者——都走 `src/context/fabric.rs` 里的 serde JSON 契约。
 
+**原文与投影。** `src/session/raw_view.rs` 的 `RawSnapshot` 是 Core 授权后提供的有序原始事件快照，不是让调用方任意打开来源的授权。`src/context/compact/view.rs` 的 `ViewFold` 只选择可折叠的历史范围并记录摘要、来源 digest 与 producer 版本；`SessionService::commit_folds` 原子提交 Core 准备好的 proposal，**不退役源事件**。预算投影可以折叠完整交换，不能拆散工具调用与结果，也不能从历史摘要生成系统指令或新的工具调用。
+
+**插件与授权。** `ContextMode::{Off,BuiltinAllowed,PluginOnly}` 只选择当前会话可用实现。每次操作仍由 `AuthenticatedCaller`、会话 epoch、授权版本与 branch 共同校验；换成插件不会扩大可见原文，也不能借另一个工具的归档结果越权取数。
+
+**进度与继续。** `ContextProgress` 区分 `Window`、`Queued`、`Running`、`Committed`、`Skipped`、`Failed`、`Cancelled`。进度只含 token 估算、版本和 journal span，不带摘要或对话正文。正在运行的操作通过 agent trace 推送；`chat.tail` 可用 `context_progress: true` 查询恢复回执，恢复时重新校验当前 producer、branch 和授权。`continued = true` 只表示同一 run 在提交后又得到 provider 响应，不把「已压缩」误报为「已继续」。
+
 ---
 
 ## Harness

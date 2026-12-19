@@ -93,9 +93,36 @@ Aleph/
     └── panel/                   # NSH Panel 应用（TypeScript + Rust 绑定）
 ```
 
+### Core workspace 边界与编译复用
+
+根包 `alephcore` 仍是 server、harness、gateway 等模块的聚合体；**移动模块不会自动形成可独立复用的编译单元**。只有最终二进制需要的代码真正进入 workspace crate，且调用方通过稳定 crate 接口访问，未变更的下游 crate 才能保持缓存。
+
+当前 `crates/` 下的关键边界：
+
+| Crate | 职责 |
+|-------|------|
+| `aleph-slot-api` | Core 对外共享的 slot API；server、harness 与 `aleph-nsh-shell` 复用同一类型边界 |
+| `aleph-framing` | 生产客户端与服务端共用的有界 length-prefixed UTF-8 frame；不让 IPC 测试桩替代生产实现 |
+| `aleph-generation-api` | 生成请求/响应与 provider 之间的公共协议 |
+| `aleph-harness-runtime` | Harness 执行运行时的独立 crate 边界 |
+| `aleph-provider-ipc` | provider 子进程协议与 IPC 类型 |
+
+本周 `59b61ff558` 的帧拆分实验在一个特定 protocol 变更场景中，把需要重新编译的库数从 **4→3**，并保留了 sandbox IPC 缓存。这是**依赖隔离**证据，不是稳定的墙钟提速：同次墙钟差异为 +0.092590 秒且样本区间重叠。
+
+`09ad673019` 则把 `shared/client` 的请求中段抽成非泛型 `request_value`，减少三个调用方重复单态化的 `async move` 状态机。对应 LLVM IR 从 73,329 行降到 27,910 行（**−61.939%**）；IR 减少说明生成代码去重，也不能单独证明完整构建或启动更快。
+
+### 开发构建与 NSH 快入口
+
+根 `Cargo.toml` 的 `[profile.dev]` 启用 `incremental = true`，保留行表调试信息。增量编译减少重复工作，但会增加 `target/debug/incremental` 磁盘占用；清理构建缓存的代价是下一次冷构建。
+
+- `just nsh-dev`：先构建并暂存所需产物，再启动共享开发配置；`just shell-dev` 是它的兼容别名。
+- `just nsh-dev-fast`：复用同一启动配方，但跳过前置构建和暂存；适合已构建产物仍与源码匹配的快速重启。改源码或首次启动应使用完整 `nsh-dev`。
+
+实测前置阶段中位数从 69.232215 秒降到 0.070955 秒只说明**跳过了前置工作**，不是完整应用启动加速。
+
 ### 打包 NSH 桌面应用
 
-安装 NSH 0.8.0 后在目标平台运行 `just shell-build`。它先构建 Panel 的 web 包与 `aleph-server`，再通过 `scripts/nsh_package.sh` 执行 `nsh package`，将服务加入 `target/nsh-out/` 下的桌面应用。macOS 包还包含 `AlephBridge`。开发模式用 `just shell-dev` 调用 `nsh run`（`justfile`）。
+安装 NSH 0.10.0 后在目标平台运行 `just shell-build`。它先构建 Panel 的 web 包与 `aleph-server`，再通过 `scripts/nsh_package.sh` 执行 `nsh package`，将服务加入 `target/nsh-out/` 下的桌面应用。macOS 包还包含 `AlephBridge`。开发模式用 `just nsh-dev`（或别名 `just shell-dev`）；产物已是最新时才用 `just nsh-dev-fast` 跳过前置构建（`justfile`）。
 
 发布 CI 先用 `scripts/nsh_web_package.sh` 构建 NSH web 包并上传为构件，再为 macOS arm64、Linux x64、Windows x64 打包（`.github/workflows/aleph-app-release.yml`）。可选 TSX AppView 见 [Panel 宿主](../desktop-hosts/panel)。
 

@@ -11,7 +11,7 @@ description: "NSH 桌面应用如何把 Panel 嵌进原生 surface、如何回�
 
 | Crate | 路径 | 职责 |
 |---|---|---|
-| `aleph-nsh-shell` | `desktop/nsh-shell/` | 应用本体。NSH 0.8.0，应用 id `ai.aleph.desktop`，版本 `26.9.1`。 |
+| `aleph-nsh-shell` | `desktop/nsh-shell/` | 应用本体。NSH 0.10.0，应用 id `ai.aleph.desktop`，版本 `26.9.1`。 |
 | `aleph-desktop-host` | `desktop/host/` | 宿主 I/O，不依赖 UI 框架，也不依赖 Core。 |
 | `aleph-desktop` | `desktop/shared/` | 跨平台的 capability 契约。 |
 | `aleph-desktop-linux`、`aleph-desktop-macos`、`aleph-desktop-windows` | `desktop/linux/`、`desktop/macos/`、`desktop/windows/` | 各平台分支。 |
@@ -27,6 +27,17 @@ Panel 代码本身用 `include_str!` 编进 shell 二进制：bundle 与 capabil
 同一时刻只有一个 surface 是活的。第二个 surface 不会加载 Panel。
 
 shell 会隐藏平台标题栏，把那条区域交给 Panel 自己。`panel_surface::title_bar`（`desktop/nsh-shell/src/panel_surface.rs`）要求一个 34 点高、样式为 `TitleBarStyle::Hidden` 的标题栏，其中由 NSH 侧画出一条可拖拽的条带，其左侧块与 Panel 侧边栏同宽。Panel 用 `aleph.windowChrome` 宿主函数（`bind_window_chrome`）把该宽度、当前主题以及这条条带需要的颜色报给宿主，变更通过 `aleph.windowChrome.changed` 事件推送。在 Linux 上，平台仍把最小化、最大化与关闭按钮留在隐藏标题栏的右侧。
+
+## 本地视图与连接生命周期
+
+NSH 0.10.0 的本地 surface 不只负责「挂载一次 Panel」。视图隐藏、离开、替换或窗口关闭时，宿主必须让旧一代的进行中操作失效：
+
+- **Retiring in-flight choices**：本地选择器开始退旧后，异步返回的 choice 不能再展示或写入新视图；只有当前 **visible owner** 可以消费结果。
+- **Enrollment callbacks**：设备/工作区 enrollment 回调必须核对当前 owner 与连接代际。菜单刷新或重新进入页面不会继承旧回调。
+- **Local binding exchange**：本地绑定交换按 owner 和连接建立顺序提交，旧交换不能覆盖新绑定。
+- **Renewal / restart**：显式恢复可以重建连接，但只作用于仍归属当前窗口的 child；重新启动前必须验证 child ownership，不能停止另一个窗口或新一代连接已经收养的服务。
+
+这些规则解释了两个常见现象：连接陈旧时 Panel 重新取数，而不是重放旧视图；服务重启是显式恢复动作，而不是菜单刷新或页面隐藏的隐式副作用。
 
 ## 桌面工作台
 
@@ -123,7 +134,7 @@ just shell-tsx-dev /absolute/path/to/socket
 
 ## 已知限制
 
-- 本地 Desktop IPC 通过 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`）在 Unix 启用。Windows 桌面应用可通过 Remote 连接，Windows 命名管道的生产入口仍关闭。
+- 本地 Desktop IPC 通过 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`）在 Unix 与 Windows 启用；Gateway 仍需显式 `--desktop-ipc`。Windows 使用命名管道和同账户认证，Remote WebSocket 仍是跨机连接方式。
 
 ## 历史：WebView 桥接
 

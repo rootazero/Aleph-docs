@@ -1,89 +1,109 @@
 ---
 title: "Session modes"
-description: "How the chat, work, code, and design modes partition the tool surface, resolve the per-turn mode, persist it on the session, and how Panel and TUI switch it."
+description: "How Auto and the fixed chat, work, code, design, and research modes partition tools, route each turn, persist the choice, and appear in Panel and TUI."
 ---
 
-A session mode decides which tools the next request presents to the model and appends one mode line to the system prompt. A mode only changes tool presentation and prompt wording. It never changes execution authority: approval is decided by the execution tier and the approval gates, the allowed tool set by tool permissions, and file and network boundaries by the sandbox. The default mode is `work`.
+A session mode decides which tools the next request presents to the model and supplies the matching working instructions. Users can choose `auto` or pin one of `chat`, `work`, `code`, `design`, and `research`: the picker has six entries, but there are only five fixed execution modes. The default choice is `auto`.
 
-All four modes are defined in one file, `src/config/types/policies/session_mode.rs`: the `SessionMode` enum, the per-mode partition tables, `effective_core_tools`, and `defers_tool`. Adding a tool family touches that file and nothing else.
+A mode changes tool presentation and prompt wording. It never changes execution authority: approval is decided by the execution tier and approval gates, the allowed tool set by tool permissions, and file and network boundaries by the sandbox.
 
-## The four modes
+The five execution modes and their tool partitions are defined in `src/config/types/policies/session_mode.rs`. Auto routing and the replaceable mode capabilities live in `src/capability/mode.rs`.
 
-| Mode | Purpose | Change relative to `[tools] core` | Deferred tools |
+## Auto routing and the five fixed modes
+
+| Choice | Purpose | Change relative to `[tools] core` | Initially deferred tools |
 | --- | --- | --- | --- |
+| `auto` | Select the fixed mode that best matches the primary outcome of each new user turn | Depends on the resolved mode | Depends on the resolved mode |
 | `chat` | Conversation and memory | Subtracts `bash`, `code_exec`, `file_write`, `file_edit`, `file_ops` | Desktop, browser, team, task, node, generation, scheduling and automation families |
-| `work` | Multi-step work and deliverables (default) | No change | Browser satellite tools only |
+| `work` | Multi-step work and deliverables | No change | Browser satellite tools only |
 | `code` | Software development | Adds `apply_patch`, `ctx_search`, `codemode`, `code_worker_start`, `code_worker_status`, `code_worker_apply` | Desktop, generation, meetings |
 | `design` | Agreeing, previewing, iterating and delivering a visual need | Adds `canvas`, `browser_companion`, `browser_screenshot`, `file_read`, `file_write`, `file_edit`, `apply_patch`, `artifact_publish` | Desktop, scheduling, automation, meetings |
+| `research` | Investigate a question, compare sources, check conflicts and cite evidence | Adds `search`, `web_fetch`, `file_read`, `grep`, `find`, `ctx_search`, `research_contribute` | `apply_patch`, `code_check`, `code_worker`, `codemode` and exact development-tool names |
 
-### Deferred sets per mode
+Auto is a selection policy, not a sixth execution profile. After routing, the turn uses one concrete fixed mode. `auto` can also be saved as the session preference through `/mode auto` or the mode picker.
+
+### Deferred sets per fixed mode
 
 - **`chat`**: `desktop`, `browser`, `team`, `task`, `node`, `image_generate`, `video_generate`, `audio_generate`, `speech_generate`, `pdf_generate`, `cron_manage`, `hooks`, `automation`, `heartbeat`, `goal`, `loop`, `workflow`, `google_meet`, `hub`, `skill_install`, `skill_manage`, `a2a`, `acp`, `gateway_route`, `apply_patch`, `code_check`, `strategy`, `vault_store`, `session_collaborate`, `session_turn`, `canvas`, plus the exact names `media` and `media_send`.
 - **`code`**: `desktop`, `image_generate`, `video_generate`, `audio_generate`, `speech_generate`, `google_meet`, plus `media` and `media_send`.
 - **`design`**: `desktop`, `cron_manage`, `automation`, `heartbeat`, `google_meet`, plus `media` and `media_send`.
+- **`research`**: exact development tools `bash`, `code_exec`, `file_write`, `file_edit`, `file_ops`, plus the `apply_patch`, `code_check`, `code_worker`, and `codemode` families.
 
 ### Partition rules
 
 - A family name matches on `_` word boundaries: `desktop` matches `desktop` and `desktop_som`, not `desktops`.
-- Exact names keep individual members of a family. `media` and `media_send` are handled that way, which is why `media_understand` stays available in `chat` and `code`.
-- `tool_search`, `get_tool_schema`, `ask_user`, `session_set_mode`, and `self_config` are never deferred in any mode.
-- The browser core `browser_open`, `browser_snapshot`, `browser_exec` is resident. Every other browser satellite tool is deferred in all four modes, `work` included.
+- Exact names handle individual members of a family. `media` and `media_send` work this way, so `media_understand` remains available in `chat` and `code`.
+- `tool_search`, `get_tool_schema`, `ask_user`, `session_set_mode`, and `self_config` are never deferred in any fixed mode.
+- The browser core `browser_open`, `browser_snapshot`, `browser_exec` is resident. Every other browser satellite tool is deferred in all five fixed modes, including `work`.
 - MCP-qualified names (`{server}__{tool}`) are exempt from the builtin partition tables. Deferring an MCP tool is controlled only by `[tools] defer_mcp_tools`.
 - A mode leaves the core set untouched when `[tools] core` is empty or `["*"]`. An empty set is the sentinel that turns progressive disclosure off, and a mode cannot switch it back on.
-- `artifact_publish` is not deferred by any mode.
-- The partition is static: the rules never look at message content, and `src/harness/` contains no mode code.
+- `artifact_publish` is not deferred by any fixed mode.
+- **The resolved partition is static**: a fixed mode's rules inspect registry names, never message content. Content participates only in Auto's choice of which fixed mode to use for the turn.
 
-## The mode prompt line
+## Mode instructions and capability leases
 
-`SessionMode::prompt_line` returns one line per mode. It is rendered together with the execution tier line in `OperatingEnvelopeLayer` (priority `1758`, `LayerStability::Dynamic`). Both lines live in the dynamic layer rather than the cache-stable security layer because a mode can flip every turn, and writing into the stable prefix would invalidate the whole provider prefix cache.
+`SessionMode::prompt_line` returns the execution instructions for each fixed mode. They are rendered with the execution-tier line in `OperatingEnvelopeLayer` (priority `1758`, `LayerStability::Dynamic`). A mode can change each turn, so these instructions live in the dynamic layer rather than invalidating the provider's stable prefix cache.
 
-All four lines tell the model to call `session_set_mode` only when the user asks for a switch. Subagents use the shorter `subagent_prompt_line`, which does not carry that contract.
+Each fixed mode's primary instructions tell the model to call `session_set_mode` only when the user asks for a switch. Subagents use the shorter `subagent_prompt_line`. Research instructions also require evidence to be distinguished from inference, conflicts and gaps to be flagged, and private-query, experiment, and report-publication boundaries to be respected.
 
-## Resolution and persistence
+Core registers a private `aleph/modes` capability for each fixed mode and installs a guarded `mode.route` capability. It validates the corresponding lease before execution. Routing exposes only each mode's public `id` and `purpose` to the classifier; private execution instructions come from the same capability snapshot. Replacing or revoking a mode fails the affected operation and triggers fallback rather than borrowing instructions from another same-named implementation.
 
-- **Three-level resolution**: explicit request value, then the stored session value, then the global default. A team session forces the request value to Work.
-- **Entry point**: the `mode` parameter of `agent.run` is a mode id string. An unknown id is an error, never a silent fallback. For `chat.send` the mode sits inside the `agent` object.
-- **Storage**: `sessions.patch` writes `metadata.session_mode`; the session list and history read `mode` back.
-- **Fixed mode**: `fixed_mode` is enforced by Core, and both session patches and entry requests that would override it are rejected.
-- **When it applies**: the mode is read only while building the next turn's tool surface, so a switch takes effect on the next turn.
-- **Draft sessions**: a conversation with no session record writes nothing to storage and carries the mode with the first message.
+## Per-turn resolution and persistence
+
+- **Three-level user-choice resolution**: explicit request value, stored session value, then global default; the default is `auto`. A team session forces the request value to Work.
+- **Entry point**: the `mode` parameter of `agent.run` accepts `auto` or a fixed-mode id. An unknown id is an error. For `chat.send`, the mode sits inside the `agent` object.
+- **Storage**: `sessions.patch` writes `metadata.session_mode`. After Auto resolution, Core stamps the concrete turn mode and `mode_route_reason` into execution metadata.
+- **Fixed mode**: `fixed_mode` is enforced by Core; session patches and entry requests that would override it are rejected.
+- **When it applies**: the mode is resolved before building the current turn's tool surface; a switch made during a run applies to the next turn.
+- **Draft sessions**: a conversation with no session record writes nothing to storage and carries the choice with the first message.
+
+### Which turns run Auto
+
+Auto calls the classifier once only for a **new user turn on a human ingress path**. Routing context includes up to 3072 characters of current input, categories for at most 8 attachments, the latest visible user/assistant exchange truncated to 768 characters each, and the previous concrete mode. History informs the choice; it does not replace the current turn's primary objective.
+
+- **A resumed run** restores its recorded concrete mode without reclassifying.
+- **Task, Subagent, and unattended runs** do not rerun Auto: an explicitly declared mode wins, then an inherited mode, with Chat as the background default.
+- **Empty input** uses Chat with reason `no_text`.
+- Classification uses the turn agent's FlowSpec and model binding with `ToolChoice::None` and `max_tokens=128`. It accepts only a lowercase bare id for one of the five installed modes.
+- Routing is capped at 5 seconds and bounded by the turn deadline. `unavailable`, `revoked`, `invalid_output`, `model_error`, and `timeout` all fall back to Chat and record the reason.
+- Classification and execution share one provider/model binding; a hot reload after classification cannot silently move execution to another provider. Provider errors, tool calls, truncation, and abnormal stop reasons are rejected.
 
 ## Where it lands in the run loop
 
 | Location | Role |
 | --- | --- |
-| `src/gateway/execution_engine/turn_mode.rs` | Resolves the turn mode, reads the stored session value, writes the mode back to the session |
-| `src/gateway/execution_engine/run_loop/inner.rs` | Computes the core set for the mode, merges deferred tools into the deferred table, and pushes `tool_search` into the core set when disclosure is on |
+| `src/capability/mode.rs` | Registers five fixed modes and the router; owns leases, public purposes, and private instructions |
+| `src/gateway/execution_engine/turn_mode.rs` | Resolves the user choice, runs Auto or direct selection, handles resume/background rules, and stamps the result |
+| `src/orchestrator/harness_bridge/llm.rs` | `ModeBindingGuard` pins the provider/model used by classification and execution |
+| `src/gateway/execution_engine/run_loop/inner.rs` | Computes the core set for the concrete mode and merges deferred tools |
 | `src/teams/run_mode.rs` | Pins team runs to Work and refuses to defer the team tool surface by mode |
-| `src/thinker/layers/operating_envelope.rs` | Renders the mode prompt line |
-| `src/agents/subagent_tool/mod.rs` | Wires the parent turn's mode into the subagent prompt |
+| `src/thinker/layers/operating_envelope.rs` | Renders the concrete mode's instructions |
+| `src/agents/subagent_tool/mod.rs` | Passes the parent turn's mode to the subagent prompt |
 
-`codemode` and the three worker tools are available in Code mode only; other modes filter them out at registration, and Code mode also swaps in the Code-specific tool service.
+`codemode` and the three worker tools are available in Code mode only; other modes filter them out at registration, and Code mode also uses the Code-specific tool service.
 
 ## Client entry points
 
 ### Panel
 
-- The mode picker lists the four modes from the `modes` field of `config.get_tool_permissions`. A missing field is an error, not an empty list.
+- The mode picker lists `auto` and the five fixed modes from the `modes` field of `config.get_tool_permissions`. A missing field is an error, not an empty list.
 - `/mode` shows help, `/mode <id>` switches, and `/mode default` clears the session override and returns to the inherited value.
-- A first-turn draft carries the mode with the first message; an existing session goes through `sessions.patch`.
+- A first-turn draft carries the choice with the first message; an existing session goes through `sessions.patch`.
 - A fixed-mode conversation reports that it is fixed to that mode and refuses the switch.
-- The direct aliases from the command catalog (`/chat`, `/work`, `/code`, `/design`) switch the mode as well. Arguments report usage, a run in progress reports that the mode can change after the current turn ends, and a pending attachment is submitted separately.
+- Direct command-catalog aliases (`/chat`, `/work`, `/code`, `/design`, `/research`) select the corresponding fixed mode. Select Auto through `/mode auto` or the picker. Arguments report usage, a run in progress reports that the mode can change after the current turn ends, and a pending attachment is submitted separately.
 
 ### TUI
 
-- `/mode` is a static entry. With no argument it shows the current mode and the usage line; `/mode default` returns to the global default, shown as `default (<id>)`.
-- `/chat`, `/work`, `/code`, and `/design` switch directly and take no arguments; an argument reports `Usage: /design`.
-- A draft session only sets the first-turn mode; an existing session writes `metadata.session_mode` and reads it back to confirm.
+- `/mode` with no argument shows the current choice and usage; `/mode default` returns to the global default, shown as `default (<id>)`.
+- `/chat`, `/work`, `/code`, `/design`, and `/research` switch directly to a fixed mode and take no arguments. Use `/mode auto` for Auto.
+- A draft session only sets the first-turn choice; an existing session writes `metadata.session_mode` and reads it back to confirm.
 - A fixed-mode conversation refuses the switch.
 
-### Command catalog
+### Command catalog and global default
 
-`commands.list` is built by Core: it first drops any node named `mode` or named after a mode id, then adds one mode-set action per mode plus one `mode` configure action whose parameter hint is `[{choices}|default]`. Clients handle those actions themselves instead of going through `tools.invoke`.
+`commands.list` is built by Core: it drops nodes named `mode` or named after a fixed-mode id, adds one mode-set action per fixed mode, and adds one `mode` configure action whose parameter hint is `[{choices}|default]`. Clients handle those actions themselves instead of going through `tools.invoke`.
 
-### Global default
-
-`[policies] mode` is the global default mode, and `config.update_tool_permissions` can change it.
+`[policies] mode` is the global default choice, and `config.update_tool_permissions` can change it. Its default value is `auto`.
 
 ## Orchestration tools in Code mode
 
@@ -100,18 +120,17 @@ A preview runtime needs a valid `[gateway] browser_viewer_origin` and an enabled
 
 ## Boundaries with the other knobs
 
-Mode sits beside the execution tier, thinking level, memory mode, and model pin as a per-turn knob, and it uses the same request value, stored value, global default pipeline. Mode is not a security boundary: it neither narrows tool permissions nor relaxes approval.
+Mode sits beside the execution tier, thinking level, memory mode, and model pin, but Auto can change the concrete execution mode each turn. Mode is not a security boundary: it neither narrows tool permissions nor relaxes approval, and Auto cannot bypass those boundaries either.
 
 ## Troubleshooting
 
-- **A tool is missing from the list**: check the current mode first. Deferred tools are found through `tool_search`.
-- **A switch did not take effect**: the mode is read on the next turn.
-- **The model switched and it flipped back**: check whether the send path carried the first-turn mode value again. A draft session carries the mode only when there is no session record.
-- **An MCP tool got deferred**: MCP deferral depends only on `[tools] defer_mcp_tools`, never on the mode.
-- **A new tool family is not deferred**: change the single file `session_mode.rs`.
+- **A tool is missing from the list**: check the concrete turn mode first. Deferred tools are found through `tool_search`.
+- **A switch did not take effect**: a switch made during a run applies to the next turn.
+- **Auto keeps choosing Chat**: inspect `mode_route_reason`. Empty input, an unavailable router, timeout, model error, invalid output, or lease revocation all fall back to Chat.
+- **The mode changed after resume**: a resumed run should reuse its recorded concrete mode; only a new human user turn with an Auto preference reclassifies.
+- **An MCP tool got deferred**: MCP deferral depends only on `[tools] defer_mcp_tools`, never on the fixed mode.
+- **A new tool family is not deferred**: change the relevant fixed mode's partition table in `session_mode.rs`.
 
-## Planned
+## Directions not yet implemented
 
-Candidates that are not implemented: per-message mode, per-workspace sticky mode, a one-step side branch to chat from work and code, transcript density tiers, a work right-pane artifact ledger, and custom modes.
-
-Status: planned
+Per-workspace sticky mode, a one-step side branch to chat from work and code, transcript density tiers, a work right-pane artifact ledger, and custom user modes remain candidates rather than current capabilities.

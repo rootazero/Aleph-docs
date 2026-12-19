@@ -11,7 +11,7 @@ This page covers the host side. What the Panel itself is, and the Web host that 
 
 | Crate | Path | Role |
 |---|---|---|
-| `aleph-nsh-shell` | `desktop/nsh-shell/` | The app. NSH 0.8.0, app id `ai.aleph.desktop`, version `26.9.1`. |
+| `aleph-nsh-shell` | `desktop/nsh-shell/` | The app. NSH 0.10.0, app id `ai.aleph.desktop`, version `26.9.1`. |
 | `aleph-desktop-host` | `desktop/host/` | Host I/O with no UI framework and no Core dependency. |
 | `aleph-desktop` | `desktop/shared/` | The cross-platform capability contracts. |
 | `aleph-desktop-linux`, `aleph-desktop-macos`, `aleph-desktop-windows` | `desktop/linux/`, `desktop/macos/`, `desktop/windows/` | The platform arms. |
@@ -27,6 +27,17 @@ The Panel code itself is compiled into the shell binary with `include_str!`: the
 Only one surface is live at a time. A second surface does not load the Panel.
 
 The shell hides the platform title bar and lets the Panel own that strip. `panel_surface::title_bar` (`desktop/nsh-shell/src/panel_surface.rs`) asks for a 34-point-tall title bar with `TitleBarStyle::Hidden`, inside which the NSH side renders a drag region whose left block is as wide as the Panel's sidebar. The Panel reports that width with the `aleph.windowChrome` host function (`bind_window_chrome`), along with the current theme and the colours the strip needs; updates are pushed over the `aleph.windowChrome.changed` event. On Linux the platform still keeps the minimize, maximize and close controls on the right of the hidden header.
+
+## Local View and Connection Lifecycle
+
+With NSH 0.10.0, a local surface does more than mount the Panel once. Hiding, leaving, replacing, or closing a view retires its in-flight operations:
+
+- **Retiring in-flight choices**: after a local picker starts retiring, an asynchronously returned choice cannot appear in or write to a new view. Only the current **visible owner** may consume the result.
+- **Enrollment callbacks**: device/workspace enrollment callbacks check the current owner and connection generation. Refreshing a menu or revisiting a page does not inherit an old callback.
+- **Local binding exchange**: local binding exchanges commit against their owner and connection order; an old exchange cannot overwrite a newer binding.
+- **Renewal / restart**: explicit recovery may rebuild a connection, but only for a child still owned by the current window. Restart validates child ownership first and cannot stop a service adopted by another window or a newer connection generation.
+
+These rules explain two observable behaviors: a stale connection makes the Panel refetch instead of replaying an old view, and service restart is an explicit recovery action rather than an implicit side effect of a menu refresh or hidden page.
 
 ## The desktop workbench
 
@@ -123,7 +134,7 @@ The recipe rebuilds the bundle, launches the shell with `tsx-panel`, and points 
 
 ## Known limits
 
-- Local Desktop IPC is enabled on Unix by `aleph_client::local_ipc::AVAILABLE` (`shared/client/src/local_ipc.rs`). Windows desktop builds can connect through Remote. The production gate for Windows named pipes remains closed.
+- Local Desktop IPC is enabled on Unix and Windows by `aleph_client::local_ipc::AVAILABLE` (`shared/client/src/local_ipc.rs`); the Gateway still requires explicit `--desktop-ipc`. Windows uses named pipes with same-account authentication, while Remote WebSocket remains the cross-machine option.
 
 ## History: the WebView bridge
 

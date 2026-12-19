@@ -5,7 +5,7 @@ description: NSH 桌面发布、Gateway 连接、本机服务、Panel 原生表�
 
 ## 桌面应用如何运行
 
-Aleph 桌面应用使用 NSH 0.8.0（`desktop/nsh-shell/Cargo.toml`）。NSH 管理窗口、托盘、快捷键、通知和设备凭据。推理、工具、状态与 Gateway 由独立的 `aleph-server` 进程提供。
+Aleph 桌面应用使用 NSH 0.10.0（`desktop/nsh-shell/Cargo.toml`）。NSH 管理窗口、托盘、快捷键、通知和设备凭据。推理、工具、状态与 Gateway 由独立的 `aleph-server` 进程提供。
 
 应用把 Panel 作为 NSH 应用挂载。Bundled 与 Local 目标在 Desktop IPC 可用时通过它调用 Panel RPC。本机默认源站为 `http://127.0.0.1:18790/`。Remote 目标由原生应用通过带凭据的 WebSocket 连接保存的 HTTPS Gateway 源站。`panel_web_dir` 指向网页构建产物时，Gateway 通过 `/v1/panel` 提供浏览器版。发布版 `aleph-server` 通过 `bundled-web-panel` 内嵌网页构建（`src/gateway/config.rs`、`src/gateway/server/connection/web_v1.rs`）。启动与连接实现位于 `desktop/nsh-shell/src/launch.rs`、`desktop/nsh-shell/src/app.rs` 和 `desktop/nsh-shell/src/panel_host.rs`。原生表面与宿主函数见 [Panel 宿主](./panel)。
 
@@ -80,7 +80,7 @@ Desktop IPC 是 Gateway 的**本地 Protocol v1 RPC 入口**。Unix 上可用命
 - 参数必须只有这一组（`--desktop-ipc-status` 加一个端点）；Unix 上端点必须是带文件名的绝对路径，Windows 上必须是显式的本地命名管道名；与 QA 配置同时出现会被拒绝。
 - 握手使用 `ProtocolVersion { major: 1, minor: 0 }`、客户端名 `aleph-nsh-shell`、`ui_runtime: "nsh"`、空特性列表。
 - `health` 调用超时 5 秒，关闭连接超时 2 秒；响应必须是 `status == "healthy"` 且 `timestamp` 非空，否则失败。
-- 非 Unix 平台直接报 `Desktop IPC is unavailable on this platform`。这句拒绝来自客户端侧的总闸，而不是缺少实现代码：Windows 的命名管道端点校验就在树里（`shared/client/src/local_ipc/windows.rs`），只是总闸为假时走不到它。
+- 当前总闸 `aleph_client::local_ipc::AVAILABLE` 在 Unix 与 Windows 都为真。Windows 查询走 `shared/client/src/local_ipc/windows.rs` 的命名管道实现；只有显式带 QA 配置、端点不合法或平台实现不可用时才拒绝，不再因为「非 Unix」直接失败。
 
 被查询的 Gateway 需要用服务端侧的 `--desktop-ipc <endpoint>` 预先启动，见 [Panel 宿主](./panel) 的传输矩阵。
 
@@ -97,12 +97,12 @@ Desktop IPC 是 Gateway 的**本地 Protocol v1 RPC 入口**。Unix 上可用命
 | 维度 | Unix | Windows |
 |---|---|---|
 | 端点形态 | Unix domain socket，绝对路径 | 命名管道，路径前缀 `\\.\pipe\` |
-| 生产是否可用 | 可用 | 关闭：两个 opt-in 命令都拒绝 |
+| 生产是否可用 | 可用，需显式 opt-in | 可用，需显式 opt-in；`AVAILABLE = cfg!(any(unix, windows))` |
 | 端点校验 | 绝对路径；父目录属主必须是当前 uid 且权限恰为 `0700`；父目录解析后不得被替换 | 必须带 `\\.\pipe\` 前缀；管道名非空、不以 `.` 或空格结尾、连前缀共不超过 256 个 UTF-16 码元、不含控制字符与 `\ / :` |
 | 认证 | 同账号：对端 uid 必须与本进程一致 | 同账号：管道对象的属主 SID 必须等于服务端账户 SID，服务端再比对被模拟后的客户端账户；客户端用 `GetNamedPipeServerProcessId` 固定服务端进程，并复核该进程的账户与存活状态 |
 | 监听实现 | `src/gateway/server/connection/local_ipc.rs` | `src/gateway/server/connection/local_ipc/windows.rs` |
 | 客户端实现 | `shared/client/src/local_ipc.rs` 的 `unix` 模块 | `shared/client/src/local_ipc/windows.rs` |
-| 宿主状态查询 | `desktop/nsh-shell/src/ipc_status.rs` | 同一文件里的 Windows 分支（在树里，但被总闸挡住） |
+| 宿主状态查询 | `desktop/nsh-shell/src/ipc_status.rs` | 同一文件里的 Windows 分支；复用命名管道客户端与同账户认证 |
 
 矩阵里的校验都实现在客户端侧，两个平台各有一套：
 
@@ -119,21 +119,19 @@ Windows 不是另一套协议。认证通过的连接复用与 Unix 相同的 RP
 - 首帧为 `system.hello`。后续请求受共享 `V1_METHODS` 白名单约束，见 [协议 v1](../gateway/protocol-v1) 与 `src/gateway/server/connection/mod.rs`。
 - 连接不授予网络来源权限：`NO_NETWORK_ORIGIN` 是 0.0.0.0（`src/gateway/server/connection/local_ipc.rs`）。
 
-### Windows 生产入口为什么仍然关闭
+### Windows 当前状态与验收边界
 
-Windows 的命名管道实现是完整的：客户端、Gateway 监听器、宿主 CLI 校验和 QA 脚本都在树里（`qa/nsh_desktop_ipc_windows.py`）。关闭的是**生产入口**，原因写得很直白：独立账户授权证据还没完成。代码仓 commit `5d89d7aff` 的说明是「Keep production Windows Desktop IPC disabled until its independent-account authorization evidence is complete.」
+Windows 的命名管道客户端、Gateway 监听器、宿主 CLI 校验和 QA 脚本（`qa/nsh_desktop_ipc_windows.py`）都在生产路径中。当前 `shared/client/src/local_ipc.rs` 将 `AVAILABLE` 定义为 `cfg!(any(unix, windows))`；`src/bin/aleph-server/main.rs` 与 `src/gateway/server/mod.rs` 在挂载前仍检查同一总闸和显式 opt-in，未传 `--desktop-ipc` 不会自动开放本地监听器。
 
-`docs/reference/DESKTOP_SHELL.md` 记的是同一件事：Windows 生产入口仍拒绝这两个 opt-in 命令，命名管道的验收回执把候选证据与缺失的异账户关卡分开记录——候选结果不代替异账户验收。
+2026-12-13 的提交 `5449ec676c` 与 `ba7f85164e` 分别补全 Windows 独立账户授权验收并启用生产入口。安全边界仍是**同一 Windows 账户**：管道 DACL、属主 SID、服务端进程身份与模拟后的客户端账户共同校验；这不是匿名本机访问，也不继承任何网络来源权限。
 
-<Callout type="info" title="证据层回执">
-2026-11-23 的回执（`docs/superpowers/runs/2026-11-23-nsh-panel-s1b-windows-named-pipe-verification.md`）记录的是**当时**测到了什么：拒绝基线在两个二进制上都成立、临时改开总闸的诊断构建能连通、以及安全边界的具体检查项。它描述的是一个时点的实验结果，不是当前的生产状态。
+<Callout type="info" title="历史回执不是当前状态">
+2026-11-23 的回执（`docs/superpowers/runs/2026-11-23-nsh-panel-s1b-windows-named-pipe-verification.md`）记录的是**当时**的拒绝基线、临时诊断构建与待补的异账户证据。该历史实验不能再用来说明当前 Windows 生产入口关闭；当前状态以 `AVAILABLE` 与上述验收提交为准。
 </Callout>
-
-解封条件是补齐独立账户（异账户）的授权验收证据。在此之前，总闸 `AVAILABLE` 保持 `cfg!(unix)`（`shared/client/src/local_ipc.rs`）。
 
 ## 发布平台
 
-发布流程使用 NSH 0.8.0 构建 macOS arm64、Linux x64 与 Windows x64。`scripts/nsh_package.sh` 调用 `nsh package` 并加入 `aleph-server`，macOS 包还包含 `AlephBridge`。见 `.github/workflows/aleph-app-release.yml` 及[构建](../development/building)。
+发布流程使用 NSH 0.10.0 构建 macOS arm64、Linux x64 与 Windows x64。`scripts/nsh_package.sh` 调用 `nsh package` 并加入 `aleph-server`，macOS 包还包含 `AlephBridge`。见 `.github/workflows/aleph-app-release.yml` 及[构建](../development/building)。
 
 - [Panel 宿主](./panel) — 发布与开发使用的渲染器
 - [协议 v1](../gateway/protocol-v1) — Desktop IPC 与 Web v1
