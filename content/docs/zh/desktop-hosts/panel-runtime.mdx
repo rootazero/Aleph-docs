@@ -178,7 +178,9 @@ pub trait PanelUiCapabilitySource {
 | `restore` / `RestoredPrefs` | 读回偏好；文本损坏报告 `PrefsRepair::Corrupt` |
 | `set_appearance` / `set_binding` | 修改一条外观轴或一条绑定 |
 
-外观包括 `ThemeMode`（System、Light、Dark、Glass）、强调色、字号、圆角、密度和可选材质（`shared/ui_logic/src/prefs/appearance.rs`）。`theme_tokens` 向 NSH `setTheme` 提供浅色与深色两套调色板。外观页可实时预览和重置外观设置。diff 显示和工作区宽度作为独立字段保存在同一份设备偏好中。
+外观**按面（Surface）分别存储**：桌面轴包括 scheme、浅色与深色高度、半透明、字号倍率或点数、圆角、密度；TUI 面有独立的文件和独立的主题（`shared/ui_logic/src/prefs/appearance.rs`）。`theme_tokens` 向 NSH `setTheme` 提供浅色与深色两套调色板。第二轮的 `ThemeMode` / `material` / `accent` 字段在读取时仍被接受用于迁移，但新写入使用逐轴字段。外观页可实时预览和重置外观设置。diff 显示和工作区宽度作为独立字段保存在同一份设备偏好中。
+
+每个面的文件布局、完整的轴清单、以及哪种连接可以修改 TUI 面的规则，见[外观偏好与主题作用域](./appearance)。
 
 `shared/ui_logic/src/prefs/commands.rs` 的 `resolve_bindings` 返回快捷键来源，并标出无效或冲突的按键。默认按 `mod+k` 会聚焦当前视图可用的行内过滤框。快捷键页可以录制、校验、清除和恢复默认绑定（`interfaces/panel/shell/ShortcutEditor.tsx`）。
 
@@ -345,9 +347,34 @@ Aleph 仓库的 `justfile` 提供 Panel 相关配方：
 
 Panel 的 Rust 代码作为 `aleph-panel-ui` crate 的一部分编译；其 TypeScript 由 NSH（`nsh`）工具链检查与测试。
 
-## 已知限制
+## 上下文进度与事件快照
 
-- 社区标签使用 `dom` 渲染器，在隔离的 WebView 中加载插件经校验的资源。不可用的描述符保留为占位项。分发和授权边界见[插件 UI](./plugin-ui)。
+Panel 的聊天页消费的是与任何其它宿主相同的协议，上下文量杯只是它的纯投影。Panel 不保存任何折叠事实：权威是 Core 会话的会话日志，Panel 只持有帧、回执和量表读数。
+
+| 路径 | 流动的内容 | 落点 |
+|---|---|---|
+| `stream.agent_trace` 中 kind 为 `context_progress` 的事件 | `src/context/compact/progress.rs::Progress::scope` 发出 run 作用域帧，含七个相位（window、queued、running、committed、skipped、failed、cancelled）与八种原因 | `interfaces/panel/modules/Chat.tsx` 转交给 `interfaces/panel/modules/chat/contextProgress.ts::acceptContextProgress`，更新量杯标签 |
+| 带 `context_progress: true` 的 `chat.history` | `src/context/compact/progress.rs::recover` 返回该会话的已压缩回执，或 null | `restoreContextProgress` 重建已压缩回执，或撤销屏幕上的那一条 |
+| `stream.context_gauge`（`agent.context.gauge`） | 模型调用后实测的 token 用量 | `interfaces/panel/modules/chat/vialLevel.ts::vialLevel` 画出液位；窗口值不是常量 |
+
+恢复出的回执没有活动 run 和实测区间，因此不带 token 数恢复；之后的实时 window 帧会替换它。由于回执是从会话日志重建、而不是重放事件日志，刷新不会重跑折叠，也不会重复回执。
+
+各相位与原因对 run 本身的含义——包括为什么窗口填满不会结束 run——见[上下文分层](../architecture/context-layers)。
+
+## 边界与失败模式
+
+| # | 触发 | 结果 |
+|---|---|---|
+| PP-01 | 进度帧指向别的会话或 run | 被 `acceptContextProgress` 丢弃，量杯保留原标签 |
+| PP-02 | 相位与 `version` 不一致（非 committed 帧带 version，或 committed 帧不带） | 被 `readProgress` 丢弃；该不变量在改任何状态之前检查 |
+| PP-05 | 相位标签显示期间 run 被中断 | `interruptContextProgress` 清除活动帧；界面不得把中断的压缩显示成成功 |
+| PP-06 | 历史读取不再返回该回执 | request id 被撤销，其用量与续跑标记一并丢弃 |
+| PP-08 | 窗口更新带空 `omitted` 列表 | 清除省略提示 |
+| PP-11 | Gateway 的保留事件缓冲溢出 | `InMemoryEventStream::snapshot` 在 `EventSnapshot.dropped` 中报出丢失数；Panel 不订阅该快照 |
+| PP-12 | 客户端要求快照订阅 | 不存在。恢复靠历史读取加实时订阅；见[重放与快照](../gateway/methods/events#重放与快照) |
+| PP-14 | 社区模块描述符不可用 | 该标签保留为占位项；分发与授权边界见[插件 UI](./plugin-ui) |
+| PP-19 | 会话以 `ContextMode::Off` 运行 | `recover` 不返回回执，量杯不显示压缩状态 |
+| PP-20 | 事件流被关闭 | 发布返回 `EventError::Closed` 并唤醒接收方；Panel 走重连路径 |
 
 ## 历史：Leptos Panel
 
@@ -357,6 +384,8 @@ Panel 的 Rust 代码作为 `aleph-panel-ui` crate 的一部分编译；其 Type
 
 ## 与其它页的关系
 
+- [外观偏好与主题作用域](./appearance)：两个偏好面、桌面各轴、TUI 主题，以及跨面授权规则。
+- [Shell 授权](../security/shell-authorization)：宿主如何授权特权 Shell 操作、推导 helper 身份，以及如何交接给沙箱。
 - [Panel 宿主](./panel)：宿主一侧，涵盖构建、原生表面与宿主通道。
 - [插件 UI](./plugin-ui)：对外的插件 UI 契约，涵盖插件标签、信任级别与宿主授权。
 - [Panel](../interfaces/panel)：作为产品的 Panel，及其两个宿主。

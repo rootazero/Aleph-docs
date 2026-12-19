@@ -406,7 +406,7 @@ pub struct BackendLease {
 
 ### Zahir 拥有的资源投影
 
-能力平面上的资源并不都是 Tool 适配器出来的：Search provider、Channel 实例与 Gateway 网络访问是 2026-12 第二周起加入的**属主资源**，由 `ZahirFacade` 自己签发描述符（`describe_owned_resource` / `describe_owned_group`，`src/capability/zahir_facade.rs`），不是从 `ToolHandlerRegistry` 投影。它们与工具走同一套属主代与可见性规则（`owned_resource_visible`：可见范围相等 + 属主代存活 + 在作用域内），但在能力平面里以 `CapabilityKind::Resource` 出现：
+能力平面上的资源并不都是 Tool 适配器出来的：Search provider、Channel 实例与 Gateway 网络访问是 2026-12 第二周起加入的**属主资源**，由 `ZahirFacade` 自己签发描述符（`describe_owned_resources`，`src/capability/zahir_facade.rs`），不是从 `ToolHandlerRegistry` 投影。它们与工具走同一套属主代与可见性规则（`owned_resource_visible`：可见范围相等 + 属主代存活 + 在作用域内），但在能力平面里以 `CapabilityKind::Resource` 出现：
 
 - **Search provider**（`a7d51e98d4`，2026-12-12）——每个已配置的搜索 provider 是一项能力：kind 为 `Resource`，id 位于 `aleph/search/providers/<name>`，生命周期为 `Runtime`，属主为 `OwnerRef::Runtime`（`src/search/capability.rs`）。wire schema 是静态的 `SearchProvider` 契约（`contract_version: 1`、`operation: "search"`、`transport: "core"`）；描述符响应不会泄露 provider 凭证，测试里专门断言响应字符串不含 secret。Gateway 的 `capabilities.describe` 按 `aleph/search/providers` 命名空间枚举它们（`src/gateway/handlers/capabilities.rs`），成员角色不可见。
 - **Channel 实例**（`a7d51e98d4` + `0b5e8f314d`，2026-12-12）——每个已配置的频道实例是一项能力：kind 为 `Resource`，id 位于 `aleph/gateway/channels/<hash>`（名称是 `aleph/gateway/channels\0` 加频道 id 的 SHA-256 十六进制，因此**不含明文频道 id**），`provider_status` 携带 `channel_id`、`platform` 与 `state`。wire schema 是静态的 `ChannelInstance` 契约（`contract_version: 1`、`operations: ["channels.status", "channel.start", "channel.stop", "channel.send"]`、`argument: "channel_id"`，`src/gateway/channel_registry/capability.rs`）。发现面在 `capabilities.describe` 里按 `aleph/gateway/channels` 命名空间枚举；生命周期为 `Runtime`，属主为 `OwnerRef::Runtime`。
@@ -549,3 +549,13 @@ facade 在列举与解析时套用请求可见性（`src/capability/zahir_facade
 > **状态：规划中** — 通用重放、外部副作用 exactly-once、通用持久调度、完整 ACP server gate 以及其余 kind backend 都尚未构建。Zahir 一节描述的有界试点是目前唯一已落地的重放路径。
 
 > **状态：规划中** — 槽位目录、替换机制与统一分发注册表是另一份蓝图 `docs/research/aleph_modularization_plan.md`（第 3、4、8 节）的设计。参见[槽位与替换](./slots-and-replacement)。
+
+## 边界与失败模式
+
+本页的 descriptor、ownership 与 policy 字段在 resolve 时与使用时强制执行。发现、注册、lease、替换、释放的端到端流水线见[槽位与替换](./slots-and-replacement)。其中承重的边界是：
+
+- **CP-04 —— resolve 签发 lease，使用时再校验。** `BackendLease` 捕获 `owner`、`owner_generation` 与依赖 lease；任何一项变化都会让 `validate_lease` fail-closed。
+- **CP-05 —— 替换使失效，从不延期。** 对持有的 lease 来说 `StaleOwner` 与 `StaleProvider` 是终态，不是能把它恢复的重试提示。
+- **CP-07 —— 面向用户的槽位配置仍在规划中。** descriptor 与 ownership 今天已存在；SlotResolver、SlotPlan 与 `[slots]` 配置分支不存在。
+- **CP-09 —— 依赖不可用是拒绝，不是消失。** `DependencyUnavailable` 让能力保持列出并报告依赖的 `ProviderState`。
+- **CP-12 —— revoke 与 dispose 不可逆。** ownership 移除清除 effect claim，并把 id 或 scope 记入不可逆集合；旧 lease 不会复活。

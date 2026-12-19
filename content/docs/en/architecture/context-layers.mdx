@@ -1,0 +1,163 @@
+---
+title: Context layers, folding and rescue
+description: What the raw event log, fold records, per-request views and model delivery each produce and consume, when a fold is allowed to commit, how budget pressure and preflight are ordered, and what rescue does when the model still overflows.
+---
+
+Aleph does not have one "context". It has four representations of the same conversation, each with its own producer and consumer, and moving between them is an authorized step rather than a string operation. This page names those layers, the conditions under which a fold may be committed, the order in which pressure sensing and the cheap preflight passes run, and the rescue path that runs when a request overflows anyway.
+
+Source of truth: `src/session/raw_view.rs`, `src/context/compact/folds.rs`, `src/context/compact/view.rs`, `src/context/compact/commit.rs`, `src/context/budget/mod.rs`, `src/context/budget/preflight.rs`, `src/context/compact/rescue.rs`, `src/context/compact/session_split.rs`, `src/context/fabric.rs`.
+
+## The four layers
+
+| Layer | Artifact | Producer | Consumer |
+|---|---|---|---|
+| Raw | `RawSnapshot { revision, events, gaps }` over the session event log | The event store, read through `raw_view::authorize` | Everything below; the single source of truth |
+| Fold | `FoldRecord` — a retired span made addressable, with token accounting | Compaction drain sites, emitted as `FoldRecorded` beside `CompactionPerformed` | The view layer, the fold ledger, recovery |
+| View | `ProjectedView { rows, omitted, gaps, usage, eligible, excluded, visible_ids }` | `HydratedSnapshot` plus the fold set, per request | The request builder only |
+| Deliverable | Model-only delivery witnesses and `ContextProgress` notifications | `src/tools/result_processing/delivery.rs`, `src/context/compact/progress.rs` | The provider payload and the UI |
+
+Two rules hold the stack together. First, the raw layer is the only durable one: `src/context/compact/folds.rs::list_folds` builds no parallel table, because `session_events` stays the single source of truth and the fold registry is a pure derived view over an event slice. Second, the view layer is request-local: `src/context/compact/view.rs` opens with "Authorized, request-local projection. Never feed projected records to execution or storage."
+
+### Raw: an optimistic fence, not a grant
+
+`src/session/raw_view.rs::RawRevision` is `{ head, generation, branch }`. Reading it does not authorize anything — `src/session/raw_view.rs::authorize` checks only that the caller's session id equals the target key and that the session is not paused in the denial ledger, and reports violations as `SessionError::Storage("raw source unavailable")`. `src/context/compact/view.rs::HydratedSnapshot::hydrate` states the relationship explicitly: the revision is an **optimistic read fence**, never a grant. It tells you whether the log moved underneath you, not whether you may read it.
+
+### Fold: addressable, and honest about provenance
+
+`src/context/compact/folds.rs::FoldRecord` carries `fold_id`, `from_seq`, `to_seq`, `summary_ref`, `strategy`, `trigger`, `folded_tokens`, `summary_tokens`, `owner` and `at`. `derive_fold_id` is deterministic — `fold_<session_hash8>_<from_seq>` using a fixed-key `DefaultHasher` — so the same span gets the same id across runs. The eight hex characters are a session-name collision budget, not a security boundary; `from_seq` does the real distinguishing.
+
+Two event shapes feed the registry. An explicit `SessionEvent::FoldRecorded` travels in the same `emit_batch` as the `CompactionPerformed` it annotates, so both land or neither does. A bare `CompactionPerformed` written before the registry existed still yields a `Legacy` fold with zeroed token accounting, so old sessions stay addressable without a migration. A recorded fold supersedes the legacy derivation for the same span; counting both would double-list one fold.
+
+`src/context/compact/folds.rs::FoldStrategy` is a closed set with an open wire format: `manual`, `auto-llm`, `auto-deterministic`, `session-memory-reuse`, `legacy`. `AutoDeterministic` is **never recorded**, because deterministic truncation produces no summary artifact to address. An unrecognized strategy word maps to `Legacy`: the fold remains addressable, its provenance unknown. `FoldTrigger` distinguishes `manual-command` (`/compact`, `/compress`, the `session.compact` RPC), `pressure-escalation`, `preventive`, `model-tool` (the model's own `session_compact` call) and `legacy`.
+
+Recovery routes on the durable owner alone. `src/context/compact/folds.rs::route_fold_recovery` maps a missing owner or `builtin` to `FoldRecoveryRoute::Builtin` and anything else to `ForeignOwner { owner }`, without consulting a second registry — a foreign owner is kept explicit so a future facade resolves its adapter instead of silently handing the fold to the builtin owner.
+
+### View: bound to the durable event, not to a rendering
+
+`src/context/compact/view.rs::HydratedSnapshot` holds the raw snapshot, a map of per-row SHA-256 digests and a withheld set. The comment is the design: "Bind the durable event (including every verified source digest), not a rendering." Projection failures are typed as `ViewError::{InvalidFold, InvalidExchange, MissingPin, RequiredOverCapacity}`, and `ProjectedView::eligible` spans are whole selectable units — adjacent units may be combined, never split.
+
+One gap is rendered deliberately. When a `ToolResult` carries `ToolResultSource::Gap(ToolSourceGap::ForkPreview)` with no linked sources, `src/context/compact/view.rs::model_receipt` renders it as `[Fork preview only. Original unavailable. Do not repeat the action.]` followed by the visible text. Only Core's fork boundary produces this gap and only a model request renders it; a preview never becomes an original.
+
+### Deliverable: witnesses, not copies
+
+`src/tools/result_processing/delivery.rs` opens with "Model-only delivery witnesses. The event already holds the visible text. Never duplicate a body here or turn a preview into an original." `src/context/compact/progress.rs` applies the same discipline to notifications: fold progress is scoped to the admitted run, and no summary, raw error, tool argument or transcript row crosses that boundary. `responded` publishes only the request whose response survived every retry loop, and a later full request clears the previous window without fabricating a fold receipt.
+
+## When a fold may commit
+
+`src/context/compact/commit.rs` summarizes itself in one line: "Conditional L1 writes. Neither a public event reference nor a fold id conveys authority." Knowing a fold's id is not permission to rewrite it.
+
+`FoldAccess::new` requires the caller to pass `raw_view::authorize`, the policy mode to be other than `ContextMode::Off`, the policy session to equal the caller session, and the revision branch to equal the caller session. Any failure returns the same error string — `invalid, unauthorized or stale view fold` — so a caller cannot distinguish which check fired. `FoldAccess::check` then recomputes `ContextFabric::snapshot` against the live registry and compares it to the captured policy; a difference is `SessionError::FoldChanged`, and the whole projection is retried rather than patched. `verify_sources` replays durable references, presence, gaps and digests **before** acquiring the registry pin or the write lock, and a branch or generation change is again `FoldChanged`.
+
+`src/context/compact/commit.rs::FoldProposal::prepare` adds the economic and integrity conditions:
+
+- the cancellation token has not fired;
+- `request_id` is non-empty;
+- `before > after` — a fold that does not shrink the projection is rejected outright;
+- `proposal_totals(&folds)` still equals the declared `(before, after)`, so the accounting cannot drift between proposal and commit;
+- an `input_digest` binds the policy key, head, generation, request, fold set, both totals and the pinned rows into one SHA-256.
+
+Ownership is checked against the live registry. `FoldAccess::current_owner` requires the builtin owner to run under `ContextMode::BuiltinAllowed`, and an external owner to appear in the policy's owner list with a mode other than `Observer` or `Builtin`, with `ContextPhase::Compaction` among its phases, and with a `producer_version` equal to the registry's current `implementation_version`. A fold produced by a version that has since been replaced cannot be committed.
+
+A capability also cannot claim to have changed Aleph state: `src/context/fabric.rs::ContextTransformResult` documents that only Core records a fold, after verifying the effect.
+
+## Pressure first, cheap passes second, LLM compaction third
+
+`src/context/budget/mod.rs::ContextBudget::before_turn` measures the prompt and returns one `LoopDirective`:
+
+| Condition | Directive |
+|---|---|
+| `ratio >= critical_threshold` | `CompactToFit` |
+| `ratio >= warning_threshold`, circuit breaker tripped, splits remaining | `SplitSession` |
+| `ratio >= warning_threshold`, breaker tripped, split cap reached | `CompactToFit` |
+| `ratio >= warning_threshold`, breaker not tripped | `CompactAndContinue` |
+| below warning | `Continue`, and the breaker resets |
+
+`CompactToFit` replaced the old `FinalReply` hard stop, and its doc comment is the invariant: **a run cannot end just because the context filled up.** Pressure estimation is content-aware — `src/context/budget/pressure.rs` uses 3.5 characters per token for prose, 1.5 for CJK and 2.5 for code — and a zero budget is treated as ratio 1.0, i.e. full.
+
+The breaker is not a monotonic counter. `ContextBudget::note_compaction_effect` re-measures after a compaction and resets the breaker when pressure fell by at least `COMPACTION_EFFECTIVE_DROP` (5% of budget). Only a run of *ineffective* compactions escalates to a session split, and only after splits are exhausted does the run fall back to `CompactToFit`.
+
+### What preflight does before any LLM call is considered
+
+`src/context/budget/preflight.rs` runs deterministic, zero-LLM structural transforms — tool-result pruning, file-operation supersession, historical image stripping — **before** LLM compaction is considered. `PreflightPipeline::run` has three branches:
+
+1. **Below the preventive band** (the configured warning threshold minus a 10% band): return 0 and leave history verbatim. Shedding context the model may still want, on a near-empty conversation, is pure loss.
+2. **At or above the flush ratio**: run every stage in place. The prefix is about to be rewritten by the compactor anyway, so both cache guards are waived; this is also the only path that skips the staging clone.
+3. **In between**: quantize the cut point, clone to a staging buffer, run the stages, and commit only if the rewrite frees at least `DEFAULT_MIN_SAVINGS_RATIO` (2%) of the budget. Otherwise the rewrite is discarded and the candidates stay pending.
+
+The two guards exist for cost reasons that are worth stating precisely. `DEFAULT_CUT_QUANTUM = 16` makes the cut point step instead of slide, so within a step the rendered history is byte-identical turn after turn and the prefix cache survives; a tool loop adds roughly two messages a turn, so 16 amortizes over about eight turns. The 2% floor exists because the removed tokens were going to be billed at the *cached* rate anyway (roughly 0.1× per turn), while invalidating the prefix costs roughly 1.15× of the whole prefix once. A rewrite that frees a rounding error buys no headroom against the far more expensive LLM compaction.
+
+`src/context/budget/preflight.rs::default_pipeline` orders the stages `FileOpSupersedeStage` → `ToolResultPruningStage` → `HistoricalImageStrippingStage`, so supersession stubs shrink tool-result bodies before the pruner and the stripper see them. When the provider clears tool results server-side, the first two stages are omitted entirely and image stripping keeps to user-message images. That decision is made once per run; the code records the gap that a failover onto a provider that does not clear keeps them off for the rest of that run.
+
+### The deterministic floor
+
+`src/context/compact/fit.rs::truncate_to_fit` is the last line of the never-break guarantee: with no LLM calls and full determinism it drops the oldest non-tail messages until the working list fits. It is role-aware — assistant turns and tool results go before anything the user said, and user messages go only when nothing else remains outside the protected tail. A blind `remove(0)` used to delete the user's original instruction first, and inside `compact_to_fit` it deleted the just-purchased `[Context Summary]`, because the summary is inserted as a user message at the head.
+
+Tool pairs are evicted together. Dropping a result while keeping its call makes `ensure_tool_results_present` synthesize an `is_error = true` "tool call was interrupted" answer — a fabricated failure that also costs more than the result it replaced. Dropping the call while keeping the result gets the result stripped at the wire, so the estimate counted tokens that never ship.
+
+`src/context/compact/preserve.rs` covers the other side: every drain site re-attaches the window's user turns verbatim, under a token budget, immediately before the summary. What the model sees after a compaction is `[user turns…, summary, fresh tail]`, not a summary that has quietly replaced the original instruction.
+
+## Rescue: a fresh projection, twice at most
+
+`src/context/compact/rescue.rs` states its model in the module docs: a retry is a **fresh authorized projection of the same run**, and only overflow retries spend a slot and must show a measured reduction of the failed input. `MAX_REACTIVE_COMPACT_ATTEMPTS` is 2, shared across provider errors, explicit stops and silent overflow, and across turns.
+
+Some providers never raise a context-overflow error. `is_silent_truncated_overflow` detects the silent case only when three things hold together: `StopReason::MaxTokens`, completely empty output (no text, no tool calls, no thinking), and the provider's own `prompt_tokens_total()` at or above a non-zero token budget. A `MaxTokens` stop *with* partial text is the genuine output-cap case and belongs to the caller's resume-nudge loop; with no usage report or no wired budget there is nothing trustworthy to judge on, and the answer is false.
+
+`RescueCx::project_retry` rebuilds the request from the log rather than editing the failed message list. A `SessionError::FoldChanged` reloads and retries. If any `RunStarted`, `RunFinished`, `AssistantMessage`, tool-call or tool-result event appeared after the watermark, the projection fails with `run advanced during model request` — a concurrent answer or execution belongs to the journal, and no replacement decision is issued for work already in progress. On the overflow path the ceiling is set to at most one token below the measured size of the failed input, so a retry that is not smaller is never sent. A candidate that is no longer current after fitting is discarded rather than published.
+
+`retry_after_output` reuses the same request builder for empty replies and output continuations, with `overflow = false`: neither implies input pressure. `drain_context_overflow` still runs afterwards, so a second silent overflow is not mistaken for a new output failure. Discarded responses are billed round-trips and are accounted exactly once through `RescueHost::account_discarded_tokens`.
+
+Exhaustion is explicit. With no budget wired, or when `reserve_rescue_slot` refuses, `mark_rescue_exhausted` fires and the original error surfaces. An overflow response that still carries tool calls is not retried at all: it fails with `context overflow with unresolved tool calls`, because replaying a projection would re-issue tool work whose outcome is unknown.
+
+## Session split, and what breaks
+
+When in-place compaction cannot hold pressure down, `src/context/compact/session_split.rs::perform_session_split` continues the run in a fresh child session at `epoch + 1`, seeded with a summary of the pre-tail history plus the verbatim fresh tail. The parent log is frozen and never re-read by the loop, so per-turn cost becomes bounded again.
+
+The write order *is* the crash contract:
+
+1. parent: `[RunFinished { Completed }]`, one transaction;
+2. child: `[SessionForked, summary, tail…, RunStarted]`, one transaction;
+3. routing: `register_epoch(child)`, on a different connection.
+
+Dying after step 1 leaves the parent `Clean` with no child and routing still naming the parent; the next turn simply re-splits and nothing runs twice. Dying after step 2 leaves the log saying "split" while routing says "parent"; `ProjectionReconciler::heal_split_epochs` registers the child at boot, before the resume pass. Writing the child first would open a window where both sessions reduce to `Interrupted` and both get resumed — double execution that no boot pass could distinguish from two independent crashes. A refused routing write is logged and healed at the next boot rather than reported as a split failure, because once both batches are committed the split has happened.
+
+The tail boundary is clamped to the event count and then snapped forward past any leading `ToolResult`/`ToolError` run, since Anthropic-compatible backends reject a tool result with no preceding tool use. `snap_out_of_open_run` is deliberately *not* applied here: the split's tail starts inside the currently open run by construction, and pulling the boundary back would re-seed the child with a run the parent already finished.
+
+## Where the fabric fits
+
+`src/context/fabric/runtime.rs` is the host policy seam: it admits a capability through the registry, invokes the handler, revalidates the grant, and only then commits a staged result. Native cheap passes, ingress and compaction remain the fallback paths owned by Core. `ContextMode` is `Off`, `BuiltinAllowed` (the default) or `PluginOnly`, and degradation is reported as `DegradedReason::{BuiltinFallback, BudgetExceeded, ScopeDenied, Timeout, InvalidContract, Unavailable}` rather than silently absorbed.
+
+The wire contract enforces, fail-closed: descriptor revalidation on every admitted call, scope and permission coherence, per-direction budgets resolved and checked independently (never the `min` of the two), snapshot presence for transforming operations and absence for meta operations, fingerprint agreement between request, snapshot and result, honesty of the declared sizes, and refusal of recognized credential material. It does **not** prove that a `ContextSnapshot::payload` was filtered: the payload is arbitrary JSON, and the credential check is pattern detection, not proof that an arbitrary user-authored string is harmless. Receiving a snapshot is not evidence that filtering happened.
+
+## Inspection from the agent
+
+The registered built-in tool `context_status` exposes the same layers to the model without exposing cross-session storage. `ContextStatusArgs { fold_id: Option<String> }` selects an optional fold; `src/builtin_tools/sessions/context_view.rs::ContextStatusTool` uses the tool-admission Host to obtain the current authorized session and reads only that session's raw log, folds and view. The caller can require that fold projection stay included, but cannot name another session.
+
+## Boundaries and failure modes
+
+| # | Trigger | Actual behavior | Source |
+|---|---|---|---|
+| CL-01 | A fold is proposed while the policy, branch or generation has changed | `SessionError::FoldChanged`; the projection is reloaded and retried, never patched in place | `src/context/compact/commit.rs::FoldAccess::check` |
+| CL-02 | A fold would not shrink the projection (`before <= after`), or its totals drifted | Rejected as `invalid, unauthorized or stale view fold` before any write | `src/context/compact/commit.rs::FoldProposal::prepare` |
+| CL-03 | A fold's producer version no longer matches the registry's implementation version | Rejected; a replaced producer cannot commit new folds | `src/context/compact/commit.rs::FoldAccess::current_owner` |
+| CL-04 | Pressure is critical, or the compaction circuit breaker has tripped with splits exhausted | `CompactToFit`; the deterministic floor drops the oldest non-tail messages. A run does not terminate merely because the context filled | `src/context/budget/mod.rs::ContextBudget::before_turn_measured` |
+| CL-05 | The LLM compactor is unwired, or its summary still overflows | `truncate_to_fit` still guarantees the list fits, with zero LLM calls | `src/context/compact/fit.rs::truncate_to_fit` |
+| CL-06 | A preflight rewrite frees less than 2% of the budget below the flush ratio | The rewrite is discarded and candidates stay pending; the prefix is not invalidated for a rounding error | `src/context/budget/preflight.rs::PreflightPipeline::run` |
+| CL-07 | Both rescue slots are spent, or no budget is wired | `mark_rescue_exhausted` marks rescue exhausted and the original error surfaces; rescue does not loop | `src/context/compact/rescue.rs::drain_context_overflow` |
+| CL-08 | An overflow response still carries tool calls | Fails with `context overflow with unresolved tool calls`; the discarded response is still billed and accounted once | `src/context/compact/rescue.rs::drain_context_overflow` |
+| CL-09 | The run advanced while the retry projection was being built | `run advanced during model request`; no replacement decision is issued for work in progress | `src/context/compact/rescue.rs::RescueCx::project_retry` |
+| CL-10 | A provider returns `length` with zero output and no overflow error | Treated as silent overflow only when the reported prompt tokens meet the budget; otherwise the response is accepted as-is | `src/context/compact/rescue.rs::is_silent_truncated_overflow` |
+| CL-11 | The view is built from a stale revision | The revision is an optimistic read fence, not a grant; hydration re-reads and the projection is rebuilt rather than trusted | `src/context/compact/view.rs::HydratedSnapshot::hydrate` |
+| CL-12 | A tool result is only a fork preview | Rendered as `[Fork preview only. Original unavailable. Do not repeat the action.]`; a preview never becomes an original | `src/context/compact/view.rs::model_receipt` |
+| CL-13 | A session key has no epoch, or the run is private | `SplitError::NotSplittable`; the run stays on the in-session compact-to-fit path | `src/context/compact/session_split.rs::SplitError` |
+| CL-14 | The parent log has no open `RunStarted` to inherit | `SplitError::NoOpenRun`, refused before any batch is written | `src/context/compact/session_split.rs::perform_session_split` |
+| CL-15 | A crash lands between the parent close and the routing write | The log says split, routing says parent; `ProjectionReconciler::heal_split_epochs` registers the child at boot before resume | `src/context/compact/session_split.rs::perform_session_split` |
+| CL-16 | The split's fresh tail would begin on an orphaned tool result | The boundary snaps forward, keeping more verbatim; a snap never increases what is compacted | `src/context/compact/event_snap.rs` |
+| CL-17 | A deterministic truncation produced no summary | No fold is recorded; `AutoDeterministic` is never recorded because there is no summary artifact to address | `src/context/compact/folds.rs::FoldStrategy` |
+| CL-18 | A fold was written before the registry existed, or its strategy word is unknown | A `Legacy` fold with zeroed token accounting keeps the span addressable, with provenance unknown | `src/context/compact/folds.rs::list_folds` |
+
+## Related pages
+
+- [Runtime layers](./runtime-layers) — the process and service layering this context stack runs inside.
+- [Architecture overview](./overview) — where the context budget sits among the other subsystems.
+- [Messages](../concepts/messages) — the message shapes the view layer projects.
+- [Event system](../concepts/event-system) — the event log that is the raw layer.

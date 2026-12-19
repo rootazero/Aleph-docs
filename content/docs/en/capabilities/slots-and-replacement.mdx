@@ -112,6 +112,50 @@ Three things in the current code come closest, and none of them is a slot catalo
 - the provider side has `ProviderId` and `ProviderState` in `src/capability/provider.rs`, which describe the lifecycle of one backend, not a slot;
 - the behaviour side is registered by `src/extension/hooks/registry.rs`, the legacy hook registry. Its existing wire surface still uses the 24-variant `HookEvent` from `crates/aleph-slot-api/src/hooks.rs`; it is not a production dispatcher for the new Hook@1 contract.
 
+## The live lifecycle: discovery to release
+
+The blueprint resolver above is planned, but the **lease pipeline underneath it already runs**. The live path is discovery → registration → resolve → lease → replacement → release, and its centre is `ZahirFacade` in `src/capability/zahir_facade.rs`.
+
+### One host, two sources of truth
+
+`ZahirFacade` composes the existing `ToolBackendAdapter` — whose inner `ToolHandlerRegistry` (`src/tools/registry.rs`) is the single callable-Tool source of truth — with an `Arc<OwnershipTree>` (`src/capability/ownership.rs`), the single owner / revoke / dispose source. The module header is explicit: the facade holds **no second descriptor map, handler map, or owner counter**; every read goes through one of those two sources. A slot id, a descriptor, or a discovered directory entry is therefore never, by itself, something you can call.
+
+### Discovery and subscription
+
+The `Zahir` trait (`src/capability/facade.rs`) exposes:
+
+- `describe(scope) -> CapabilitySnapshot` — the visible descriptors plus a `committed_cursor`;
+- `subscribe(scope, cursor) -> CapabilityChangeStream` — an atomic snapshot plus delta stream;
+- `resolve(reference) -> Result<BackendLease, ResolveError>`;
+- `validate_lease(&lease) -> Result<(), ResolveError>`.
+
+The registry broadcast behind `subscribe` is a live **notification** tap with 256 slots, and lag can drop events. It is never a durable recovery source: a lagged receiver resyncs from a fresh snapshot and emits `CapabilityChange::Invalidated` rather than pretending it delivered every event. `Invalidated` keeps the last committed cursor — a subscriber resyncs, it does not restart from zero.
+
+### Resolve mints a lease, not a permission
+
+`BackendLease` (`src/capability/facade.rs`) carries the `descriptor`, the `owner_generation` and `owner` captured at resolve time, the `source` evidence, and `required_resources` — fixed dependencies captured before approval and **never resolved again at use**. The captured `owner` matters because `OwnershipTree::register` may transfer ownership without moving the tree epoch; the generation alone cannot tell that transfer apart from an unchanged binding.
+
+`validate_lease` is fail-closed. `ResolveError` is a closed set:
+
+| Variant | When it fires |
+|---|---|
+| `Unknown` | lookup miss, missing binding, descriptor freshness mismatch, or anything unclassifiable |
+| `NotVisible` | the caller's `Reference.visibility` has no binding for the id (resolve only) |
+| `Revoked` | the binding has been revoked |
+| `StaleOwner` | the lease's `owner_generation` lags the current per-binding generation (validate only) |
+| `StaleProvider` | the provider instance was stopped or replaced after the lease was minted |
+| `DependencyUnavailable { target, state }` | a `Requires` dependency is visible but its provider is not `Ready`; the capability stays listed and the call is refused with the dependency's state |
+
+`StaleOwner` is deliberately **not** a resolve-time error: a freshly minted lease carries the generation read at resolve time, so it can never be stale at construction. Staleness is a property of a *held* lease, checked again at use.
+
+### Replacement and release
+
+Replacement is a registry transaction plus a generation change, never a mutation of a live handler. `src/tools/registry.rs` builds on the immutable publication primitive in `src/capability/versioned_registry.rs`: `transact` publishes a new revision atomically and broadcasts. A consumer that captured a `CanonicalEntryLease` re-checks it with `CanonicalEntryLease::validate` against the current `CanonicalPublication`; the file header states the rule directly — a stale handle can never remove a newer entry. `RegistrationHandle::dispose` withdraws only the registration that handle owns.
+
+Release is the ownership side. `OwnershipTree::bump(scope)` rewrites the generation of every binding at or below a lifetime scope; `revoke` and `dispose` are irreversible and clear effect claims. From that moment every lease minted before the change fails `validate_lease`. There is no path on which an invalidated lease keeps working: `StaleOwner` / `StaleProvider` refuse the call, and `src/capability/special.rs` additionally re-checks that a captured special record is still current before dispatch, which is the ABA boundary for stale captures.
+
+See [Capability model](./capability-model) for the descriptor, visibility and policy fields these checks read.
+
 ## The replacement mechanism
 
 > **状态：规划中** — blueprint `docs/research/aleph_modularization_plan.md` §4 replacement mechanism (§4.1 user configuration, §4.2 resolution order, §4.3 activation and hot swap).
@@ -165,6 +209,21 @@ The blueprint's fallback table is:
 - a slot that explicitly opts into falling back to the builtin may do so at call time, but it must be marked as served by the builtin and must record an audit event — silent fallback is not allowed.
 
 Nothing in the current code corresponds to any of these rules: there is no "served by the builtin" marker and no fallback audit event.
+
+## Boundaries and failure modes
+
+- **CP-01 — A slot id is not a grant.** `SlotId` / `ContractVersion` in `crates/aleph-slot-api/src/slot.rs` are correlation newtypes; being expressible by any plugin is not an authorization.
+- **CP-02 — The Hook@1 gate runs before the implementation.** `validate_hook_request` rejects version, event-tag and envelope mismatches before `Hook::execute`; the legacy 24-variant `HookEvent` is not the Hook@1 wire tag, and the new contract is not the production hook dispatcher.
+- **CP-03 — One callable source, one owner source.** `ZahirFacade` keeps no second descriptor or handler map: discovery results, descriptors and snapshots describe state, they do not duplicate it.
+- **CP-04 — Resolve mints a lease, and use re-validates it.** A held `BackendLease` is valid only while `owner`, `owner_generation` and provider generation still match; `validate_lease` fails closed otherwise.
+- **CP-05 — Replacement invalidates; it never extends.** After an owner bump, revoke, dispose or provider restart, previously minted leases fail with `StaleOwner` / `StaleProvider`. There is no grace path that lets a pre-replacement lease keep calling.
+- **CP-06 — Notifications are not recovery.** The 256-slot broadcast can drop events under lag; subscribers resync from a snapshot on `Invalidated` and keep their committed cursor instead of replaying from zero.
+- **CP-07 — User-facing slot configuration is still planned.** SlotResolver, SlotPlan, the `[slots."<slot-id>"]` section and the `slots` branch of `config::live_apply` do not exist; today's `register` / `replace` / `unregister` callers are internal registration paths.
+- **CP-08 — A stale handle cannot delete a newer entry.** Exact registration handles, provider generations and owner tokens fence the ABA case where an old implementation tries to unregister or overwrite a newer revision.
+- **CP-09 — An unavailable dependency is a refusal, not a disappearance.** `DependencyUnavailable` keeps the capability listed and returns the dependency's `ProviderState`, so the model can see why and retry later.
+- **CP-10 — Discovery output is descriptive.** A scanned skill directory, an MCP server entry or a marketplace record becomes callable only after registration and resolve produce a lease.
+- **CP-11 — Configured is not running.** Editing a channel or MCP backend in configuration changes the declared state; the running backend still obeys the same registry revision and lease generation discipline.
+- **CP-12 — Revoke and dispose are irreversible.** Ownership removal clears effect claims and adds the id or scope to an irreversible set; there is no undo that resurrects old leases.
 
 ## Planned versus current
 

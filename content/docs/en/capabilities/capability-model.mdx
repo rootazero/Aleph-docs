@@ -406,7 +406,7 @@ The upstream commit `d318d79b89` (2026-12-10) removed `Zahir::project`, `Transpo
 
 ### Zahir-owned resource projections
 
-Not every resource on the capability plane comes out of the Tool adapter: since the second week of 2026-12, three **owned resources** are minted by `ZahirFacade` itself (`describe_owned_resource` / `describe_owned_group`, `src/capability/zahir_facade.rs`) rather than projected from the `ToolHandlerRegistry`. They obey the same ownership-generation and visibility rules as tools (`owned_resource_visible`: equal visibility scope + live ownership generation + in scope), but appear on the plane as `CapabilityKind::Resource`:
+Not every resource on the capability plane comes out of the Tool adapter: since the second week of 2026-12, three **owned resources** are minted by `ZahirFacade` itself (`describe_owned_resources`, `src/capability/zahir_facade.rs`) rather than projected from the `ToolHandlerRegistry`. They obey the same ownership-generation and visibility rules as tools (`owned_resource_visible`: equal visibility scope + live ownership generation + in scope), but appear on the plane as `CapabilityKind::Resource`:
 
 - **Search providers** (`a7d51e98d4`, 2026-12-12) — each configured search provider is a capability: kind `Resource`, id under `aleph/search/providers/<name>`, lifetime `Runtime`, owner `OwnerRef::Runtime` (`src/search/capability.rs`). The wire schema is a static `SearchProvider` contract (`contract_version: 1`, `operation: "search"`, `transport: "core"`); the descriptor response never leaks provider credentials, and a test asserts the response string contains no secret. The Gateway's `capabilities.describe` enumerates them under the `aleph/search/providers` namespace (`src/gateway/handlers/capabilities.rs`); member roles see none of them.
 - **Channel instances** (`a7d51e98d4` + `0b5e8f314d`, 2026-12-12) — each configured channel instance is a capability: kind `Resource`, id under `aleph/gateway/channels/<hash>` (the name is the SHA-256 hex of `aleph/gateway/channels\0` plus the channel id, so it **does not contain the plaintext channel id**), and `provider_status` carries `channel_id`, `platform`, and `state`. The wire schema is a static `ChannelInstance` contract (`contract_version: 1`, `operations: ["channels.status", "channel.start", "channel.stop", "channel.send"]`, `argument: "channel_id"`, `src/gateway/channel_registry/capability.rs`). The discovery face is `capabilities.describe` under the `aleph/gateway/channels` namespace; lifetime is `Runtime`, owner is `OwnerRef::Runtime`.
@@ -543,3 +543,13 @@ To recover the old implementation, use git: `git log --diff-filter=D -- src/capa
 > **Status: planned** — general replay, external-effect exactly-once, a universal durable scheduler, the full ACP server gate, and the remaining kind backends are not built. The scoped pilot described under Zahir is the only shipped replay path.
 
 > **Status: planned** — the slot catalog, replacement mechanism, and unified dispatch registry come from a separate blueprint, `docs/research/aleph_modularization_plan.md` (sections 3, 4, and 8). See [Slots and Replacement](./slots-and-replacement).
+
+## Boundaries and failure modes
+
+The descriptor, ownership and policy fields on this page are enforced at resolve and at use. The end-to-end pipeline — discovery, registration, lease, replacement, release — is walked through in [Slots and replacement](./slots-and-replacement). Its load-bearing invariants are:
+
+- **CP-04 — Resolve mints a lease, and use re-validates it.** `BackendLease` captures `owner`, `owner_generation` and dependency leases; `validate_lease` fails closed when any of them moves.
+- **CP-05 — Replacement invalidates; it never extends.** `StaleOwner` and `StaleProvider` are terminal for a held lease, not a retry hint that restores it.
+- **CP-07 — User-facing slot configuration is still planned.** Descriptors and ownership exist today; SlotResolver, SlotPlan and the `[slots]` configuration branch do not.
+- **CP-09 — An unavailable dependency is a refusal, not a disappearance.** `DependencyUnavailable` keeps the capability listed and reports the dependency's `ProviderState`.
+- **CP-12 — Revoke and dispose are irreversible.** Ownership removal clears effect claims and records the id or scope in an irreversible set; old leases are not resurrected.

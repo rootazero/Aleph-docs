@@ -1,0 +1,97 @@
+---
+title: Projects and Directory Binding
+description: How a session is bound to a working directory, how that binding is authorized, switched and resumed, and how it differs from the project catalog.
+---
+
+# Projects and Directory Binding
+
+Aleph uses the word "project" for two different things, and confusing them leads to wrong expectations about what a directory switch changes:
+
+- The **project catalog**: named rooms with a roster, an owner and workspace settings, managed through `projects.*` methods and the `project_manage` tool.
+- The **session directory binding**: a durable record on one personal session that says which directory its runs work in.
+
+The second is deliberately independent of the first. `src/projects/directory.rs` states it in its module header: "Durable session selection, deliberately independent from the project catalog." A session can have a directory binding without belonging to any room, and a room session does not take a personal directory binding at all.
+
+## The binding record
+
+| Type | Fields | Meaning |
+|---|---|---|
+| `src/projects/directory.rs::SelectedDirectory` | `cwd`, `project_root` | The directory to work in, and the root it belongs to |
+| `src/projects/directory.rs::DirectoryBinding` | `revision`, `selection: Option<SelectedDirectory>` | What is stored on the session; `revision` is the optimistic-concurrency counter |
+| `src/projects/directory.rs::RunDirectory` | `revision`, `selection` | The binding as a run actually sees it |
+
+The binding lives in the session's identity metadata under `src/projects/directory.rs::DIRECTORY_KEY` (`"session_directory"`), and is read back by `src/gateway/handlers/session/db_handlers/directory.rs::read_directory`. `DirectoryBinding::write_custom` also mirrors the legacy `project_root` field: it writes the selected `cwd` when a selection exists and removes the field on reset, so older readers never see a stale root.
+
+Two consequences are worth stating plainly. `DirectoryBinding::from_custom` rejects a stored record whose `revision` is zero, whose `project_root` is relative, or whose `cwd` escapes its `project_root`, reporting `invalid session directory`. And `DirectoryBinding::into_run` returns `None` when there is no selection — a session with no binding runs unscoped in the agent's own workspace rather than inheriting whatever directory the host happens to be in.
+
+Before a path is accepted, `checked_selection` resolves it and then applies the filesystem deny rules, returning `permission_denied` when `fs::refuse_if_denied` rejects it. `SelectedDirectory::available` re-resolves the stored path and demands an identical result, so a directory that was renamed or replaced stops being valid instead of silently pointing somewhere new.
+
+## Choosing a directory from a host
+
+`sessions.directory` is handled by `src/gateway/handlers/session/db_handlers/directory.rs::handle_directory`, with five actions: `inspect`, `switch`, `check_create`, `reset` and `create`. The legacy `sessions.set_project_root` method is rewritten into a `switch` (or a `reset` for an empty path) and answered in the old `{session_key, project_root, updated}` shape.
+
+The handler is conservative about who may do this:
+
+- The session must be visible and personal — `personal_key` accepts only main and direct-message keys that are not team sessions — and a room session (`is_room`, a `ScopeId::Project` scope) is answered as not found.
+- A caller for whom `caller_may_choose_directory()` is false gets `error: "restricted"` and no change.
+- Every mutating call must present `expected_revision` equal to the stored `binding.revision`; a mismatch returns `error: "conflict"` rather than overwriting someone else's choice.
+
+For a path that does not exist, the handler does not create anything on a `switch`. It returns `not_found` together with a `confirmation` token from `creation::offer` and, when the parent is browsable, up to five `suggestions`. Only a `create` action carrying that token reaches `creation::create`, and if the freshly created directory then fails `checked_selection` the answer is `created_but_not_selected`.
+
+The commit itself is a compare-and-swap: `commit_directory` calls `store.compare_directory(key, expected, selection)`, publishes `sessions.directory.changed` with the new revision, and registers the directory as a recent project on a blocking task. A lost race is reported as `conflict`, and a creation whose binding cannot be read back becomes `created_but_binding_unknown`.
+
+## Switching directories from the model
+
+The model can ask for the same change through `project_manage` with `action: "switch_directory"`, but three independent gates stand in front of it.
+
+**1. The path must come from the user, verbatim.** `src/tools/directory_transition.rs::explicit_path` requires an absolute path with no control characters and no `..`, and requires that exact string to appear in the current user request — quoted, or delimited by punctuation the function recognizes. Otherwise `src/tools/directory_transition.rs::switch` refuses with:
+
+> Directory switch requires the exact absolute path in the current user request. Quote the path when followed by more text, or select it with /cwd.
+
+**2. The switch runs alone.** `src/tools/directory_transition.rs::isolate` pulls the switch call out of a batch after identifier repair and before concurrency planning, so no other tool call executes against a directory that is about to change. The turn state machine (`Fresh → Armed → Committed → Ready`, with `Closed` on every refusal) ties the armed call to one `CallIdentity`, one path and one cancellation token.
+
+**3. An operator approves it once.** `src/gateway/handlers/session/db_handlers/directory.rs::switch_with_approval` requires a personal session, a current call identity, and a turn that is neither unattended nor a side question. It then builds an `ApprovalAction` naming the target and the expected revision and asks through `OperatorApprovalRequester::request_operator_once`. After approval it validates again — session still visible, revision unchanged, path still accepted — and refuses if the turn was cancelled or the approval window expired: "Directory switch cancelled, expired or changed".
+
+`finish` protects the rest of the turn: if the switch did not complete, remaining calls are not run; if the tool result was not recorded, the turn stops; if the iteration budget is exhausted, that is reported instead of pretending the turn can continue.
+
+## Resume and scoped tools
+
+A run records the directory it was submitted with, not the directory that happens to be current later. In `src/tools/scoped/dispatch.rs` the submission builds `WorkspaceEvidence::capture(current_project_root())` and attaches `.with_session_directory(current_binding())`, so the evidence carries the binding at submission time.
+
+On recovery, `src/gateway/resume_coordinator.rs::verify_directory_handoff` checks that this handoff actually happened. An interrupted switch makes the resume fail with "Directory switch interrupted. Verify the working directory with /cwd and submit the request again.", and a `RunStarted` whose identity lacks `DIRECTORY_KEY` fails with "The submission directory was not recorded. Submit the message again." A resumed run that carries only the legacy `project_root` is treated as unscoped — the coordinator's own comment spells out that such a resume "runs UNSCOPED".
+
+For the recovery flow around this, see [Session Recovery](./session-recovery).
+
+## Rooms, rosters and change events
+
+The catalog side has its own authorization rules in `src/projects/authz.rs`: `project_for` resolves a room for an actor, `manageable` and `is_active_admin` decide who may change it, `may_remove_member` enforces `OWNER_REMOVAL_REFUSAL` ("cannot remove the project owner from its own roster"), and `unknown_user_refusal` / `ambiguous_user_refusal` keep member management from guessing at identities.
+
+Every committed `projects.*` mutation publishes through the single publisher `src/projects/events.rs::publish_changed`, so the sidebar list and an open room page re-fetch instead of drifting apart. Only `member_remove` sets `affected_user`, which lets the removed user learn about the change despite the ordinary roster-visibility rule. Publishing is best-effort: a serialization failure must not fail the RPC that committed the change.
+
+The Panel's composer (`interfaces/panel/modules/chat/ComposerProjects.tsx`) consumes exactly this surface: it loads `projects.list`, re-issues a `create` with the returned `confirmation` token, and reports a failed recent-project save separately from the switch itself ("Folder switched. Could not save it to recent projects.").
+
+## Boundaries and failure modes
+
+| # | Trigger | Result |
+|---|---|---|
+| PJ-01 | The session has no directory binding | `DirectoryBinding::into_run` returns `None`; the run is unscoped and works in the agent's own workspace |
+| PJ-02 | Stored binding has revision 0, a relative `project_root`, or a `cwd` outside its root | `DirectoryBinding::from_custom` reports `invalid session directory` instead of using the record |
+| PJ-03 | The model requests a switch whose path is not the exact absolute path in the current user request | Refused by `src/tools/directory_transition.rs::switch`; the remedy is quoting the path or choosing it with `/cwd` |
+| PJ-04 | A switch is batched with other tool calls | `isolate` runs it alone; if the switch does not complete, the remaining calls are not run |
+| PJ-05 | The session is a room, a team session, unattended, or a side question | `switch_with_approval` refuses; the RPC handler answers room and non-personal sessions as not found |
+| PJ-06 | Approval was given, but the revision changed, the turn was cancelled, or the window expired | The second validation fails with "Directory switch cancelled, expired or changed" and nothing is committed |
+| PJ-07 | `expected_revision` does not match the stored revision | `error: "conflict"`; `commit_directory` loses the compare-and-swap rather than overwriting a newer choice |
+| PJ-08 | The target directory does not exist | `not_found` plus a `confirmation` token and suggestions; creation happens only through an explicit `create`, and a bad result becomes `created_but_not_selected` |
+| PJ-09 | The caller is not loopback and the parent is outside the browsable roots, or a deny rule matches | `candidate` rejects the path, and `checked_selection` reports `permission_denied` |
+| PJ-10 | A run is resumed after an interrupted switch | `verify_directory_handoff` fails the resume and asks for the directory to be verified with `/cwd` |
+| PJ-11 | A `RunStarted` has no `DIRECTORY_KEY` in its identity | The submission directory was not recorded, so the resume is refused and the message must be submitted again |
+| PJ-12 | A resume carries only the legacy `project_root` | The run resumes unscoped; it does not reconstruct a binding from the legacy field |
+| PJ-13 | The directory changes after a run was submitted | Scoped tools still see the submission-time binding captured in `WorkspaceEvidence`, not the new directory |
+| PJ-14 | A member is removed from a room | `publish_changed` sets `affected_user` for that one mutation so the removed user is notified; other mutations pass `None` |
+
+## See also
+
+- [Session Recovery](./session-recovery): how runs and their evidence are restored.
+- [Sandboxing](../security/sandboxing): why a grant made for one project must not leak into another.
+- [Configuration](../cli/config): the `[projects]` configuration section.
+- [Panel](../interfaces/panel): how hosts present sessions and their state.

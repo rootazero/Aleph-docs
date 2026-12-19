@@ -214,8 +214,17 @@ top of that substrate: the design approval in `059ca9712`, the plan in `2d9818d4
 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` and
 `docs/superpowers/runs/2026-12-04-zahir-production-replay.md`.
 
+## Boundaries and failure modes
+
+Recovery also decides **which mode the resumed run executes in**, and the rule is that it never re-decides. The full list is [Session modes — Boundaries and failure modes](../concepts/session-modes#boundaries-and-failure-modes); the recovery-relevant entries:
+
+- **AR-11 — resume reuses the recorded mode.** `src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` returns `Selection::Resume` before any user preference is consulted: a research continuation is pinned to `research`, any other resume reads the persisted `session_mode` and defaults to `chat` with reason `legacy`. A crashed run therefore cannot come back in a different mode because the preference changed while the process was down.
+- **AR-10 — replayed and background work keeps its caller's tools.** `src/gateway/execution_engine/turn_mode.rs::TaskMode` resolves `declared` → `inherited` → `background`, and the decision uses `ToolPresentation::PreserveConfigured`, so recovery does not repartition the tool surface of a task or subagent run.
+- **AR-12 — an unreadable stored preference is not a recovery failure.** `src/gateway/execution_engine/engine.rs::ExecutionEngine::session_preference` logs `Unknown session preference skipped` and treats the value as absent, which is why a corrupt `session_mode` metadata value degrades to the default instead of blocking the resume.
+
 ## Further reading
 
+- [Session modes](../concepts/session-modes) — Auto routing and why resume never reclassifies.
 - [Session Service](../architecture/session-service) — the session actor, its event schema and its
   projection.
 - [Resilience System](../architecture/resilience) — the fail-closed discipline the recovery path

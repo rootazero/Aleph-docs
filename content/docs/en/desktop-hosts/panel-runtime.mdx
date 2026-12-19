@@ -178,7 +178,9 @@ The file header states the scope of this data:
 | `restore` / `RestoredPrefs` | Reads preferences back; corrupt text reports `PrefsRepair::Corrupt` |
 | `set_appearance` / `set_binding` | Changes one appearance axis or one binding |
 
-Appearance includes `ThemeMode` (System, Light, Dark, Glass), accent, font scale, roundness, density, and optional material (`shared/ui_logic/src/prefs/appearance.rs`). `theme_tokens` supplies both palettes to NSH `setTheme`. The Appearance page previews the changes and can reset the appearance settings. The separate diff and workspace settings stay in the same device preference record.
+Appearance is stored **per surface**: the desktop axes are scheme, light and dark altitude, translucency, font scale or points, roundness, and density; the TUI surface has its own file and its own theme (`shared/ui_logic/src/prefs/appearance.rs`). `theme_tokens` supplies both palettes to NSH `setTheme`. The round-two `ThemeMode` / `material` / `accent` fields are still accepted on read for migration, but new writes use the per-axis fields. The Appearance page previews the changes and can reset the appearance settings. The separate diff and workspace settings stay in the same device preference record.
+
+For the per-surface file layout, the full axis list, and the rules about which connection may edit the TUI surface, see [Appearance preferences and theme scope](./appearance).
 
 `resolve_bindings` in `shared/ui_logic/src/prefs/commands.rs` reports the binding source and flags invalid or conflicting keys. The shell's `mod+k` shortcut focuses the current view's inline filter when available. The Shortcuts page records, validates, clears, or resets bindings (`interfaces/panel/shell/ShortcutEditor.tsx`).
 
@@ -345,9 +347,34 @@ The Aleph repository's `justfile` has the recipes for the Panel:
 
 The Panel's Rust code is compiled as part of the `aleph-panel-ui` crate; its TypeScript is checked and tested by the `nsh` toolchain.
 
-## Known limits
+## Context progress and event snapshots
 
-- Community tabs use the `dom` renderer and load the plugin's verified assets inside an isolated web view. An unavailable descriptor remains a placeholder. See [Plugin UI](./plugin-ui) for the distribution and authorization boundaries.
+The Panel's chat page consumes the same protocol as any other host, and the context vial is a pure projection of it. Nothing about a fold is stored in the Panel: the authority is the Core session's session journal, and the Panel only ever holds frames, receipts and gauge readings.
+
+| Path | What flows | Where it lands |
+|---|---|---|
+| `stream.agent_trace` with kind `context_progress` | `src/context/compact/progress.rs::Progress::scope` emits a run-scoped frame for the seven phases (window, queued, running, committed, skipped, failed, cancelled) and eight reasons | `interfaces/panel/modules/Chat.tsx` routes it to `interfaces/panel/modules/chat/contextProgress.ts::acceptContextProgress`, which updates the vial label |
+| `chat.history` with `context_progress: true` | `src/context/compact/progress.rs::recover` returns the committed receipt for the session, or null | `restoreContextProgress` rebuilds a Committed receipt or revokes the one on screen |
+| `stream.context_gauge` (`agent.context.gauge`) | Token usage measured after the model call | `interfaces/panel/modules/chat/vialLevel.ts::vialLevel` draws the liquid; the window is never a constant |
+
+A recovered receipt has no live run and no measured span, so it is restored without token counts, and a later live window frame replaces it. Because the receipt is rebuilt from the session journal rather than from a replayed event log, a refresh never re-runs a fold and never duplicates a receipt.
+
+For what each phase and reason means for the run itself — including why a full window never ends the run — see [Context Layers](../architecture/context-layers).
+
+## Boundaries and failure modes
+
+| # | Trigger | What happens |
+|---|---|---|
+| PP-01 | Progress frame for another session or run | Dropped by `acceptContextProgress`; the vial keeps its previous label |
+| PP-02 | Phase and `version` disagree (a non-committed frame carrying one, or a committed frame without one) | Dropped by `readProgress`; the invariant is checked before any state changes |
+| PP-05 | Run interrupted while a phase label is showing | `interruptContextProgress` clears the active frame; the UI must not turn an interrupted compaction into a success |
+| PP-06 | History read no longer returns the receipt | The request id is revoked, and its usage and continuation flag are discarded |
+| PP-08 | Window update with an empty `omitted` list | Clears the omission notice |
+| PP-11 | The Gateway's retained event buffer overflows | `InMemoryEventStream::snapshot` reports the loss in `EventSnapshot.dropped`; the Panel does not subscribe to that snapshot |
+| PP-12 | A client asks for a snapshot subscription | None exists. Recovery is a history read plus a live subscription; see [Replay and Snapshots](../gateway/methods/events#replay-and-snapshots) |
+| PP-14 | Community module descriptor unavailable | The tab remains a placeholder; see [Plugin UI](./plugin-ui) for the distribution and authorization boundaries |
+| PP-19 | The session runs with `ContextMode::Off` | `recover` returns no receipt, so the vial shows no compaction state |
+| PP-20 | The event stream is closed | Publishing returns `EventError::Closed` and receivers are woken; the Panel falls back to its reconnect path |
 
 ## History: the Leptos Panel
 
@@ -357,6 +384,8 @@ Commit `f9b5b0ce5` removed that tree and its delivery chain in one step. The mod
 
 ## Related pages
 
+- [Appearance preferences and theme scope](./appearance): the two preference surfaces, the desktop axes, TUI themes, and the cross-surface authorization rules.
+- [Shell authorization](../security/shell-authorization): how the host authorizes privileged Shell operations, derives helper identity, and hands off to the sandbox.
 - [Panel host](./panel): the host's side, covering builds, the native surface, and host channels.
 - [Plugin UI](./plugin-ui): the external plugin UI contract, covering plugin tabs, trust levels and host authorization.
 - [Panel](../interfaces/panel): the Panel as a product, in both hosts.

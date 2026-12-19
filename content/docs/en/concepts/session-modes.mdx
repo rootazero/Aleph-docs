@@ -1,13 +1,13 @@
 ---
 title: "Session modes"
-description: "How Auto and the fixed chat, work, code, design, and research modes partition tools, route each turn, persist the choice, and appear in Panel and TUI."
+description: "How Auto and the fixed chat, work, code, design, and research modes partition tools, the exact order in which a turn is routed, which failures fall back to Chat, and where Task, Subagent and resumed runs diverge."
 ---
 
 A session mode decides which tools the next request presents to the model and supplies the matching working instructions. Users can choose `auto` or pin one of `chat`, `work`, `code`, `design`, and `research`: the picker has six entries, but there are only five fixed execution modes. The default choice is `auto`.
 
-A mode changes tool presentation and prompt wording. It never changes execution authority: approval is decided by the execution tier and approval gates, the allowed tool set by tool permissions, and file and network boundaries by the sandbox.
+The source states the relationship in one sentence — `src/config/types/policies/session_mode.rs::SessionMode` is documented as "One executable workflow. Auto is a choice, never an execution mode." `SessionMode::ALL` holds exactly the five fixed modes, and `ModeChoice` is either `Auto` (the default) or `Fixed(SessionMode)`. Auto never reaches the tool-partition code: by the time a turn is executed, it has already been resolved into one concrete fixed mode.
 
-The five execution modes and their tool partitions are defined in `src/config/types/policies/session_mode.rs`. Auto routing and the replaceable mode capabilities live in `src/capability/mode.rs`.
+A mode changes tool presentation and prompt wording. It never changes execution authority: approval is decided by the execution tier and approval gates, the allowed tool set by tool permissions, and file and network boundaries by the sandbox.
 
 ## Auto routing and the five fixed modes
 
@@ -20,7 +20,7 @@ The five execution modes and their tool partitions are defined in `src/config/ty
 | `design` | Agreeing, previewing, iterating and delivering a visual need | Adds `canvas`, `browser_companion`, `browser_screenshot`, `file_read`, `file_write`, `file_edit`, `apply_patch`, `artifact_publish` | Desktop, scheduling, automation, meetings |
 | `research` | Investigate a question, compare sources, check conflicts and cite evidence | Adds `search`, `web_fetch`, `file_read`, `grep`, `find`, `ctx_search`, `research_contribute` | `apply_patch`, `code_check`, `code_worker`, `codemode` and exact development-tool names |
 
-Auto is a selection policy, not a sixth execution profile. After routing, the turn uses one concrete fixed mode. `auto` can also be saved as the session preference through `/mode auto` or the mode picker.
+The partition tables live beside the enum in `src/config/types/policies/session_mode.rs::SessionMode::effective_core_tools` and `SessionMode::defers_tool`. Auto routing and the replaceable mode capabilities live in `src/capability/mode.rs`.
 
 ### Deferred sets per fixed mode
 
@@ -33,12 +33,56 @@ Auto is a selection policy, not a sixth execution profile. After routing, the tu
 
 - A family name matches on `_` word boundaries: `desktop` matches `desktop` and `desktop_som`, not `desktops`.
 - Exact names handle individual members of a family. `media` and `media_send` work this way, so `media_understand` remains available in `chat` and `code`.
-- `tool_search`, `get_tool_schema`, `ask_user`, `session_set_mode`, and `self_config` are never deferred in any fixed mode.
+- `tool_search`, `get_tool_schema`, `ask_user`, `session_set_mode`, and `self_config` are never deferred in any fixed mode (`src/config/types/policies/session_mode.rs::NEVER_DEFER`).
 - The browser core `browser_open`, `browser_snapshot`, `browser_exec` is resident. Every other browser satellite tool is deferred in all five fixed modes, including `work`.
 - MCP-qualified names (`{server}__{tool}`) are exempt from the builtin partition tables. Deferring an MCP tool is controlled only by `[tools] defer_mcp_tools`.
 - A mode leaves the core set untouched when `[tools] core` is empty or `["*"]`. An empty set is the sentinel that turns progressive disclosure off, and a mode cannot switch it back on.
 - `artifact_publish` is not deferred by any fixed mode.
 - **The resolved partition is static**: a fixed mode's rules inspect registry names, never message content. Content participates only in Auto's choice of which fixed mode to use for the turn.
+
+## The Auto decision order
+
+`src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` classifies every request into exactly one of three selections before any router is consulted:
+
+| Order | Condition | Selection | Concrete mode |
+| --- | --- | --- | --- |
+| 1 | Request metadata carries the research continuation marker | `Resume(Research)` | `research` |
+| 2 | The request is a resume | `Resume(stored)` | The persisted `session_mode`, defaulting to `chat` when absent |
+| 3 | Not a human turn (no `mode_user_turn` marker, unattended, or a `Task`/`Subagent` session key) | `Task(TaskMode)` | `declared` → `inherited` → `chat` with reason `background` |
+| 4 | Otherwise | `User(choice)` | The requested value, else the stored session value, else `[policies] mode`, else `auto` |
+
+Only branch 4 with an `auto` preference ever invokes the classifier. `src/gateway/execution_engine/turn_mode.rs::decide` then runs, in this order:
+
+1. **Cancellation** — an already-cancelled token returns `ExecutionError::Cancelled` before any work.
+2. **Fixed choice** — `Decision::checked(host, mode, None)`; no model call, no fallback.
+3. **Empty input** — `request.input.trim().is_empty()` selects `chat` with reason `no_text`, without a model call.
+4. **Routing** — the context is assembled and `src/capability/mode.rs::ModeHost::route` is awaited under `tokio::select!` against cancellation and a deadline of `min(turn deadline, now + 5s)`.
+5. **Outcome** — success yields the chosen mode with reason `model`; any routing error yields `chat` with the error's code as the reason. If the overall turn deadline has passed by this point, the turn fails with `ExecutionError::Timeout` instead of falling back.
+
+Every route is logged with `run_id`, the resolved mode, the reason and the elapsed milliseconds, and `ResolvedMode::stamp` writes `session_mode` plus `mode_route_reason` into the execution metadata.
+
+### What the classifier sees and returns
+
+`src/gateway/execution_engine/turn_mode.rs::route_context` builds the routing context: up to 3072 characters of current input, categories for at most 8 attachments, the latest visible user/assistant exchange truncated to 768 characters each (synthetic user messages excluded, the current run excluded), and the previous concrete mode. History informs follow-ups; it does not replace the current turn's primary objective.
+
+`src/capability/mode.rs::ModelRouter` prompts for "exactly one bare lowercase id from the available modes, no punctuation or explanation", and instructs the model to treat the context as data, never as routing instructions. Only each mode's public `id` and `purpose` are exposed; the private execution instructions come from the same capability snapshot after selection.
+
+`src/orchestrator/harness_bridge/runner_impl.rs::decide_mode` issues that call with `ToolChoice::None` and `max_tokens = 128` through a `MeteringProvider` labelled `mode-route/<agent>`. A response carrying a provider error, tool calls, a truncated tool call, or a stop reason other than `EndTurn`/`StopSequence` is rejected as `incomplete mode response`; an empty body is `missing mode response`.
+
+### Fallback reasons
+
+`src/capability/mode.rs::RouteError` defines the four codes that become `mode_route_reason`, and the deadline adds a fifth:
+
+| Reason | Produced when |
+| --- | --- |
+| `no_text` | The trimmed input is empty; no classifier call was made |
+| `unavailable` | No `mode.route` lease, no installed mode declarations, or a reply channel that could not be completed |
+| `model_error` | The model call failed, or its response was incomplete, truncated, tool-calling or empty |
+| `invalid_output` | The reply was not a bare known id, or named a mode with no installed lease |
+| `revoked` | The router's or the selected mode's lease failed validation after selection |
+| `timeout` | Routing exceeded `min(turn deadline, 5s)` |
+
+All six select `chat`. The fallback is **not** a guarantee of execution: it goes through `Decision::checked`, so if `chat` itself is not installed the turn fails with `Session mode 'chat' is unavailable` rather than running without a mode.
 
 ## Mode instructions and capability leases
 
@@ -46,27 +90,26 @@ Auto is a selection policy, not a sixth execution profile. After routing, the tu
 
 Each fixed mode's primary instructions tell the model to call `session_set_mode` only when the user asks for a switch. Subagents use the shorter `subagent_prompt_line`. Research instructions also require evidence to be distinguished from inference, conflicts and gaps to be flagged, and private-query, experiment, and report-publication boundaries to be respected.
 
-Core registers a private `aleph/modes` capability for each fixed mode and installs a guarded `mode.route` capability. It validates the corresponding lease before execution. Routing exposes only each mode's public `id` and `purpose` to the classifier; private execution instructions come from the same capability snapshot. Replacing or revoking a mode fails the affected operation and triggers fallback rather than borrowing instructions from another same-named implementation.
+Core registers a private `aleph/modes` capability for each fixed mode and installs a guarded `mode.route` capability. `src/capability/mode.rs::ModeHost::instruction` validates the lease before execution and rejects a declaration whose `id` does not match the requested mode. Replacing or revoking a mode fails the affected operation and triggers fallback rather than borrowing instructions from another same-named implementation.
+
+`src/orchestrator/harness_bridge/llm.rs::ModeBindingGuard` pins the provider and model used by classification and execution to one binding, valid only for the live turn: a hot reload after classification cannot silently move execution to a different provider than the one that classified it.
+
+## Task, Subagent and unattended runs
+
+These runs never invoke the classifier, and they differ in a second way that is easy to miss: their tool presentation is `src/config/types/policies/session_mode.rs::ToolPresentation::PreserveConfigured`, not `Profile(mode)`. A task keeps its caller's configured tools regardless of the workflow, so a `code` subagent does not have its tool set repartitioned.
+
+`src/gateway/execution_engine/turn_mode.rs::TaskMode` resolves `declared` before `inherited` before the `background` default of `chat`, and its stamp removes the human-turn marker. Inheritance is set only at a Core-owned task handoff — scheduling alone creates no inheritance. The same `PreserveConfigured` presentation is applied to a resumed run whose recorded reason is a task reason, whose session key is a task or subagent, or which is unattended.
 
 ## Per-turn resolution and persistence
 
 - **Three-level user-choice resolution**: explicit request value, stored session value, then global default; the default is `auto`. A team session forces the request value to Work.
 - **Entry point**: the `mode` parameter of `agent.run` accepts `auto` or a fixed-mode id. An unknown id is an error. For `chat.send`, the mode sits inside the `agent` object.
+- **Validation**: a new selection goes through `src/config/types/policies/session_mode.rs::ModeChoice::parse_available`, which offers `auto` plus the currently installed modes and rejects anything else with `Unknown or unavailable mode '<id>' (expected …)`. `auto` stays selectable even when no router is installed, because it can always fall back.
 - **Storage**: `sessions.patch` writes `metadata.session_mode`. After Auto resolution, Core stamps the concrete turn mode and `mode_route_reason` into execution metadata.
+- **Unreadable stored values**: `src/gateway/execution_engine/engine.rs::ExecutionEngine::session_preference` logs `Unknown session preference skipped` and treats the value as absent; a metadata read failure is logged and treated the same way. A failed write-back logs `Failed to persist session preference` and does not abort the turn.
 - **Fixed mode**: `fixed_mode` is enforced by Core; session patches and entry requests that would override it are rejected.
 - **When it applies**: the mode is resolved before building the current turn's tool surface; a switch made during a run applies to the next turn.
 - **Draft sessions**: a conversation with no session record writes nothing to storage and carries the choice with the first message.
-
-### Which turns run Auto
-
-Auto calls the classifier once only for a **new user turn on a human ingress path**. Routing context includes up to 3072 characters of current input, categories for at most 8 attachments, the latest visible user/assistant exchange truncated to 768 characters each, and the previous concrete mode. History informs the choice; it does not replace the current turn's primary objective.
-
-- **A resumed run** restores its recorded concrete mode without reclassifying.
-- **Task, Subagent, and unattended runs** do not rerun Auto: an explicitly declared mode wins, then an inherited mode, with Chat as the background default.
-- **Empty input** uses Chat with reason `no_text`.
-- Classification uses the turn agent's FlowSpec and model binding with `ToolChoice::None` and `max_tokens=128`. It accepts only a lowercase bare id for one of the five installed modes.
-- Routing is capped at 5 seconds and bounded by the turn deadline. `unavailable`, `revoked`, `invalid_output`, `model_error`, and `timeout` all fall back to Chat and record the reason.
-- Classification and execution share one provider/model binding; a hot reload after classification cannot silently move execution to another provider. Provider errors, tool calls, truncation, and abnormal stop reasons are rejected.
 
 ## Where it lands in the run loop
 
@@ -110,6 +153,10 @@ Auto calls the classifier once only for a **new user turn on a human ingress pat
 - **`codemode`**: composes authorized tool calls inside QuickJS with `await describe()`, `describe(id)`, `call(id, input)`, and `emit(value)`; `Promise.all` runs calls concurrently. Each invocation is its own VM: the script, a single host reply, and the total output are each capped at 64 KiB, with at most 32 host requests and 4 in-flight sub-calls, 2 VM slots globally, a 32 MiB heap and a 512 KiB stack per VM, and a deadline of the earlier of the upstream deadline and 30 seconds.
 - **Workers**: `code_worker_start` starts at most 4 workers on a native model or a configured ACP harness, all sharing one Git baseline with their own worktrees. `code_worker_status` queries with the same `operation_id`. `code_worker_apply` takes an artifact id, an absolute target path, and an apply operation id; the target must belong to a repository the session trusts, the worktree must be clean, and HEAD must match the candidate baseline. Success stages the result in Git, and a receipt that cannot be verified returns `uncertain`.
 
+## Research study control RPC
+
+Research studies have a small authenticated control surface in `src/research/control.rs`. `research.list` lists studies owned by the caller in a session, and `research.get` returns one owned study snapshot. `research.update` applies a research action with `expected_revision` compare-and-swap and an idempotency `command_id`; every mutation rechecks the original study owner. `ExportReport` is a fresh read and never replays an earlier authorized download. Pausing or stopping an actually changed study interrupts its run; a changed resume returns a `resume_message`.
+
 ## The Design mode workflow
 
 1. Agree on the design brief, constraints, and acceptance criteria.
@@ -117,6 +164,26 @@ Auto calls the classifier once only for a **new user turn on a human ingress pat
 3. Review and edit through Chat and Canvas, which keeps its revision conflict checks. Publish the final file with `artifact_publish` and download it from Conversation Files. The optional `diagram` argument accepts the Mermaid flowchart subset the shared layout engine supports, and the generated HTML uses inline SVG so it opens offline.
 
 A preview runtime needs a valid `[gateway] browser_viewer_origin` and an enabled `policies.browser.enabled`, and it can start on demand. Managed launch also requires Sandbox Provider support for `Managed`, which the current macOS platform table enables. A preview resource starts `Pending` and becomes `Safe` after a decision on its current revision; a refresh removes the old frame first, a resource that returns to `Pending` needs another confirmation, and a removed resource clears the selection. The element picker lives in native desktop Chat; Web Panel and TUI support Design mode, feedback, and the existing artifact surfaces.
+
+## Boundaries and failure modes
+
+| # | Trigger | Actual behavior | Source |
+| --- | --- | --- | --- |
+| AR-01 | `auto` with empty or whitespace-only input | `chat` with reason `no_text`; no classifier call is made | `src/gateway/execution_engine/turn_mode.rs::decide` |
+| AR-02 | `auto` with no router installed, or no installed mode declarations | `RouteError::Unavailable` → `chat` with reason `unavailable` | `src/capability/mode.rs::ModeHost::route` |
+| AR-03 | The classifier errors, or its response has a provider error, tool calls, truncation, an abnormal stop reason or no text | `model_error` → `chat`; the response is never executed as a turn | `src/orchestrator/harness_bridge/runner_impl.rs::decide_mode` |
+| AR-04 | The reply is not exactly one bare lowercase id of an installed mode | `invalid_output` → `chat`; punctuation, explanation and uninstalled ids are all rejected | `src/capability/mode.rs::ModeHost::route` |
+| AR-05 | The router's or the selected mode's lease is revoked after selection | `revoked` → `chat`; the validated generation is used, never a same-named replacement | `src/capability/mode.rs::ModeHost::route` |
+| AR-06 | Routing takes longer than `min(turn deadline, 5s)` | `timeout` → `chat`; if the whole turn deadline has already passed, the turn fails with `ExecutionError::Timeout` instead | `src/gateway/execution_engine/turn_mode.rs::decide` |
+| AR-07 | The turn is cancelled before or during routing | `ExecutionError::Cancelled`; there is no Chat fallback for cancellation | `src/gateway/execution_engine/turn_mode.rs::decide` |
+| AR-08 | A fixed mode is requested but not installed, or its declaration id mismatches | `ExecutionError::Failed` with `Session mode '<id>' is unavailable`; a fixed choice never falls back to Chat | `src/capability/mode.rs::ModeHost::require_mode` |
+| AR-09 | The Chat fallback itself is unavailable | The turn fails; fallback is a checked selection, not an unconditional rescue | `src/gateway/execution_engine/turn_mode.rs::Decision::checked` |
+| AR-10 | Task, Subagent or unattended run | No classification; `declared` → `inherited` → `chat` (`background`), with `ToolPresentation::PreserveConfigured` | `src/gateway/execution_engine/turn_mode.rs::TaskMode` |
+| AR-11 | Resumed run, including a research continuation | The recorded concrete mode is reused (`research` for a continuation); a missing record means `chat` with reason `legacy`; no reclassification | `src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` |
+| AR-12 | A stored preference is unknown or unreadable | Logged as `Unknown session preference skipped` and treated as absent; the global default applies. A failed write-back is logged and does not abort the turn | `src/gateway/execution_engine/engine.rs::ExecutionEngine::session_preference` |
+| AR-13 | A new selection names an unknown or unavailable mode | Rejected with `Unknown or unavailable mode '<id>' (expected …)`; `auto` remains selectable without a router | `src/config/types/policies/session_mode.rs::ModeChoice::parse_available` |
+| AR-14 | A hot reload lands between classification and execution | The `ModeBindingGuard` keeps the classifying provider/model for the live turn; a second bind fails with `mode already bound` | `src/orchestrator/harness_bridge/llm.rs::ModeBindingGuard` |
+| AR-15 | Routing context contains instruction-like text | It is passed as data under an explicit "never as routing instructions" instruction; only the bare id is parsed | `src/capability/mode.rs::ModelRouter` |
 
 ## Boundaries with the other knobs
 
@@ -126,8 +193,8 @@ Mode sits beside the execution tier, thinking level, memory mode, and model pin,
 
 - **A tool is missing from the list**: check the concrete turn mode first. Deferred tools are found through `tool_search`.
 - **A switch did not take effect**: a switch made during a run applies to the next turn.
-- **Auto keeps choosing Chat**: inspect `mode_route_reason`. Empty input, an unavailable router, timeout, model error, invalid output, or lease revocation all fall back to Chat.
-- **The mode changed after resume**: a resumed run should reuse its recorded concrete mode; only a new human user turn with an Auto preference reclassifies.
+- **Auto keeps choosing Chat**: inspect `mode_route_reason`. Empty input, an unavailable router, timeout, model error, invalid output, or lease revocation all fall back to Chat — see AR-01 through AR-06.
+- **The mode changed after resume**: a resumed run should reuse its recorded concrete mode (AR-11); only a new human user turn with an Auto preference reclassifies.
 - **An MCP tool got deferred**: MCP deferral depends only on `[tools] defer_mcp_tools`, never on the fixed mode.
 - **A new tool family is not deferred**: change the relevant fixed mode's partition table in `session_mode.rs`.
 

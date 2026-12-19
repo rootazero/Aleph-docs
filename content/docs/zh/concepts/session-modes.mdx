@@ -1,136 +1,203 @@
 ---
 title: "会话模式"
-description: "Auto 与 chat、work、code、design、research 五个固定执行模式如何分区工具、逐轮路由、持久化选择，以及 Panel 与 TUI 的切换入口。"
+description: "Auto 与 chat、work、code、design、research 五个固定模式如何划分工具，每一轮按什么顺序路由，哪些失败回退到 Chat，以及 Task、Subagent 与恢复运行在哪里分道扬镳。"
 ---
 
-会话模式（session mode）决定下一轮向模型呈现哪些工具，并提供对应的工作说明。用户可以选择 `auto`，也可以固定到 `chat`、`work`、`code`、`design`、`research` 之一；因此选择器有六项，但只有五个固定执行模式。默认选择是 `auto`。
+会话模式决定下一次请求向模型呈现哪些工具，并给出匹配的工作指令。用户可以选择 `auto`，或固定为 `chat`、`work`、`code`、`design`、`research` 之一：选择器有六项，但固定执行模式只有五个。默认选择是 `auto`。
 
-模式改变工具呈现与提示语，不改变执行权限：审批由执行档位与审批门裁决，工具允许集由工具权限裁决，文件与网络边界由沙箱裁决。
+源码用一句话说明这层关系——`src/config/types/policies/session_mode.rs::SessionMode` 的文档注释是“One executable workflow. Auto is a choice, never an execution mode.”（一个可执行工作流。Auto 是一种选择，**不是执行模式**。）`SessionMode::ALL` 恰好装着五个固定模式，`ModeChoice` 则是 `Auto`（默认）或 `Fixed(SessionMode)` 二选一。Auto 永远到不了工具划分代码：一轮开始执行时，它已经被解析成某个具体的固定模式。
 
-五个执行模式及其工具分区集中定义在 `src/config/types/policies/session_mode.rs`；Auto 路由与可替换模式能力的生命周期位于 `src/capability/mode.rs`。
+模式改变的是工具呈现和提示词措辞，从不改变执行权限：审批由执行档位与审批门决定，可用工具集由工具权限决定，文件与网络边界由沙箱决定。
 
-## 自动路由与五个固定模式
+## Auto 路由与五个固定模式
 
-| 选择 | 定位 | 相对 `[tools] core` 的变化 | 初始延迟的工具 |
+| 选择 | 用途 | 相对 `[tools] core` 的变化 | 初始延迟的工具 |
 | --- | --- | --- | --- |
-| `auto` | 每个新用户轮选择主要结果最匹配的固定模式 | 取决于本轮解析出的模式 | 取决于本轮解析出的模式 |
-| `chat` | 对话与记忆 | 减去 `bash`、`code_exec`、`file_write`、`file_edit`、`file_ops` | 桌面、浏览器、团队、任务、节点、生成、调度与自动化等大族 |
-| `work` | 多步骤工作与交付 | 不增减 | 仅 browser 卫星工具 |
-| `code` | 软件开发 | 追加 `apply_patch`、`ctx_search`、`codemode`、`code_worker_start`、`code_worker_status`、`code_worker_apply` | 桌面、生成、会议 |
-| `design` | 视觉需求的确认、预览、迭代与交付 | 追加 `canvas`、`browser_companion`、`browser_screenshot`、`file_read`、`file_write`、`file_edit`、`apply_patch`、`artifact_publish` | 桌面、调度、自动化、会议 |
-| `research` | 调查问题、比较来源、检查冲突并引用证据 | 追加 `search`、`web_fetch`、`file_read`、`grep`、`find`、`ctx_search`、`research_contribute` | `apply_patch`、`code_check`、`code_worker`、`codemode` 与开发工具精确名 |
+| `auto` | 为每个新用户轮次选择最贴合主要目标的固定模式 | 取决于解析结果 | 取决于解析结果 |
+| `chat` | 对话与记忆 | 减去 `bash`、`code_exec`、`file_write`、`file_edit`、`file_ops` | 桌面、浏览器、团队、任务、节点、生成、调度与自动化家族 |
+| `work` | 多步骤工作与交付物 | 不变 | 仅浏览器卫星工具 |
+| `code` | 软件开发 | 增加 `apply_patch`、`ctx_search`、`codemode`、`code_worker_start`、`code_worker_status`、`code_worker_apply` | 桌面、生成、会议 |
+| `design` | 约定、预览、迭代并交付视觉需求 | 增加 `canvas`、`browser_companion`、`browser_screenshot`、`file_read`、`file_write`、`file_edit`、`apply_patch`、`artifact_publish` | 桌面、调度、自动化、会议 |
+| `research` | 调查问题、比较来源、核对冲突并引用证据 | 增加 `search`、`web_fetch`、`file_read`、`grep`、`find`、`ctx_search`、`research_contribute` | `apply_patch`、`code_check`、`code_worker`、`codemode` 家族及精确开发工具名 |
 
-Auto 是选择策略，不是第六个执行 profile。路由完成后，本轮使用一个具体的固定模式；`auto` 也允许通过 `/mode auto` 或模式选择器保存为会话偏好。
+划分表与枚举同处一文件：`src/config/types/policies/session_mode.rs::SessionMode::effective_core_tools` 与 `SessionMode::defers_tool`。Auto 路由与可替换的模式能力位于 `src/capability/mode.rs`。
 
-### 各固定模式的延迟清单
+### 各固定模式的延迟集合
 
-- **`chat`**：`desktop`、`browser`、`team`、`task`、`node`、`image_generate`、`video_generate`、`audio_generate`、`speech_generate`、`pdf_generate`、`cron_manage`、`hooks`、`automation`、`heartbeat`、`goal`、`loop`、`workflow`、`google_meet`、`hub`、`skill_install`、`skill_manage`、`a2a`、`acp`、`gateway_route`、`apply_patch`、`code_check`、`strategy`、`vault_store`、`session_collaborate`、`session_turn`、`canvas`，以及精确名 `media` 与 `media_send`。
-- **`code`**：`desktop`、`image_generate`、`video_generate`、`audio_generate`、`speech_generate`、`google_meet`，以及 `media` 与 `media_send`。
-- **`design`**：`desktop`、`cron_manage`、`automation`、`heartbeat`、`google_meet`，以及 `media` 与 `media_send`。
-- **`research`**：开发工具精确名 `bash`、`code_exec`、`file_write`、`file_edit`、`file_ops`，以及 `apply_patch`、`code_check`、`code_worker`、`codemode` 族。
+- **`chat`**：`desktop`、`browser`、`team`、`task`、`node`、`image_generate`、`video_generate`、`audio_generate`、`speech_generate`、`pdf_generate`、`cron_manage`、`hooks`、`automation`、`heartbeat`、`goal`、`loop`、`workflow`、`google_meet`、`hub`、`skill_install`、`skill_manage`、`a2a`、`acp`、`gateway_route`、`apply_patch`、`code_check`、`strategy`、`vault_store`、`session_collaborate`、`session_turn`、`canvas`，外加精确名称 `media` 与 `media_send`。
+- **`code`**：`desktop`、`image_generate`、`video_generate`、`audio_generate`、`speech_generate`、`google_meet`，外加 `media` 与 `media_send`。
+- **`design`**：`desktop`、`cron_manage`、`automation`、`heartbeat`、`google_meet`，外加 `media` 与 `media_send`。
+- **`research`**：精确开发工具 `bash`、`code_exec`、`file_write`、`file_edit`、`file_ops`，外加 `apply_patch`、`code_check`、`code_worker`、`codemode` 家族。
 
-### 分区规则
+### 划分规则
 
-- 族名按 `_` 词边界匹配：`desktop` 命中 `desktop` 与 `desktop_som`，不命中 `desktops`。
-- 精确名用于处理族内的个别成员。`media` 与 `media_send` 就是这样处理的，所以 `media_understand` 在 `chat` 与 `code` 里仍然保留。
-- `tool_search`、`get_tool_schema`、`ask_user`、`session_set_mode`、`self_config` 在任何固定模式都不延迟。
-- browser 核心 `browser_open`、`browser_snapshot`、`browser_exec` 常驻；其余 browser 卫星工具在五个固定模式下都延迟，`work` 也不例外。
-- MCP 限定名（`{server}__{tool}`）整体豁免内建分区表。MCP 工具的延迟只由 `[tools] defer_mcp_tools` 控制。
-- `[tools] core` 为空或为 `["*"]` 时模式不改核心集。空集是渐进披露关闭的哨兵，模式不能把它重新打开。
+- 家族名按 `_` 词边界匹配：`desktop` 匹配 `desktop` 与 `desktop_som`，不匹配 `desktops`。
+- 精确名称处理家族里的单个成员。`media` 与 `media_send` 就是这样，因此 `media_understand` 在 `chat` 与 `code` 中仍可用。
+- `tool_search`、`get_tool_schema`、`ask_user`、`session_set_mode`、`self_config` 在任何固定模式中都不延迟（`src/config/types/policies/session_mode.rs::NEVER_DEFER`）。
+- 浏览器核心 `browser_open`、`browser_snapshot`、`browser_exec` 常驻；其余浏览器卫星工具在全部五个固定模式中都延迟，包括 `work`。
+- MCP 限定名（`{server}__{tool}`）豁免内建划分表。是否延迟某个 MCP 工具只由 `[tools] defer_mcp_tools` 控制。
+- 当 `[tools] core` 为空或 `["*"]` 时，模式不动核心集合。空集合是关闭渐进披露的哨兵，模式无法把它重新打开。
 - `artifact_publish` 不被任何固定模式延迟。
-- **解析后的分区是静态的**：某个固定模式的规则只看工具注册名，不看消息内容；内容只参与 Auto 选择本轮使用哪个固定模式。
+- **解析出的划分是静态的**：固定模式的规则只看注册表名称，从不看消息内容。内容只参与 Auto 对“本轮用哪个固定模式”的选择。
 
-## 模式提示与能力租约
+## Auto 的判定顺序
 
-`SessionMode::prompt_line` 为每个固定模式返回一段执行说明，与执行档位提示一起渲染在 `OperatingEnvelopeLayer`（priority `1758`，`LayerStability::Dynamic`）。模式可以逐轮变化，因此放在动态层，避免使 provider 的稳定前缀缓存失效。
+`src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` 在询问任何路由器之前，先把每个请求归入三种选择之一：
 
-固定模式的主提示要求模型只在用户明确要求时调用 `session_set_mode`；子代理使用 `subagent_prompt_line` 的短版。Research 提示还要求区分证据与推断、标明冲突与缺口，并遵守私密查询、实验和报告发布边界。
+| 顺序 | 条件 | 选择 | 具体模式 |
+| --- | --- | --- | --- |
+| 1 | 请求 metadata 带研究续跑标记 | `Resume(Research)` | `research` |
+| 2 | 请求是一次恢复 | `Resume(stored)` | 持久化的 `session_mode`，缺失时为 `chat` |
+| 3 | 非人类轮次（没有 `mode_user_turn` 标记、无人值守，或会话键为 `Task`/`Subagent`） | `Task(TaskMode)` | `declared` → `inherited` → `chat`，原因 `background` |
+| 4 | 其他情况 | `User(choice)` | 请求值，其次会话存储值，其次 `[policies] mode`，最后 `auto` |
 
-Core 为每个固定模式注册私有 `aleph/modes` capability，并安装一个受保护的 `mode.route` capability。执行前会验证对应租约；路由时只把各模式的公开 `id` 与 `purpose` 交给分类模型，私有执行说明取自同一份能力快照。模式替换或撤销会使相应操作失败并回退，而不会借用另一个同名实现的说明。
+只有第 4 支且偏好为 `auto` 时才会调用分类器。随后 `src/gateway/execution_engine/turn_mode.rs::decide` 按以下顺序执行：
+
+1. **取消**——已取消的令牌在任何工作之前返回 `ExecutionError::Cancelled`。
+2. **固定选择**——`Decision::checked(host, mode, None)`；无模型调用，也无回退。
+3. **空输入**——`request.input.trim().is_empty()` 选择 `chat`，原因 `no_text`，不做模型调用。
+4. **路由**——组装上下文，在 `tokio::select!` 中等待 `src/capability/mode.rs::ModeHost::route`，同时监听取消与 `min(本轮 deadline, 当前 + 5 秒)` 的截止。
+5. **结果**——成功得到所选模式，原因 `model`；任何路由错误得到 `chat`，原因即错误码。若此时本轮总 deadline 已过，整轮以 `ExecutionError::Timeout` 失败，而不是回退。
+
+每次路由都记录 `run_id`、解析出的模式、原因与耗时毫秒数，`ResolvedMode::stamp` 把 `session_mode` 与 `mode_route_reason` 写进执行 metadata。
+
+### 分类器看到什么、返回什么
+
+`src/gateway/execution_engine/turn_mode.rs::route_context` 构造路由上下文：当前输入最多 3072 字符、最多 8 个附件的类别、最近一次可见用户/助手问答各截断 768 字符（排除 synthetic 用户消息、排除当前 run），以及上一个具体模式。历史用于理解追问，不取代本轮的主要目标。
+
+`src/capability/mode.rs::ModelRouter` 的提示词要求“只回复可用模式中一个小写裸 id，不带标点或解释”，并明确指示模型把上下文当作数据、绝不当作路由指令。分类器只能看到各模式公开的 `id` 与 `purpose`；私有执行指令在选择之后来自同一份能力快照。
+
+`src/orchestrator/harness_bridge/runner_impl.rs::decide_mode` 以 `ToolChoice::None`、`max_tokens = 128` 发起这次调用，经标签为 `mode-route/<agent>` 的 `MeteringProvider` 计量。响应若带 provider 错误、工具调用、被截断的工具调用，或停止原因不是 `EndTurn`/`StopSequence`，即按 `incomplete mode response` 拒绝；正文为空则是 `missing mode response`。
+
+### 回退原因
+
+`src/capability/mode.rs::RouteError` 定义了四个会成为 `mode_route_reason` 的错误码，截止期再加一个：
+
+| 原因 | 产生条件 |
+| --- | --- |
+| `no_text` | 去空白后输入为空；未调用分类器 |
+| `unavailable` | 没有 `mode.route` 租约、没有任何已安装模式声明，或回复通道无法完成 |
+| `model_error` | 模型调用失败，或响应不完整、被截断、带工具调用或为空 |
+| `invalid_output` | 回复不是已知的裸 id，或指向没有已安装租约的模式 |
+| `revoked` | 选择之后路由器或选中模式的租约校验失败 |
+| `timeout` | 路由超过 `min(本轮 deadline, 5 秒)` |
+
+这六种都选择 `chat`。但回退**不**保证能执行：它同样经过 `Decision::checked`，因此若 `chat` 本身未安装，整轮会以 `Session mode 'chat' is unavailable` 失败，而不是在无模式状态下运行。
+
+## 模式指令与能力租约
+
+`SessionMode::prompt_line` 返回各固定模式的执行指令，与执行档位行一起在 `OperatingEnvelopeLayer`（优先级 `1758`，`LayerStability::Dynamic`）中渲染。模式可以逐轮变化，所以这些指令放在动态层，而不是去使 provider 的稳定前缀缓存失效。
+
+每个固定模式的主指令都要求模型只在用户明确要求时才调用 `session_set_mode`。子代理使用较短的 `subagent_prompt_line`。研究模式的指令还要求区分证据与推断、标出冲突与缺口，并遵守隐私查询、实验与报告发布的边界。
+
+Core 为每个固定模式注册私有的 `aleph/modes` 能力，并安装受守卫的 `mode.route` 能力。`src/capability/mode.rs::ModeHost::instruction` 在执行前校验租约，并拒绝 `id` 与所请求模式不符的声明。替换或撤销某个模式会让受影响的操作失败并触发回退，而不是借用另一个同名实现的指令。
+
+`src/orchestrator/harness_bridge/llm.rs::ModeBindingGuard` 把分类与执行固定在同一个 provider/model 绑定上，只对当前轮次有效：分类之后的热重载不能悄悄把执行挪到另一个 provider。
+
+## Task、Subagent 与无人值守运行
+
+这些运行从不调用分类器，而且它们还有第二个容易忽略的区别：工具呈现是 `src/config/types/policies/session_mode.rs::ToolPresentation::PreserveConfigured`，不是 `Profile(mode)`。任务无论工作流如何都保留调用方配置的工具，所以一个 `code` 子代理的工具集不会被重新划分。
+
+`src/gateway/execution_engine/turn_mode.rs::TaskMode` 依次解析 `declared`、`inherited`，最后才是 `background` 默认的 `chat`，它的盖章会移除人类轮次标记。继承只在 Core 拥有的任务交接处设置——仅仅被调度不会产生继承。恢复运行若记录的原因属于任务原因、会话键是任务或子代理、或处于无人值守，也同样使用 `PreserveConfigured`。
 
 ## 逐轮解析与持久化
 
-- **用户选择的三级解析**：请求显式值 → 会话存储值 → 全局默认；默认是 `auto`。团队会话的请求值被强制为 Work。
-- **入口**：`agent.run` 的 `mode` 参数接受 `auto` 或固定模式 id，未知 id 直接报错。`chat.send` 的模式在 `agent` 对象里。
-- **存储**：`sessions.patch` 写 `metadata.session_mode`。Auto 解析后，本轮具体模式与 `mode_route_reason` 由 Core 盖到执行元数据。
-- **固定模式**：`fixed_mode` 由 Core 强制，会话 patch 与入口请求都拒绝覆盖。
-- **生效时机**：模式在构建本轮工具面前解析；运行中切换从下一轮生效。
-- **草稿会话**：尚无会话记录时不写存储，选择随首条消息一起提交。
+- **三级用户选择解析**：显式请求值、会话存储值、全局默认；默认为 `auto`。团队会话强制请求值为 Work。
+- **入口**：`agent.run` 的 `mode` 参数接受 `auto` 或固定模式 id，未知 id 是错误。`chat.send` 的模式位于 `agent` 对象内。
+- **校验**：新选择经过 `src/config/types/policies/session_mode.rs::ModeChoice::parse_available`，候选为 `auto` 加当前已安装模式，其余一律以 `Unknown or unavailable mode '<id>' (expected …)` 拒绝。即使没有安装路由器，`auto` 依然可选，因为它总能回退。
+- **存储**：`sessions.patch` 写入 `metadata.session_mode`。Auto 解析之后，Core 把本轮具体模式与 `mode_route_reason` 盖进执行 metadata。
+- **存储值不可读**：`src/gateway/execution_engine/engine.rs::ExecutionEngine::session_preference` 记录 `Unknown session preference skipped` 并按缺失处理；metadata 读取失败同样记录并按缺失处理。写回失败记录 `Failed to persist session preference`，不会中止本轮。
+- **固定模式会话**：`fixed_mode` 由 Core 强制；试图覆盖它的会话补丁与入口请求都会被拒绝。
+- **生效时机**：模式在构造本轮工具面之前解析；运行中做出的切换作用于下一轮。
+- **草稿会话**：还没有会话记录的对话不写存储，选择随第一条消息携带。
 
-### Auto 在哪些轮次运行
+## 在运行循环中的位置
 
-Auto 只对人类入口的**新用户轮**调用一次分类模型。路由上下文包括：当前输入最多 3072 字符、最多 8 个附件的类别、可见时最近一次用户/助手交换各最多 768 字符，以及上一轮具体模式。历史只作为选择依据，不改变本轮主要目标。
-
-- **恢复运行**直接恢复已记录的具体模式，不重新分类。
-- **Task/Subagent/无人值守运行**不重新 Auto 路由：显式声明模式优先，其次继承模式，后台缺省为 Chat。
-- **空输入**使用 Chat，原因为 `no_text`。
-- 分类使用本轮 agent 的 FlowSpec 与模型绑定，`ToolChoice::None`、`max_tokens=128`，只接受五个已安装模式之一的小写裸 id。
-- 路由时间上限为 5 秒，并受本轮 deadline 约束。`unavailable`、`revoked`、`invalid_output`、`model_error`、`timeout` 都回退 Chat，并记录原因。
-- 分类和执行使用同一个 provider/model 绑定；分类后发生热重载不会把执行静默切换到另一个 provider。分类拒绝 provider 错误、工具调用、截断与异常停止原因。
-
-## 在运行循环里的落点
-
-| 位置 | 作用 |
+| 位置 | 职责 |
 | --- | --- |
-| `src/capability/mode.rs` | 注册五个固定模式与 router，维护租约、公开 purpose 和私有 instruction |
-| `src/gateway/execution_engine/turn_mode.rs` | 解析用户选择、执行 Auto 或直接选择、处理恢复/后台规则并盖戳 |
-| `src/orchestrator/harness_bridge/llm.rs` | `ModeBindingGuard` 固定本轮分类与执行的 provider/model |
-| `src/gateway/execution_engine/run_loop/inner.rs` | 按具体模式计算核心集并合并延迟工具 |
-| `src/teams/run_mode.rs` | 团队运行固定 Work，并拒绝按模式延迟团队工具面 |
-| `src/thinker/layers/operating_envelope.rs` | 渲染具体模式的提示 |
-| `src/agents/subagent_tool/mod.rs` | 把父轮模式传给子代理提示 |
+| `src/capability/mode.rs` | 注册五个固定模式与路由器；持有租约、公开用途与私有指令 |
+| `src/gateway/execution_engine/turn_mode.rs` | 解析用户选择、执行 Auto 或直接选择、处理恢复/后台规则并盖章结果 |
+| `src/orchestrator/harness_bridge/llm.rs` | `ModeBindingGuard` 固定分类与执行共用的 provider/model |
+| `src/gateway/execution_engine/run_loop/inner.rs` | 计算具体模式的核心集合并合并延迟工具 |
+| `src/teams/run_mode.rs` | 把团队运行固定为 Work，并拒绝按模式延迟团队工具面 |
+| `src/thinker/layers/operating_envelope.rs` | 渲染具体模式的指令 |
+| `src/agents/subagent_tool/mod.rs` | 把父轮次的模式传给子代理提示词 |
 
-`codemode` 与三个 worker 工具只在 Code 模式可用，其余模式在注册阶段过滤；Code 模式还会使用 Code 专用工具服务。
+`codemode` 与三个 worker 工具只在 Code 模式可用；其他模式在注册时就把它们过滤掉，Code 模式还使用 Code 专用的工具服务。
 
 ## 客户端入口
 
 ### Panel
 
-- 模式选择器列出 `auto` 与五个固定模式，目录来自 `config.get_tool_permissions` 返回的 `modes`；缺字段视为错误，不是空列表。
-- `/mode` 显示帮助，`/mode <id>` 切换，`/mode default` 清除会话覆盖、回到继承值。
-- 首轮草稿把选择随首条消息提交；已有会话走 `sessions.patch`。
-- 固定模式的会话提示「此会话固定为 X 模式。」并拒绝切换。
-- 命令目录里的直接别名（`/chat`、`/work`、`/code`、`/design`、`/research`）切换到对应固定模式；Auto 通过 `/mode auto` 或选择器设置。带参数时报用法，轮次进行中提示「当前轮次结束后可切换模式。」，需要附件时单独提交。
+- 模式选择器从 `config.get_tool_permissions` 的 `modes` 字段列出 `auto` 与五个固定模式。字段缺失是错误，不是空列表。
+- `/mode` 显示帮助，`/mode <id>` 切换，`/mode default` 清除会话覆盖并回到继承值。
+- 首轮草稿把选择随第一条消息携带；已有会话走 `sessions.patch`。
+- 固定模式会话会报告自己已固定，并拒绝切换。
+- 命令目录别名（`/chat`、`/work`、`/code`、`/design`、`/research`）直接选择对应固定模式。Auto 通过 `/mode auto` 或选择器选择。带参数会报告用法，运行进行中会提示本轮结束后才能改模式，待提交附件单独提交。
 
 ### TUI
 
-- `/mode` 无参数显示当前选择与用法，`/mode default` 回到全局默认（显示为 `default (<id>)`）。
-- `/chat`、`/work`、`/code`、`/design`、`/research` 直接切换固定模式，不接受参数；Auto 使用 `/mode auto`。
-- 草稿会话只设置首轮选择；已有会话写 `metadata.session_mode` 并回读确认。
-- 固定模式的会话拒绝切换。
+- 不带参数的 `/mode` 显示当前选择与用法；`/mode default` 回到全局默认，显示为 `default (<id>)`。
+- `/chat`、`/work`、`/code`、`/design`、`/research` 直接切到固定模式，不接受参数。Auto 用 `/mode auto`。
+- 草稿会话只设置首轮选择；已有会话写入 `metadata.session_mode` 并读回确认。
+- 固定模式会话拒绝切换。
 
 ### 命令目录与全局默认
 
-`commands.list` 由 Core 生成：剔除名为 `mode` 或与任一固定模式 id 同名的节点，再为每个固定模式加一条设置动作，并加一条 `mode` 配置动作（参数提示 `[{choices}|default]`）。客户端自己处理这些动作，不走 `tools.invoke`。
+`commands.list` 由 Core 构造：丢弃名为 `mode` 或以固定模式 id 命名的节点，为每个固定模式加一个设置动作，再加一个参数提示为 `[{choices}|default]` 的 `mode` 配置动作。客户端自己处理这些动作，而不是走 `tools.invoke`。
 
-`[policies] mode` 是全局默认选择，`config.update_tool_permissions` 可以修改；默认值为 `auto`。
+`[policies] mode` 是全局默认选择，`config.update_tool_permissions` 可以修改它，默认值为 `auto`。
 
-## Code 模式的编排工具
+## Code 模式中的编排工具
 
-- **`codemode`**：在 QuickJS 里用 `await describe()`、`describe(id)`、`call(id, input)`、`emit(value)` 组合已授权的工具调用，`Promise.all` 可以并发。每次调用是独立 VM：脚本、单个宿主回复与总输出各限 64 KiB，最多 32 条宿主请求、4 个在途子调用，全局 2 个 VM 槽，每 VM 堆 32 MiB、栈 512 KiB，时限取上游期限与 30 秒中较早者。
-- **Worker**：`code_worker_start` 最多 4 个 worker，可指定原生模型或已配置的 ACP harness，共享同一个 Git 基线、各自独立 worktree。`code_worker_status` 用同一个 `operation_id` 查询。`code_worker_apply` 接受产物 ID、绝对目标路径与应用操作 ID，目标必须属于当前会话受信任的仓库、工作区干净、HEAD 匹配候选基线，成功后进入 Git 暂存区，回执无法核实时返回 `uncertain`。
+- **`codemode`**：在 QuickJS 内用 `await describe()`、`describe(id)`、`call(id, input)`、`emit(value)` 组合已授权的工具调用；`Promise.all` 并发执行。每次调用是独立 VM：脚本、单次宿主回复与总输出各限 64 KiB，最多 32 次宿主请求、4 个在飞子调用，全局 2 个 VM 槽位，每 VM 32 MiB 堆与 512 KiB 栈，截止期取上游截止与 30 秒的较早者。
+- **Workers**：`code_worker_start` 最多启动 4 个 worker，运行在原生模型或配置的 ACP harness 上，共享同一 Git 基线、各有独立 worktree。`code_worker_status` 用同一 `operation_id` 查询。`code_worker_apply` 接受工件 id、绝对目标路径与应用操作 id；目标必须属于会话信任的仓库，worktree 必须干净，HEAD 必须等于候选基线。成功会把结果纳入 Git 暂存，无法验证的回执返回 `uncertain`。
 
-## Design 模式的工作流
+## Research 研究控制 RPC
 
-1. 确认设计需求、限制与验收标准。
-2. `browser_companion` 启动受管预览，在原生桌面 Chat 的右工作区打开「原型预览」。确认画面可以显示后打开并点选元素，定位与边界写入消息，JPEG 作为图片附件发送。草稿里的截图可以预览或移除，截图不可用时保留元素描述。
-3. 用 Chat 与 Canvas 评审修改，画布沿用版本冲突检查。最终文件通过 `artifact_publish` 发布，在会话文件里下载。可选的 `diagram` 参数接受共享布局器支持的 Mermaid 流程图子集，生成的 HTML 内联 SVG，可离线打开。
+研究任务在 `src/research/control.rs` 有一小组经认证的控制接口。`research.list` 列出调用方在会话中拥有的研究，`research.get` 返回一份属于调用方的研究快照。`research.update` 以 `expected_revision` 比较并交换和幂等 `command_id` 应用研究动作，每次修改都重新核对原研究所有者。`ExportReport` 是新鲜读取，绝不重放先前授权的下载。实际变化为暂停或停止时会中断对应 run；实际恢复的响应带 `resume_message`。
 
-预览运行时需要有效的 `[gateway] browser_viewer_origin` 与已启用的 `policies.browser.enabled`，可按需启动；受管启动还要求 Sandbox Provider 支持 `Managed`，当前 macOS 平台表支持。预览资源先处于 `Pending`，用户按当前资源版本确认后变为 `Safe`；刷新先撤下旧画面，资源退回 `Pending` 需要重新确认，资源移除会清除选择。点选控件只在原生桌面 Chat，Web Panel 与 TUI 支持 Design 模式、反馈与产物入口。
+## Design 模式工作流
+
+1. 约定设计简报、约束与验收标准。
+2. `browser_companion` 启动受管预览，Prototype 预览在原生桌面 Chat 的右侧工作区打开。确认该帧可以安全显示后，打开它并选择元素。定位符与边界进入消息，JPEG 作为图片附件发送。草稿中的裁剪图可以查看或移除，裁剪不可用时仍保留元素详情。
+3. 通过 Chat 与 Canvas 评审和编辑，Canvas 保留其修订冲突检查。用 `artifact_publish` 发布最终文件并从 Conversation Files 下载。可选的 `diagram` 参数接受共享布局引擎支持的 Mermaid 流程图子集，生成的 HTML 使用内联 SVG，可离线打开。
+
+预览运行时需要有效的 `[gateway] browser_viewer_origin` 与启用的 `policies.browser.enabled`，可按需启动。受管启动还要求 Sandbox Provider 支持 `Managed`，当前 macOS 平台表已启用。预览资源起始为 `Pending`，对当前修订做出决定后变为 `Safe`；刷新会先移除旧帧，回到 `Pending` 的资源需要再次确认，被移除的资源会清除选择。元素选择器位于原生桌面 Chat；Web Panel 与 TUI 支持 Design 模式、反馈与既有工件界面。
+
+## 边界与失败模式
+
+| # | 触发 | 实际行为 | 源码 |
+| --- | --- | --- | --- |
+| AR-01 | `auto` 且输入为空或只有空白 | `chat`，原因 `no_text`；不调用分类器 | `src/gateway/execution_engine/turn_mode.rs::decide` |
+| AR-02 | `auto` 但未安装路由器，或没有任何已安装模式声明 | `RouteError::Unavailable` → `chat`，原因 `unavailable` | `src/capability/mode.rs::ModeHost::route` |
+| AR-03 | 分类器出错，或响应带 provider 错误、工具调用、截断、异常停止原因或无正文 | `model_error` → `chat`；该响应不会作为一轮被执行 | `src/orchestrator/harness_bridge/runner_impl.rs::decide_mode` |
+| AR-04 | 回复不是某个已安装模式的小写裸 id | `invalid_output` → `chat`；标点、解释与未安装 id 一律拒绝 | `src/capability/mode.rs::ModeHost::route` |
+| AR-05 | 选择之后路由器或选中模式的租约被撤销 | `revoked` → `chat`；使用已校验的那一代，绝不使用同名替换实现 | `src/capability/mode.rs::ModeHost::route` |
+| AR-06 | 路由超过 `min(本轮 deadline, 5 秒)` | `timeout` → `chat`；若本轮总 deadline 已过，整轮以 `ExecutionError::Timeout` 失败 | `src/gateway/execution_engine/turn_mode.rs::decide` |
+| AR-07 | 路由之前或期间本轮被取消 | `ExecutionError::Cancelled`；取消没有 Chat 回退 | `src/gateway/execution_engine/turn_mode.rs::decide` |
+| AR-08 | 请求的固定模式未安装，或其声明 id 不匹配 | `ExecutionError::Failed`，报 `Session mode '<id>' is unavailable`；固定选择绝不回退 Chat | `src/capability/mode.rs::ModeHost::require_mode` |
+| AR-09 | Chat 回退本身不可用 | 整轮失败；回退是一次受检选择，不是无条件救援 | `src/gateway/execution_engine/turn_mode.rs::Decision::checked` |
+| AR-10 | Task、Subagent 或无人值守运行 | 不分类；`declared` → `inherited` → `chat`（`background`），工具呈现为 `ToolPresentation::PreserveConfigured` | `src/gateway/execution_engine/turn_mode.rs::TaskMode` |
+| AR-11 | 恢复运行，含研究续跑 | 复用记录的具体模式（续跑为 `research`）；记录缺失则为 `chat`，原因 `legacy`；不重新分类 | `src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` |
+| AR-12 | 存储的偏好未知或不可读 | 记录 `Unknown session preference skipped` 并按缺失处理，使用全局默认。写回失败只记录，不中止本轮 | `src/gateway/execution_engine/engine.rs::ExecutionEngine::session_preference` |
+| AR-13 | 新选择指向未知或不可用模式 | 以 `Unknown or unavailable mode '<id>' (expected …)` 拒绝；没有路由器时 `auto` 仍可选 | `src/config/types/policies/session_mode.rs::ModeChoice::parse_available` |
+| AR-14 | 热重载落在分类与执行之间 | `ModeBindingGuard` 为当前轮次保住分类所用的 provider/model；第二次绑定报 `mode already bound` | `src/orchestrator/harness_bridge/llm.rs::ModeBindingGuard` |
+| AR-15 | 路由上下文里有像指令的文本 | 它作为数据传入，并附带“绝不作为路由指令”的明确指示；只解析裸 id | `src/capability/mode.rs::ModelRouter` |
 
 ## 与其他旋钮的边界
 
-模式与执行档位、思考档位、记忆模式、模型固定并列，但 Auto 的具体执行模式可以逐轮变化。模式不是安全边界：它不收紧工具权限，也不放宽审批；Auto 同样不能绕过这些边界。
+模式与执行档位、思考档位、记忆模式、模型固定并列，但 Auto 可以逐轮改变具体执行模式。模式不是安全边界：它既不收窄工具权限也不放宽审批，Auto 同样无法绕过这些边界。
 
-## 排查
+## 故障排查
 
-- **工具不在列表里**：先看本轮具体模式。被延迟的工具用 `tool_search` 查找。
-- **切了没生效**：运行中切换从下一轮生效。
-- **Auto 总是 Chat**：检查 `mode_route_reason`；无文本、router 不可用、超时、模型错误、输出非法或租约撤销都会回退 Chat。
-- **恢复后模式变化**：恢复运行应沿用已记录的具体模式；只有新的、带 Auto 偏好的人类用户轮才重新分类。
-- **MCP 工具被收起**：MCP 延迟只看 `[tools] defer_mcp_tools`，与固定模式无关。
-- **新增工具族没被收起**：修改 `session_mode.rs` 中相应固定模式的分区表。
+- **某个工具不在列表里**：先查本轮具体模式。被延迟的工具通过 `tool_search` 发现。
+- **切换没生效**：运行中做出的切换作用于下一轮。
+- **Auto 总是选 Chat**：查看 `mode_route_reason`。空输入、路由器不可用、超时、模型错误、输出非法、租约撤销都会回退 Chat——见 AR-01 至 AR-06。
+- **恢复之后模式变了**：恢复运行应复用记录的具体模式（AR-11）；只有带 Auto 偏好的新人类轮次才重新分类。
+- **某个 MCP 工具被延迟了**：MCP 延迟只取决于 `[tools] defer_mcp_tools`，与固定模式无关。
+- **新工具家族没被延迟**：修改 `session_mode.rs` 中对应固定模式的划分表。
 
 ## 尚未实现的方向
 
-按工作区粘住模式、work 与 code 一键旁支 chat、transcript 密度档、work 右栏产物台账、自定义用户模式仍是候选方向；不要把它们当作当前能力。
+按工作区粘滞模式、从 work/code 一步岔到 chat 的侧支、转录密度档位、work 右栏工件账本、自定义用户模式，目前都仍是候选而非现有能力。

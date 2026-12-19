@@ -205,10 +205,37 @@ Panel 用 `nsh` 构建，不再用 Rust/WASM 工具链。配方在根目录的 `
 桌面 shell 用 `include_str!` 把 Panel bundle 编进自己的二进制（`desktop/nsh-shell/src/panel_surface.rs`）。在 `just panel-tsx-bundle` 跑完并重编 shell 之前，TSX 的改动看不见。
 </Callout>
 
-## 已知限制
+## 上下文进度与上下文量杯
 
-- 本地 Desktop IPC 通过 `aleph_client::local_ipc::AVAILABLE`（`shared/client/src/local_ipc.rs`）在 Unix 与 Windows 启用；Gateway 仍需显式 `--desktop-ipc`。Windows 使用命名管道和同账户认证，Remote WebSocket 仍是跨机连接方式。
-- 聊天通过历史读取与实时订阅恢复转录。Protocol v1 的 `system.hello` 提供实时事件和聊天转录能力供 Panel 恢复界面。
+聊天头部有一个小量杯，折叠进行中时旁边还有一个相位标签。它由三路不同的输入驱动，分别归约：
+
+| 输入 | 生产方 | 归约器 | 可见结果 |
+|---|---|---|---|
+| `agent.context.gauge`（`stream.context_gauge`：`context_tokens`、`context_window`） | Gateway 在每次模型调用之后 | `interfaces/panel/modules/chat/vialLevel.ts::vialLevel` | 液位与百分比；窗口来自实测，不是 Panel 内置的容量 |
+| `stream.agent_trace` 且 `event.kind === "context_progress"` | `src/context/compact/progress.rs::Progress`，作用域限定在被接纳的 run | `interfaces/panel/modules/chat/contextProgress.ts::acceptContextProgress` | 量杯旁的相位标签：排队中、压缩中、已压缩、已跳过、压缩失败、已取消或已继续 |
+| 带 `context_progress: true` 的 `chat.history` | `src/context/compact/progress.rs::recover`，在历史接纳之后 | `interfaces/panel/modules/chat/contextProgress.ts::restoreContextProgress` | 恢复出一条已压缩回执；读取为 null 时撤销该回执 |
+
+`shared/protocol/src/events.rs::ContextProgress` 携带 `session_key`、`run_id`、`request_id`、`version`、`phase`、`before_tokens`、`after_tokens`、`estimated`、`saved_tokens`、`reason`、`continued` 与 `omitted`。token 数只描述被替换的那一段；恢复出的回执没有活动 run 和实测区间，因此以 `run_id: None` 且不带前后 token 数的形式到达。`omitted` 是活动窗口的闭区间日志段——绝不是消息正文或折叠区间——空更新会清除“有省略”提示。
+
+归约器对事件流刻意保持怀疑：会话、run 或序号不匹配的帧直接丢弃；只有 `committed` 帧可以带 `version`，其它相位必须不带；被历史读取撤销的回执只按 request id 记住，不保留其 token 数。中断时活动帧被清除，而不是被改成成功。
+
+## 边界与失败模式
+
+| # | 触发 | Panel 的行为 |
+|---|---|---|
+| PP-01 | 进度帧指向别的会话或 run，或 `seq` 不更新 | 被 `interfaces/panel/modules/chat/contextProgress.ts::acceptContextProgress` 丢弃，保留原状态 |
+| PP-02 | 非 committed 帧带 `version`，或 committed 帧不带 | 被 `interfaces/panel/modules/chat/contextProgress.ts::readProgress` 丢弃；恢复读取只接受 committed 帧 |
+| PP-03 | 两条回执以不同 request id 声称同一 `version` | `reduceContextProgress` 保留先到的帧，交错的请求无法撕裂同一条回执 |
+| PP-04 | run 已结束，却又迟来 queued/running 帧 | 忽略；`endContextProgress` 已封存该 run |
+| PP-05 | run 被中断，或会话正在恢复 | `interruptContextProgress` 把活动帧清为 null，不伪造已压缩回执 |
+| PP-06 | 历史读取对一条已展示的回执返回空 | request id 记入 `revokedRequests`，被撤销的用量与续跑标记一并丢弃 |
+| PP-07 | 帧重复或乱序 | 小于等于已见 `seq` 的一律忽略；没有可供重排的 replay 缓冲 |
+| PP-08 | 窗口更新携带空 `omitted` 列表 | 清除此前的省略提示，不凭空生成折叠回执 |
+| PP-09 | 量表没有可用窗口（`window <= 0` 或非有限数） | `vialState` 报 `unknown`：虚线轮廓、无液体，绝不显示 `NaN%` |
+| PP-10 | 用量超过窗口 | 液位不封顶在 1；量杯画出 `overflow` 并显示 `>100%` |
+| PP-11 | Gateway 的保留事件缓冲溢出 | `InMemoryEventStream::snapshot` 把丢失计入 `EventSnapshot.dropped`；Panel 不消费该快照，因此缺口表现为重连与历史重读，而不是伪造的回执 |
+| PP-12 | 客户端想要一份错过内容的快照 | 没有快照订阅：恢复靠 `chat.history` 加实时订阅，Protocol v1 的 `system.hello` 契约提供的实时事件与聊天转录特性正是为此。见[重放与快照](../gateway/methods/events#重放与快照) |
+| PP-13 | 本地 Desktop IPC | 由 `shared/client/src/local_ipc.rs` 的 `aleph_client::local_ipc::AVAILABLE` 在 Unix 与 Windows 启用；Gateway 仍需显式 `--desktop-ipc`。Windows 用命名管道与同账户认证，跨机仍走 Remote WebSocket |
 
 ## 历史：Leptos Panel
 

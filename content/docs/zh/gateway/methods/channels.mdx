@@ -214,3 +214,12 @@ Gateway 启动时，`initialize_channels` 将冷声明留在 `Config`，跳过 v
 - [方法参考](/zh/gateway/methods) -- 所有已注册的命名空间
 - [网关路由](/zh/concepts/gateway) -- 入站路由与访问策略
 - [投递队列](/zh/concepts/gateway) -- 持久出站队列
+
+## 边界与失败模式
+
+Channel RPC 修改的是声明配置与 channel 状态，并不创建平行的 ownership 或 lease 路径：channel 依赖的后端同样遵守[槽位与替换](../../capabilities/slots-and-replacement)里的 registry revision 与 lease generation 纪律。
+
+- **CP-04 —— resolve 签发 lease，使用时再校验。** channel 调用的能力通过 `BackendLease` 使用，其 owner 与 generation 在使用时再次检查。
+- **CP-05 —— 替换使失效，从不延期。** owner bump、revoke 或 provider 重启之后，旧 lease 以 `StaleOwner` / `StaleProvider` 失败；任何 channel 状态都不会让它们继续存活。
+- **CP-08 —— 过期句柄删不掉更新的条目。** 精确注册句柄与 provider generation 阻止旧后端注册移除更新的 revision。
+- **CP-11 —— 已配置不等于在运行。** 写入 channel 配置或完成配对改变的是声明状态；运行中的后端仍遵守 registry revision 与 lease generation，因此 RPC 成功并不证明后端已就绪。

@@ -244,6 +244,24 @@ transport leftovers"）连同 `src/mcp/manager/types.rs` 里的一批死配置�
 - `src/event/filter.rs` — `EventFilter` 结构体
 - `src/event/types.rs` — `AlephEvent` + `EventType` + 各事件载荷
 
+## 事件快照
+
+`src/capability/events.rs::EventSnapshot` 是事件流的一份诊断性内存切片：`{ records: Vec<Event>, dropped: u64 }`。`InMemoryEventStream::snapshot` 在持有与 `publish` 相同的锁时切片，因此记录与丢失计数属于同一个一致时间点。保留缓冲是上限为 `DEFAULT_EVENT_CAPACITY`（1024）的 `VecDeque`；写满时弹出最旧记录并递增 `dropped`。
+
+它不是订阅游标，不是重放日志，也不是 Panel 恢复聊天的方式。订阅者使用基于 resubscribe 的 watch 接收端，拿不到历史记录，慢消费者也不会从这个缓冲里领到积压。它与 `src/context/compact/event_snap.rs` 也无关——后者调整压缩切口，避免保留日志以失去对应 `tool_use` 的工具结果开头。
+
+## 边界与失败模式
+
+| # | 触发 | 结果 |
+|---|---|---|
+| PP-11 | 保留记录超过 `DEFAULT_EVENT_CAPACITY` | `src/capability/events.rs::InMemoryEventStream` 弹出最旧记录并递增 `dropped`；`snapshot` 两者都报出，丢失可见而非静默 |
+| PP-12 | 客户端想从快照追赶 | 不存在快照订阅；恢复靠历史读取加实时订阅。见[重放与快照](../gateway/methods/events#重放与快照) |
+| PP-15 | 工具结果已离开当前 prompt 窗口 | `src/context/compact/event_snap.rs::snap_past_tool_results` 把切口前移，越过连续的 `ToolResult` / `ToolError` 记录，使保留区不会从对应 `tool_use` 已被淘汰的结果开始；函数返回调整后的切口 |
+| PP-16 | 发生会话切分 | `session_split` 刻意不调用 `snap_out_of_open_run`；新会话把固定摘要作为活动证据重新读取 |
+| PP-17 | 事件发射器发布失败 | `src/gateway/event_emitter/mod.rs::EventEmitter::emit` 返回 `EventEmitError`；便捷发射方法记录失败，权限与 run 不变 |
+| PP-18 | 事件不在订阅者的 `TrustedEventScope` 内 | `src/capability/events.rs::ScopedEventSubscription::recv` 在投递前过滤掉 |
+| PP-20 | 流被关闭 | `publish` 返回 `EventError::Closed` 并唤醒接收方，使其可以结束 |
+
 ## 另请参阅
 
 - [网关](/zh/architecture/gateway) — 事件如何转发到 WebSocket 客户端

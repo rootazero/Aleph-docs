@@ -328,6 +328,41 @@ RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build
 
 ---
 
+## 增量编译与构建产物
+
+决定缓存什么的是工作区 manifest，而不是仓库级 Cargo 配置。`Cargo.toml::[profile.dev]` 设置了四项：
+
+```toml
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+strip = true
+```
+
+`incremental = true` 只作用于 **dev profile**：它在重复本地构建之间复用依赖节点工作，并把状态写入 `target/debug/incremental`。release profile 没有开启增量编译，并设置 `strip = true`。这些都不是关于实际耗时的实测承诺；manifest 注释说明的是机制（重复构建时复用）与代价（额外磁盘），不是提速数字。
+
+`debug = "line-tables-only"` 是 `Cargo.toml` 里记录的产物体积决策：在记录的事故中，全量调试信息让 `libalephcore-*.rlib` 达到 2.8G，而每个集成测试二进制都静态链接一份。行号表保留符号表与 file:line 映射，因此 panic 与 `std::backtrace::Backtrace` 仍能解析函数名和行号；失去的只是调试器里的局部变量检查。依赖使用 `debug = 0`。
+
+仓库根**没有** `.cargo/config.toml`，仓库内也没有任何 sccache、`RUSTC_WRAPPER` 或远程缓存配置。你自己机器上的编译缓存是机器级选择，不是新 checkout 会继承的东西。`desktop/nsh-shell/.cargo/config.toml::[patch.crates-io]` 存在的原因不同：它把 `nsh-platform-linux` / `nsh-platform-windows` patch 镜像到 NSH 0.10.0 生成的独立 `.nsh/rust` 工作区，不配置任何缓存。
+
+## 边界与失败模式
+
+- **BD-01 —— 增量编译仅属 dev。** `Cargo.toml::[profile.dev]` 设置 `incremental = true`；release profile 未开启，并使用 `strip = true`。
+- **BD-02 —— 首次或清理后的构建仍是全量构建。** 没有既有 `target/` 状态就没有可复用的东西。本页描述复用机制，不对构建耗时缩短的幅度作任何承诺。
+- **BD-03 —— 缓存失效意味着重编译，不是过期可用。** 更换工具链、特性标志、profile 设置或依赖都会重建受影响单元；缓存产物绝不是压倒当前源码的正确性来源。
+- **BD-04 —— 增量状态消耗磁盘。** `target/debug/incremental` 随重复构建增长；删除 `target/` 会同时删掉产物与复用状态，下一次构建重新变为全量。
+- **BD-05 —— 行号表不是全量调试信息。** `debug = "line-tables-only"` 保留 backtrace 函数名与行号，但丢掉调试器局部变量检查；`Cargo.toml::[profile.dev.package."*"]` 为依赖设置 `debug = 0`。
+- **BD-06 —— release 二进制被 strip。** `Cargo.toml::[profile.release]` 设置 `strip = true`；不要指望 release 二进制带有 dev 二进制的符号。
+- **BD-07 —— 测试二进制放大产物体积。** 每个集成测试二进制都静态链接核心库，因此调试信息策略比单个二进制大小更关键。带 `required-features` 的测试目标在没有 feature 时被跳过，而不是编译失败。
+- **BD-08 —— NSH 配置是 patch 镜像，不是缓存配置。** `desktop/nsh-shell/.cargo/config.toml` 只为生成的 `.nsh/rust` 工作区携带 `[patch.crates-io]` 条目；这些 patch 要与根 manifest 保持同步，不要指望它提供增量或缓存设置。
+- **BD-09 —— framing 有推荐上限，端点各自强制自己的上限。** `crates/aleph-framing/src/lib.rs::DEFAULT_MAX_PAYLOAD_BYTES` 为 8,388,608 字节，不含 4 字节 header；每个端点应用自己的限制，因此该常量不承诺每个对端都接受 8 MiB。
+- **BD-10 —— framing 对畸形流 fail-closed。** `decode_header` 在读取或分配 body 前校验声明长度；`split_frame` 在需要更多字节时返回 `Ok(None)`，返回 `Err`（`Empty`、`Oversize`、`InvalidUtf8`）则结束该流的 framing。
+
 ## 历史：26.7.x 补充
 
 ### Rust toolchain 1.95+

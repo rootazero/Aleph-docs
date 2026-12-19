@@ -1,0 +1,159 @@
+---
+title: Appearance preferences and theme scope
+description: Where Desktop and TUI appearance preferences live, which surface each one belongs to, and what a remote connection, an older client, or a broken theme file can and cannot change.
+---
+
+Appearance in Aleph is not one preference bag. There are two **surfaces** — the Panel desktop and the terminal TUI — and each has its own file, its own set of axes, and its own rules about who may change it. This page is the reference for where a setting lives, how it travels between the Panel and the TUI, and what happens at the edges.
+
+Source of truth: `shared/ui_logic/src/prefs/`, `interfaces/panel/shell/prefs.ts`, `interfaces/panel/shell/appearance.ts`, `desktop/nsh-shell/src/panel_host/appearance.rs`, `interfaces/tui/src/tui/theme.rs`, `interfaces/tui/src/tui/appearance_scope.rs`.
+
+## Two surfaces, two files
+
+The native store keeps **one JSON file per surface** under `$ALEPH_HOME/appearance/`:
+
+| Surface | File | Who edits it |
+|---|---|---|
+| `Surface::Desktop` | `appearance/desktop.json` | Panel (any connection), TUI with a verified local Gateway |
+| `Surface::Tui` | `appearance/tui.json` | TUI, or Panel **only** over a local Desktop IPC connection |
+
+The file names come from `shared/ui_logic/src/prefs/store.rs::filename`. The snapshot shape is `shared/ui_logic/src/prefs/store.rs::Snapshot`:
+
+```
+version, revision, theme_revision,
+family, size, theme, scheme, light, dark,
+translucency, roundness, density
+```
+
+`Snapshot` is `deny_unknown_fields`, and `version` is the only field this build is allowed to write back when the stored version is newer — an unrecognized newer version is rejected rather than silently downgraded. `revision` increments only when the snapshot actually changes; `theme_revision` tracks theme-affecting changes (`theme`, `scheme`, `dark`, `light`) so a TUI that only cares about colors can skip redundant work.
+
+Reads and writes are guarded by a lock file, not by the last writer winning. `shared/ui_logic/src/prefs/store.rs::AppearanceStore::update` takes `appearance/<surface>.lock`, writes through a `NamedTempFile`, `sync_all`s it, and persists it, so a crash mid-save cannot leave a truncated preferences file.
+
+## Desktop axes
+
+`shared/ui_logic/src/prefs/appearance.rs::Appearance` is the desktop-facing shape. The axes and their defaults:
+
+| Axis | Values | Default |
+|---|---|---|
+| `Scheme` | `system`, `light`, `dark` | `system` (follows the OS) |
+| `LightAltitude` | `sunrise`, `cloudLine`, `cruising` | `cloudLine` |
+| `DarkAltitude` | `stratosphere`, `karmanLine`, `lowOrbit`, `pleiades`, `orionNebula`, `andromeda`, `edgeOfLight` | `andromeda` |
+| `Translucency` | `solid`, `frosted`, `clear` | `frosted` |
+| `FontScale` | 0.9, 1.0, 1.1, 1.25, 1.4 | 1.0 |
+| `Roundness` | 0, 0.5, 1, 1.5, 2 × `BASE_RADIUS_REM` (0.625 rem) | 1 |
+| `Density` | `compact`, `cozy`, `spacious` | `compact` |
+| Font family | ≤128 chars, letters/digits and ` ._+-()` only | unset |
+| Font points | integer 6–72 | unset |
+
+The ten "altitudes" are the gradient palettes: three light, seven dark. Each one is a four-stop gradient constant table plus surface colors derived from it offline, so changing altitude changes the whole surface palette at once rather than one accent.
+
+`Translucency` is a preference, but the renderer's blur capability is not. `shared/ui_logic/src/prefs/appearance.rs::Translucency::pane_alpha` decides the actual panel alpha from both:
+
+| Preference | Backdrop | Alpha |
+|---|---|---|
+| `solid` | any | `0xFF` |
+| `frosted` or `clear` | `Unblurred` | `0xE6` |
+| `frosted` | `Blurred` | `0xC7` |
+| `clear` | `Blurred` | `0x9E` |
+
+`shared/ui_logic/src/prefs/appearance.rs::theme_tokens` turns an `Appearance` into the NSH `setTheme` payload: `cssVars.theme` (radius, optional `font-sans`) plus `cssVars.light` and `cssVars.dark` in one call. Switching between light and dark afterwards is a `setColorScheme`, not a second `setTheme`.
+
+## What the Panel stores in the browser
+
+The Panel keeps its own preference object in browser storage under the key `aleph.panel.prefs.v1` (`interfaces/panel/shell/prefs.ts::PREFS_KEY`). Two properties of that key matter:
+
+- It is **per device, not per Gateway**. Switching the active connection does not give you a different appearance.
+- Writes are serialized through a `pendingWrite` chain in `interfaces/panel/shell/prefs.ts::persistPrefs`. If storage refuses the write (quota, disabled storage) the function returns `false`: your edit still shows, but it is gone after the next Panel restart.
+
+When a native host is available, every axis **except `pixelCompanion`** is redirected to the `aleph.appearance` host call instead of browser storage. `pixelCompanion` always stays browser-local (`interfaces/panel/shell/appearance.ts::localPrefs`), because it is a property of this browser window, not of the desktop surface.
+
+`interfaces/panel/shell/prefs.ts::backdropBlurred` reports whether the current platform can actually blur a backdrop. On Linux it returns `false`, so the `Unblurred` row of the alpha table above applies and panels are more opaque than the same preference on macOS or Windows. The blur itself is `PANE_BLUR = "blur(24px) saturate(1.5)"`.
+
+The sidebar theme switcher (`interfaces/panel/shell/ThemePicker.tsx::ThemePicker`) only cycles the three schemes. The full set of axes — altitudes, roundness, density, pixel companion, diff layout, reset — lives in `interfaces/panel/shell/SettingsAppearance.tsx::SettingsAppearance`.
+
+## What the TUI stores
+
+The TUI reads the same native store, but its editable surface is `Surface::Tui`, whose meaningful axes are font family, integer font points, and theme.
+
+- `/config` alone lists the current values; `/config font` and `/config theme` edit them. `desktop` (alias `panel`) and `tui` select the target surface.
+- `fond` is accepted as a misspelling of `font` for backwards compatibility.
+- `TextSize::Scale(_)` is **not valid** on the TUI surface: a terminal can take the system font or integer points, not a fractional scale (`shared/ui_logic/src/prefs/config.rs::TextSize::validate`).
+
+### Themes
+
+Built-in themes are `amber`, `tide`, `jade`, `iris`, `paper`, with the compatibility aliases `dark` → `amber`, `light` → `paper`, and `terminal` meaning "follow the terminal's own colors" (`shared/ui_logic/src/prefs/tui_theme.rs::BUILTIN_NAMES`, `shared/ui_logic/src/prefs/tui_theme.rs::Preset`).
+
+Community themes are JSON documents at `$ALEPH_HOME/themes/<name>.json`:
+
+- Names match `[a-z][a-z0-9-]{0,63}`; `list` and `reload` are reserved.
+- A community file **cannot shadow a built-in name** — `shared/ui_logic/src/prefs/tui_theme.rs::load_data` rejects it outright.
+- `extends` defaults to `amber` and may only name a built-in theme, so a broken chain cannot recurse through community files.
+- Colors are `#rrggbb`, an integer palette index `0..255`, or `"terminal"`. Omitted fields inherit; an explicit `null` is malformed, not "inherit".
+- Files are capped at 128 KiB (`MAX_THEME_BYTES`), must be regular files, and must be UTF-8.
+
+At startup, `interfaces/tui/src/tui/theme.rs::boot_at` resolves the theme in this order: the `ALEPH_TUI_THEME` environment variable **wins over** the stored preference; whichever is tried and fails is recorded as a boot warning; the final fallback is `amber`. A stored preference that was ignored this way has its applied revision reset to zero, so fixing the theme file later takes effect without renaming it.
+
+Older builds stored the theme name in a plain `$ALEPH_HOME/tui-theme` file. `interfaces/tui/src/tui/theme.rs::stored_theme` migrates it into the new snapshot through `ImportTui`; a failed migration is a warning, and the name is kept in the snapshot so the next start retries.
+
+## How a change crosses from the Panel to the TUI
+
+The direction that needs care is **Panel → TUI**, because the TUI surface belongs to a terminal that a remote browser has no business restyling.
+
+`desktop/nsh-shell/src/panel_host/appearance.rs::allows` is the whole rule:
+
+```
+allows = !closed
+      && (target == Desktop
+          || (connection.uses_desktop_ipc() && ready && attempt == current))
+```
+
+Read it as: the Desktop surface is editable from any live connection, but the TUI surface requires all three of — a **local Desktop IPC** connection, a link that is currently `connected`, and the **same connection generation** that authorized the request. A remote `localhost` Gateway still counts as remote. The refusal text is `"TUI preferences require a live local Desktop IPC connection"`.
+
+The Panel mirrors this in `interfaces/panel/shell/appearance.ts::run`: a TUI-targeted edit fails early with "TUI requires a local Desktop connection", and any edit whose connection generation changed while it was in flight is reported as "Connection changed" instead of being applied.
+
+The reverse direction, **TUI → Desktop**, needs a verified local Gateway. `interfaces/tui/src/tui/appearance_scope.rs::AppearanceScope` never grants desktop access by default; it grants it only while a `LocalGatewayProof` is current.
+
+`shared/client/src/connection/local_gateway.rs::AlephClient::verify_local_gateway_at` builds that proof by checking, in order:
+
+1. the peer is loopback and the socket is ready;
+2. `aleph-server status --json`, run from the **same directory as the current executable**, reports a verified endpoint, a non-zero pid, and a non-empty instance id;
+3. the advertised URL matches the actual peer (`matches_gateway`: only `ws`/`wss`, host is `localhost` or the peer's own IP, same port);
+4. a Desktop IPC connection can be opened for that pid;
+5. the **original, fixed socket** answers `gateway.identity.get` with the same instance id.
+
+Only then does `LocalGatewayProof` exist, and `shared/client/src/connection/local_gateway.rs::LocalGatewayProof::is_current` keeps requiring both halves to stay alive. A handshake with the Desktop IPC alone is explicitly **not** enough.
+
+## Older clients and older files
+
+- `shared/ui_logic/src/prefs/appearance.rs::StoredAppearance` still accepts the round-two fields `mode` (`system`/`light`/`dark`/`glass`, formerly `translucent`) and `material` (`luxe`/`liquid`/`aurora`). New fields win when both are present. `accent` is dropped — accent color now belongs to the altitude.
+- Every axis is read independently: a value this build does not know falls back to **that axis's** default and leaves the other axes, and the other preferences, exactly as stored. One future field does not reset the whole file.
+- A host that does not implement `aleph.appearance` (an older shell, or a test host) makes the Panel fall back to browser storage **silently** — no error banner. Other host errors do surface.
+- Old snapshots never roll state back: `interfaces/panel/shell/appearance.ts::accept` drops any snapshot whose revision has not advanced, and the TUI does the same in `interfaces/tui/src/tui/appearance.rs::Appearance::apply`.
+
+## Boundaries and failure modes
+
+| # | Trigger | Actual behavior | Source |
+|---|---|---|---|
+| AP-01 | The appearance file does not exist | An empty snapshot at revision 0 is returned; this is not an error | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::read` |
+| AP-02 | The file is over 16 KiB, unparseable, or fails validation | The read fails with a message telling you to restore from backup. Nothing is silently reset to defaults | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::read` |
+| AP-03 | Another window is mid-save | The lock is retried every 10 ms for up to 500 ms, then the write fails with `WouldBlock`: "Appearance is being saved in another window. Retry shortly." | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::update` |
+| AP-04 | The connection dies during a save | The write is re-authorized before locking, while waiting, before reading, and before persisting; any failure returns `PermissionDenied("local connection changed")` | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::update` |
+| AP-05 | A stored axis value is unknown to this build | Only that axis falls back to its default; the rest of the file is preserved | `shared/ui_logic/src/prefs/appearance.rs::StoredAppearance` |
+| AP-06 | Browser storage is unreadable, or its version is unknown | `preserveLegacy` blocks every write-back: edits apply to this session only, and the Panel tells you to restore the data and reopen | `interfaces/panel/shell/appearance.ts::appearanceController` |
+| AP-07 | Linux renderer | `backdropBlurred()` is `false`, so any non-solid translucency renders at alpha `0xE6` | `interfaces/panel/shell/prefs.ts::backdropBlurred` |
+| AP-08 | Editing TUI preferences over a remote connection — including a remote `localhost` | Refused: the TUI surface needs local Desktop IPC on the same connection generation | `desktop/nsh-shell/src/panel_host/appearance.rs::allows` |
+| AP-09 | TUI edits Desktop preferences without a verified local Gateway | Refused with "Desktop settings require a verified local Gateway and Desktop IPC" | `interfaces/tui/src/tui/appearance.rs::execute_local` |
+| AP-10 | Only the Desktop IPC handshake succeeded | Not sufficient on its own; the `aleph-server status` and `gateway.identity.get` cross-checks must also pass | `shared/client/src/connection/local_gateway.rs::AlephClient::verify_local_gateway_at` |
+| AP-11 | The Gateway reconnects, or the IPC connection retires | The existing `LocalGatewayProof` stops being current and desktop access is revoked until re-verified | `shared/client/src/connection/local_gateway.rs::LocalGatewayProof::is_current` |
+| AP-12 | `ALEPH_TUI_THEME` and a stored theme both exist | The environment variable wins; whichever fails is logged as a boot warning, and the fallback is `amber` | `interfaces/tui/src/tui/theme.rs::boot_at` |
+| AP-13 | A community theme uses a built-in name | Loading is rejected; the built-in always wins | `shared/ui_logic/src/prefs/tui_theme.rs::load_data` |
+| AP-14 | A theme file is over 128 KiB, not UTF-8, or not a regular file | Loading fails and the currently applied theme is left untouched | `shared/ui_logic/src/prefs/tui_theme.rs::read_bounded`, `interfaces/tui/src/tui/theme.rs::select_theme` |
+| AP-15 | `/config` is given multiple lines or control characters | Multiple lines are treated as ordinary chat input, not a command; control characters are an error | `shared/ui_logic/src/prefs/config.rs::parse_config` |
+| AP-16 | More than eight appearance commands are queued in the TUI | The new command is refused with "Appearance commands busy, try again shortly" | `interfaces/tui/src/tui/appearance.rs::Commands::submit` |
+| AP-17 | The host has no `aleph.appearance` handler | The Panel silently uses browser storage instead | `interfaces/panel/shell/appearance.ts::appearanceController` |
+| AP-18 | The `pixelCompanion` axis | Always written to browser-local storage, never to `appearance/desktop.json` | `interfaces/panel/shell/appearance.ts::localPrefs` |
+
+## Related pages
+
+- [TUI](../interfaces/tui) — the `/config` command surface and the rest of the terminal interface.
+- [Panel runtime](./panel-runtime) — the module host that delivers `aleph.appearance` and `setTheme`.
+- [Architecture](../architecture/overview) — where the Panel, the TUI, and the Gateway sit relative to each other.

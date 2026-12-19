@@ -324,9 +324,22 @@ src/tool_metadata/registry/
 
 ---
 
+## Boundaries and failure modes
+
+Session routing picks *which session and agent* a message goes to; mode routing picks *which fixed execution mode* the turn then runs in. The second decision happens inside the execution engine, after the session key is already resolved, and its full boundary list lives in [Session modes — Boundaries and failure modes](/concepts/session-modes#boundaries-and-failure-modes). The cases that interact with this page:
+
+- **AR-02 / AR-06 — the router is absent or slow.** `src/capability/mode.rs::ModeHost::route` returns `RouteError::Unavailable` when no `mode.route` lease or no installed mode declaration exists, and `src/gateway/execution_engine/turn_mode.rs::decide` caps the classifier at `min(turn deadline, 5s)`. Both select `chat` with the reason recorded in `mode_route_reason`; neither affects which session the message was routed to.
+- **AR-13 — a mode is selected that is not installed.** `src/config/types/policies/session_mode.rs::ModeChoice::parse_available` rejects the selection with `Unknown or unavailable mode '<id>' (expected …)` instead of silently coercing it to `auto`.
+- **AR-11 — a resumed run.** `src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` reuses the persisted concrete mode and never reclassifies, so a failover or a route change does not rewrite the mode of work already in progress.
+
+Mode is not part of the route-binding match order above: a `RouteBinding` selects an agent and a workspace, never an execution mode.
+
+---
+
 ## See also
 
 - [Session mode](/architecture/overview#the-third-twin-session-mode) — `session_mode` static partition
+- [Session modes](/concepts/session-modes) — Auto routing, the five fixed modes and the AR boundary list
 - [Loop / Goal / Strategy](/concepts/looping-goal-strategy) — composite-key namespaces
 - [AI Providers](/concepts/ai-providers) — provider failover chain
 - [Config `route_config.*`](/getting-started/configuration) — full fields

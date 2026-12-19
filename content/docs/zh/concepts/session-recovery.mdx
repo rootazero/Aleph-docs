@@ -128,8 +128,17 @@ Aleph 分两个阶段回答这个问题，把它们分开看很重要：
 
 持久底座先来：会话事件存储、把日志归约成 `RunReduction` 的归约器，以及回答悬空调用的边界修复。重放路径是在这套底座之上加的：设计批准在 `059ca9712`，计划在 `2d9818d4a`，接线在 `da4f986e5`，行为与证据记录在 `d5806f544`，Gateway 进程内验证在 `084ed1c88`，同版本对比测量在 `3f6c70181` 与 `638b5c752`，合入 main 在 `e9c68d3fa`。设计与测量都在 Aleph 仓库里，位于 `docs/superpowers/specs/2026-12-04-zahir-production-replay-design.md` 与 `docs/superpowers/runs/2026-12-04-zahir-production-replay.md`。
 
+## 边界与失败模式
+
+恢复还要决定**被恢复的运行以哪个模式执行**，规则是绝不重新决定。完整清单见[会话模式——边界与失败模式](../concepts/session-modes#边界与失败模式)；与恢复相关的条目：
+
+- **AR-11——恢复复用记录的模式。** `src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` 在查阅任何用户偏好之前返回 `Selection::Resume`：研究续跑固定为 `research`，其余恢复读取持久化的 `session_mode`，缺失时为 `chat`、原因 `legacy`。因此崩溃的运行不会因为进程停止期间偏好被改过而以另一个模式回来。
+- **AR-10——重放与后台工作保留调用方的工具。** `src/gateway/execution_engine/turn_mode.rs::TaskMode` 依次解析 `declared` → `inherited` → `background`，决定使用 `ToolPresentation::PreserveConfigured`，所以恢复不会重新划分任务或子代理运行的工具面。
+- **AR-12——存储偏好不可读不是恢复失败。** `src/gateway/execution_engine/engine.rs::ExecutionEngine::session_preference` 记录 `Unknown session preference skipped` 并按缺失处理，因此损坏的 `session_mode` metadata 值会退化为默认值，而不是阻断恢复。
+
 ## 延伸阅读
 
+- [会话模式](../concepts/session-modes)——Auto 路由，以及为什么恢复绝不重新分类。
 - [会话服务](../architecture/session-service)——会话 actor、它的事件模式与投影。
 - [韧性系统](../architecture/resilience)——恢复路径继承的 fail-closed 纪律。
 - [会话唤醒](../concepts/session-wakeups)——一种按计划继续对话的能力，权威模型不同。

@@ -123,8 +123,10 @@ description: "Aleph 概念的标准化术语和翻译"
 |---------|---------|------------|
 | **NSH** | NSH | Aleph 桌面端的目标形态：原生桌面宿主 crate `aleph-nsh-shell`（`desktop/nsh-shell/`），基于 nsh 0.10.0（`nsh-core` / `nsh-base` / `nsh-engine` 锁定 `=0.10.0`） |
 | **Desktop Host** | 桌面宿主 | 薄原生壳：只提供窗口容器、托盘、全局热键、通知、凭据存取、登录项状态读取等系统级集成；**不持有任何聊天或会话投影**（`desktop/nsh-shell/src/shell_host.rs`） |
+| **Appearance scope** | 外观作用面 | 两个相互独立的外观面之一：`Surface::Desktop` 或 `Surface::Tui`；每一面有自己的 `$ALEPH_HOME/appearance/<surface>.json`、revision 与保存锁，因此修改桌面主题绝不会写入 TUI 存储。见[外观](./desktop-hosts/appearance) |
 | **Panel** | 面板 | 业务界面的唯一真值源：一个 TSX 应用，代码在 `interfaces/panel/`，通过 `aleph-panel-ui` crate 绑定到原生 shell；NSH 托管的就是这一个 Panel，不是第二套业务 UI |
 | **Panel Runtime** | 面板运行时 | Panel 内部的模块化运行时：`TabRegistry`（`shared/ui_logic/src/panel/registry.rs`）、`PanelProjection`（`shared/ui_logic/src/panel/projection.rs`）、`PanelModel`（`interfaces/panel/src/lib.rs`）、`PanelSdk`（`interfaces/panel/shell/sdk.ts`）；Panel 以名为 `aleph/panel` 的 NSH 原生模块发布 |
+| **Event snapshot** | 事件快照 | `EventSnapshot`（`src/capability/events.rs`）：诊断用的内存切点 `{ records, dropped }`，在与 `publish` 相同的锁下取得，因此保留记录与丢失计数属于同一时刻；它不是事件重放或快照订阅。见[事件系统](./concepts/event-system) |
 | **embedded-core** | 本机服务启动 | NSH 默认构建特性，可接入兼容的本机 Gateway，或在回环端口明确拒绝连接后启动随包提供的 `aleph-server`。 |
 | **aleph:// deep link** | aleph:// 深链 | NSH 注册的 URL scheme；当前只识别精确的 `aleph://open`（打开 Chat），其余 `aleph://` URL 被忽略 |
 
@@ -140,6 +142,7 @@ description: "Aleph 概念的标准化术语和翻译"
 | **OwnerGeneration / FencingToken** | 属主世代 / 围栏令牌 | 归属的世代号与围栏令牌：防止旧属主在回收后继续生效（`src/capability/ownership.rs`） |
 | **OwnershipChange** | 归属变更 | 能力归属的变更事件 |
 | **Backend / BackendLease** | 后端 / 后端租约 | 能力的实际实现来源及其租约；`BackendSourceEvidence` 记录来源证据（`src/capability/backend.rs`、`facade.rs`） |
+| **Zahir lease** | Zahir 租约 | `ZahirFacade::resolve` 签发的 `BackendLease`：捕获 descriptor、owner、owner generation、后端证据与固定依赖 lease，使用时由 `validate_lease` fail-closed 再校验（`StaleOwner` / `StaleProvider` / `Revoked`）。见[槽位与替换](./capabilities/slots-and-replacement) |
 | **PolicyDenial** | 策略拒绝 | 策略引擎拒绝一次能力调用的结果（`src/capability/policy_runtime.rs`） |
 | **Zahir** | Zahir | 能力解析与分发的唯一活动宿主：`ZahirFacade`（`src/capability/zahir_facade.rs`）组合工具后端适配器（可调用工具的唯一真值源）与 `OwnershipTree`（归属 / 撤销 / 释放的唯一真值源），不持有第二套描述符或处理器表；见[能力平面](/zh/capabilities/capability-plane) |
 | **ToolBackendAdapter** | 工具后端适配器 | `src/capability/backend.rs`——Zahir 侧把 `ToolHandlerRegistry` 的条目适配成可调用工具的适配器；可调用工具的唯一真值源 |
@@ -152,6 +155,14 @@ description: "Aleph 概念的标准化术语和翻译"
 | **EffectClaim** | 效果声明 | `src/capability/ownership.rs` 中的声明记录（`{ request_id, fence: FencingToken, owner: OwnerRef }`）；状态经 `OwnershipTree::claim` / `claim_state` 给出（`ClaimState::Active` / `Unknown`）。旧的独立对账模块 effect_claim.rs（含 EffectClaimState）已删除（2026-12-11，`6aed350c4e`） |
 | **EventAudience** | 事件受众 | `src/capability/event_audience.rs`——可信的事件观察受众（`TrustedEventScope`），不是另一套 ACL |
 | **DiagnosticControl** | 诊断控制 | `src/capability/diagnostic_control.rs`——投影宿主的诊断面：同一时刻最多一个 hold（`DiagnosticStatus`），超时自动释放 |
+
+## 上下文与会话作用域
+
+| English | Chinese | Definition |
+|---------|---------|------------|
+| **Context layer** | 上下文层 | 同一段对话的四种表示之一——raw 事件日志、fold 记录、每请求 view、模型 deliverable；层间移动是经过授权的投影，而不是字符串编辑，fold 注册表不在 `session_events` 之外维护第二张表。见[上下文分层](./architecture/context-layers) |
+| **Fold and rescue** | 折叠与救援 | fold 是对日志区间派生、原子提交的视图，绝不删除源事件；rescue 是溢出后对同一 run 的重新授权投影，受 `MAX_REACTIVE_COMPACT_ATTEMPTS = 2` 限制，且必须比失败输入有可度量的缩减。见[上下文分层](./architecture/context-layers) |
+| **Project binding** | 项目绑定 | `(session, root)` 的目录选择（`src/projects/directory.rs` 的 `SelectedDirectory` / `DirectoryBinding`），它把一次 run 变为作用域 run；没有选择时 run 留在 agent 自身工作区，切换使用 `expected_revision` 比较并交换。见[项目](./concepts/projects) |
 
 ## 安全
 

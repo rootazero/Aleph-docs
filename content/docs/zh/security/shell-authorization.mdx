@@ -1,0 +1,131 @@
+---
+title: Shell 授权、身份与沙箱边界
+description: 本地 Shell 操作如何获得授权、审批卡片究竟承诺了什么、helper 的身份如何推导，以及哪些失败会关门而不是退而求其次。
+---
+
+特权 Shell 通道不是一个通用的「以管理员身份运行这个」接口。它只有少量有类型的操作，每个操作都会被渲染成一张可审阅的卡片、只被释放一次，并由一个身份从操作系统证据重新推导出来的 helper 执行，而不是靠进程名来信任。本页讲这套授权模型、背后的身份链，以及授权结束、沙箱开始的那条分界线。
+
+事实来源：`desktop/shared/src/shell_auth.rs`、`desktop/shared/src/shell_auth/identity.rs`、`desktop/shared/src/shell_auth/enrollment.rs`、`desktop/shared/src/shell_auth/native.rs`、`crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs`、`crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs`。
+
+## 可以被授权的是什么
+
+`desktop/shared/src/shell_auth.rs::NativeRequest` 就是原生路径会考虑的全部操作：
+
+| 操作 | 作用 |
+|---|---|
+| `Install(Box<InstallPlan>)` | 安装由本地来源解析出来的包事务 |
+| `GitHubLogin { host, account, executable_digest, profile_digest, scopes }` | 为一个账号、一组明确列出的 scope 授权 GitHub CLI |
+| `Unlock { purpose }` | 为一个明确说明的用途请求系统凭据访问 |
+
+没有「任意命令」这一档，也无法从外部把其中任何一档扩大。`desktop/shared/src/shell_auth/native.rs::NativeLauncher` 直接写明这条边界：不接受来自模型或 Panel 连接的进程路径、凭据数据或操作参数。安装侧也一样，`desktop/shared/src/shell_auth/proof.rs::InstallPlan` 说明计划由本地来源解析，绝不会从工具参数反序列化。
+
+每一个会显示给人的标签都经过 `desktop/shared/src/shell_auth.rs::TargetLabel` 收窄：非空、最多 128 字节、只允许 ASCII 字母数字加 `.-_:@+`。平台输出永远不会变成标签，因此 helper 传来的恶意字符串不可能被渲染成可信的主机名或账号名。
+
+### 审批卡片就是授权本身
+
+`desktop/shared/src/shell_auth.rs::NativeTarget::approval_summary` 从**之后将被释放的同一个不可变 target** 渲染出整个事务：主机、操作；安装时包括每个产物的名称、版本、SHA-256 与脚本摘要；GitHub 登录时包括账号、主机、scope 与两个二进制摘要。
+
+由此得到两个结论：
+
+- 如果渲染后的卡片会超过 `MAX_REVIEW_BYTES`（8192 字节），或 target 本身不合法，该函数返回 `None`，`desktop/shared/src/shell_auth/native.rs::NativeCatalog::connect` 会以 `InvalidProof` 拒绝这次操作。**操作者无法完整审阅的事务根本不会被提供**——不会被截断成一张看起来可以批准的摘要。
+- 卡片与释放共享同一个不可变 target，因此批准卡片不可能和实际执行的内容脱节。
+
+在提供任何操作之前，`NativeCatalog::connect` 还要求已退役的令牌仍然存活、intent 的操作者等于绑定的操作者、请求方匹配、对端会话等于操作者会话、绑定身份的账号等于对端账号。任何一处不匹配都是 `InvalidProof`。
+
+`desktop/shared/src/shell_auth.rs::resolve_operator` 要求**恰好一个**匹配的操作者会话。零个匹配和多个匹配都得到 `NeedsOperator`；代码从不挑选第一个看起来合适的会话。
+
+### 一次释放，只释放一次
+
+`desktop/shared/src/shell_auth.rs::native_rendezvous` 把一个 `NativeRelease` 和一个 `WaitingNativeExecutor` 配对。释放侧在做任何事之前先翻转 `attempted` 标志，所以无论时序如何，第二次 `try_release_before` 都返回 `false`。只有在执行方仍处于等待中、截止时间未过、且任何保护 guard 仍是当前值时，才可能释放。
+
+`desktop/shared/src/shell_auth.rs::WaitingNativeExecutor::wait` 写明了失败规则：超时或断连会丢弃这次尝试，并要求**重新授权**。enrollment 交换的 `ENROLLMENT_TIMEOUT` 为 60 秒；在 Unix 上，`REOPEN_REQUEST` 字节只用于唤醒下一次握手，它既不携带身份也不携带授权。
+
+观测被刻意做成保守的。`desktop/shared/src/shell_auth.rs::Observation` 区分 `Unknown`、`Absent` 与 `Present(proof)`，而 `desktop/shared/src/shell_auth.rs::NativeTarget::preflight` 只在 `Absent` 且 target 合法时才继续。不可用或含义不明的读取产生 `Unknown`，绝不会触发第二次外部授权。
+
+状态通过 `desktop/shared/src/shell_auth.rs::NativeStatus` 上报：`needs_operator`、`awaiting_consent`、`verifying`、`verified`、`denied`、`unavailable`、`unknown`。其中 `unavailable` 和 `unknown` 是两种不同的结果，不是「没事可做」的同义词。
+
+## 身份：推导出来的，不是自报的
+
+`desktop/shared/src/shell_auth/identity.rs` 为私有传输提供本地操作系统证据。角色共四种——`Core`、`Host`、`Provider`、`Helper`——而 `desktop/shared/src/shell_auth/identity.rs::allowed_edge` 只允许 `Core↔Host`、`Core↔Provider`、`Host↔Provider` 与 `Provider↔Helper`。一条 `Core↔Helper` 或 `Host↔Helper` 边会被判为 `EndpointUnverified`，无论进程看起来多健康。
+
+`desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::verify` 在两端独立地构造对端，角色互换、使用同一个新鲜的 Core nonce。连接标签是在域分隔符 `aleph.shell.platform.v1` 下，对 nonce、两个进程摘要（按角色排序）、会话以及发布归档指纹做的 SHA-256。nonce 全零或边不被允许都会立即失败。
+
+关键方法是 `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::revalidate`：进程、安装与桌面证据在**每次等待之后、每个特权步骤之前**都会被重新读取。如果当前观测与验证时捕获的观测不同，结果就是 `EndpointUnverified`。这里的身份是一个必须持续成立的属性，不是签发一次就有效的凭据。
+
+`desktop/shared/src/shell_auth/identity.rs::InstallationKey` 从不导出私钥材料，并且绑定到一个操作系统账号化身。读取其公钥会在前后各做一次重验证；在 Linux 上，broker 密钥会被重新读取并与缓存值比较，一旦变化就报告为 `Retired`。
+
+### 被签名的到底是什么
+
+`desktop/shared/src/shell_auth/enrollment.rs::EnrollmentChallenge::signing_bytes` 在域分隔符 `aleph.shell.enroll.v2` 下按声明顺序序列化有类型的字段。当 generation 为零、installation 或 nonce 全零、任一标签非法或用途非法时，它拒绝产生字节——而且它永远不会为 IPC 调用方提供的任意缓冲区签名。
+
+`desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::enrollment_message` 额外要求 challenge 的操作系统账号、会话和连接与对端完全一致，且 `challenge.installation` 等于正在登记的公钥的 SHA-256。
+
+信任根在运行时不可配置。`desktop/shared/src/shell_auth/identity/release.rs::VerifiedRelease` 由更新清单、其分离签名和本地归档构造，依据编译期从 `desktop/nsh-shell/nsh.json` 嵌入的 updater 公钥校验。不存在接受调用方自选信任根或预算好成员摘要的构造函数。
+
+## 平台矩阵
+
+每个平台按用途选择一个原生服务，再构建 catalog。如果没有已签名的 launcher 可用，`desktop/shared/src/shell_auth/native.rs::NativeCatalog::new` 返回 `PlatformUnavailable`——请求被拒绝，而不是改道给一个未签名的 helper。每个平台都有一个名为 `shell_policy_native_denial_without_signed_service` 的测试把这一行为钉住。
+
+| 用途 | macOS | Linux | Windows |
+|---|---|---|---|
+| `Install` | `SignedMacHelper` | `Polkit` | `Uac` |
+| `Login`、`Unlock` | `Keychain` | `SecretService` | `WindowsCredentialManager` |
+
+来源：`desktop/macos/src/shell_auth.rs::service`、`desktop/linux/src/shell_auth.rs::service`、`desktop/windows/src/shell_auth.rs::service`。
+
+传输层也不同。Unix 上本地端点是 `UnixStream`；Windows 上 `desktop/shared/src/shell_auth/identity.rs::LocalEndpoint` 是一对 `Server`/`Client` 管道，且两端都携带启动时捕获的 `expected_peer` 进程句柄，因此管道是和启动它的那个进程一起校验的。
+
+发布校验只识别 `macos-aarch64`、`linux-x86_64` 与 `windows-x86_64`（`desktop/shared/src/shell_auth/identity/release.rs::Platform::current`）。成员清单是 `aleph-server`（Core）、`Aleph`（Host）和 `aleph-computer-use-provider`（Provider）；macOS 额外有 `AlephBridge` helper，Linux 额外有 `aleph-shell-identity`。Windows 没有 Helper 成员。
+
+## 授权在哪里结束，沙箱在哪里开始
+
+一个已授权的操作仍然要撑过进程创建这一关。`crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs::ShellLifecycle` 跟踪 `PREPARING → SPAWNED → RUNNING → REAPED`，另有 `CANCELLED` 与 `CANCELLED_BEFORE_SPAWN` 两个终态。
+
+在 Linux 和 macOS 上，`ShellLifecycle::spawn` 要求存活的 Shell 源通过已注册的 socket 确认进程创建，且必须落在剩余预算至多 250 毫秒之内。拿到 spawn fence 之后它会再次检查 socket 是否仍然存活、未使用过、未过期——因为取消或授权过期可能在获取 fence 期间抢先发生。任一点失败都是 `SandboxError::CapabilityDenied`，并且不会创建进程。
+
+有一处刻意的不对称：如果子进程**已经**创建、但回写确认失败，子进程不会被杀。确认保护的是连接服务下一个任务的能力，而不是子进程的存在本身。
+
+### Windows：一条有底线的降级链
+
+Windows 有三条启动路径，由 `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs::run_init` 依次尝试：
+
+1. **AppContainer**——每次执行一个 profile，能力 SID 由策略推导，workspace 授予 ACE，元数据与密钥目录打拒绝 ACE。
+2. **受限令牌**——SP-3a 路径。
+3. **宿主令牌**——普通 `CreateProcessW`，仍然施加 Job Object 约束。
+
+默认情况下 `use_app_container` 与 `use_restricted_token` 开启，两个 `require_*` 标志关闭，因此 AppContainer 初始化失败会记录原因并落到受限令牌路径；缺少特权时报 `ERROR_PRIVILEGE_NOT_HELD`，再落到宿主令牌。
+
+底线在 `crates/aleph-sandbox-provider/src/session.rs`：Windows 上只要 `protected_read_paths` 非空，`require_app_container` 就被强制置为 `true`。配置了受保护读取路径时**不存在**降级——AppContainer 初始化失败直接以退出码 64 结束。如果在对应 `use_*` 标志关闭的情况下要求该能力，会更早被 `disabled_requirement` 拦下，作为 preflight 阻断项。
+
+`crates/aleph-sandbox-provider/src/sandbox/windows_init/imp/app_container.rs::AppContainerProfile` 是 RAII 的：drop 时按顺序撤销 workspace ACE、删除 profile、释放 SID。对 `<ws>/{.git,.aleph,.codex,.agents}`，已存在的目录打拒绝 ACE；**不存在**的目录会先创建一个空 stub 目录再打 ACE，否则沙箱内进程可以自己 `mkdir` 并继承 workspace 根目录的 `GENERIC_ALL`。掩码是 `GENERIC_WRITE | DELETE`，所以容器仍然可以读取 `.git` 来执行 `git log`、`git status`。
+
+## 边界与失败模式
+
+| 编号 | 触发条件 | 实际行为 | 源码 |
+|---|---|---|---|
+| SH-01 | 本平台没有已签名的 launcher | `PlatformUnavailable`；请求被拒绝，而不是交给未签名的 helper | `desktop/shared/src/shell_auth/native.rs::NativeCatalog::new` |
+| SH-02 | 操作系统或架构不受支持 | `PlatformUnavailable`；只有 macos-aarch64、linux-x86_64、windows-x86_64 有发布产物 | `desktop/shared/src/shell_auth/identity/release.rs::Platform::current` |
+| SH-03 | 匹配的操作者会话为零个或多个 | `NeedsOperator`；不会猜测会话 | `desktop/shared/src/shell_auth.rs::resolve_operator` |
+| SH-04 | 审批卡片超过 8192 字节或 target 非法 | 操作以 `InvalidProof` 被拒绝，不会以截断形式提供 | `desktop/shared/src/shell_auth.rs::NativeTarget::approval_summary` |
+| SH-05 | 观测为未知、待定或含义不明 | preflight 停在 `Unknown`，绝不发起第二次外部授权 | `desktop/shared/src/shell_auth.rs::NativeTarget::preflight` |
+| SH-06 | 同一次释放被尝试两次 | 第二次返回 `false`；授权是一次性的 | `desktop/shared/src/shell_auth.rs::NativeRelease::try_release_before` |
+| SH-07 | 等待超时或连接断开 | 本次尝试被丢弃，需要重新授权 | `desktop/shared/src/shell_auth.rs::WaitingNativeExecutor::wait` |
+| SH-08 | 等待期间进程、安装或桌面证据发生变化 | `revalidate()` 返回 `EndpointUnverified`；对端身份不再可用 | `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::revalidate` |
+| SH-09 | 角色边不在允许集合内，例如 Core↔Helper | `EndpointUnverified` | `desktop/shared/src/shell_auth/identity.rs::allowed_edge` |
+| SH-10 | challenge 的账号、会话或连接与对端不一致 | `InvalidProof`；绝不会为 IPC 提供的任意字节签名 | `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::enrollment_message` |
+| SH-11 | Linux 上 broker 密钥与被验证的密钥不同 | `InvalidProof`；使用期间密钥变化报告为 `Retired` | `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::verify_host_proof` |
+| SH-12 | GitHub scope 为空、超过 32 个、未排序或含非法字符 | target 非法，请求不会被构造 | `desktop/shared/src/shell_auth/enrollment.rs::EnrollmentPurpose::is_valid` |
+| SH-13 | `gh auth status` 退出码为 0 但主机映射为空或检查失败 | 视为未授权；由解析出的 JSON 决定，而不是退出码 | `desktop/shared/src/shell_auth/proof.rs::verify_account` |
+| SH-14 | 存活的 Shell 源未确认进程创建，或确认在等待 fence 期间过期 | `CapabilityDenied`，不创建进程 | `crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs::ShellLifecycle::spawn` |
+| SH-15 | 子进程已存在但确认回写失败 | 子进程不会被丢弃或杀死 | `crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs::ShellLifecycle::spawn` |
+| SH-16 | AppContainer 初始化失败且未被要求 | 记录原因，启动降级到受限令牌路径，再降级到仍施加 Job Object 的宿主令牌 | `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs::run_init` |
+| SH-17 | Windows 上配置了 `protected_read_paths` | `require_app_container` 被强制开启；AppContainer 失败以退出码 64 结束，不降级 | `crates/aleph-sandbox-provider/src/session.rs` |
+| SH-18 | 受保护的元数据目录（如 `.git`）尚不存在 | 先创建空 stub 目录再打拒绝 ACE，使沙箱无法自行创建一个完全可写的目录 | `crates/aleph-sandbox-provider/src/sandbox/windows_init/imp/app_container.rs::ensure_protected_metadata_deny` |
+| SH-19 | 读取 Windows 沙箱 init 的退出码 | 64 = 被要求的能力不可用，65 = 安装/等待失败，66 = argv 解析失败，67 = 所有 spawn 路径失败，78 = 非 Windows | `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs::run_init` |
+
+## 相关页面
+
+- [执行审批](./exec-approval)——本页卡片所汇入的、面向操作者的审批流程。
+- [沙箱](./sandboxing)——启动之后施加的文件系统与网络策略。
+- [本地 IPC 安全](./ipc)——对端身份所绑定的传输层。
+- [安全概览](./overview)——更大的信任模型。

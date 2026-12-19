@@ -96,6 +96,10 @@ Aleph has three user-adjustable dimensions that form the core axes for classifyi
 
 The three are **orthogonal**. Auto selects a fixed execution mode for each new user turn; the resolved `session_mode` only statically partitions the tool **presentation** surface (progressive-disclosure core set + deferred-tool tier). It **never** affects permissions — those remain controlled by `exec_tier` and the approval gate. Switch at runtime through the `session_set_mode` tool. See [Session modes](../concepts/session-modes) for partitions and routing rules.
 
+## Gateway surface for the thinking knob
+
+`thinking.get` returns the authorized `ThinkingView` for the global scope or a `session_key`: revision, model key, compatible choices and whether a default may be saved. `thinking.set` saves a compatible default with the expected revision; a per-session operation goes through `sessions.patch`. The TUI picker in `interfaces/tui/src/tui/widgets/thinking_picker.rs` treats a revision conflict as new state to confirm, not as a successful write, and suspends confirmation while the bound command catalog does not authorize `thinking`.
+
 ## First-Principles Anchoring
 
 Before any task execution begins, Aleph applies **first-principles thinking** — define success before starting to execute. The historical POE (Principle-Operation-Evaluation) architecture played this role, but it has been **retired** — Aleph 26.5+ migrates POE's "intelligence" to system prompt templates (R9), letting a single LLM call naturally cover every judgment:
@@ -121,8 +125,19 @@ The thinking model is not static. The system's self-evolution is carried by the 
 
 The result is an agent that doesn't just respond to prompts — it **pursues goals purposefully, learns from experience, and knows when to ask for help**.
 
+## Boundaries and failure modes
+
+The `session_mode` axis is the one place where the architecture deliberately spends an extra model call before the thinking loop starts, and its failure behaviour is part of the thinking model rather than an implementation detail:
+
+- **AR-03 — the classifier is not the reasoner.** `src/orchestrator/harness_bridge/runner_impl.rs::decide_mode` issues the routing call with `ToolChoice::None` and `max_tokens = 128`, and rejects any response that carries tool calls, truncation or an abnormal stop reason. Routing is a classification step, not a hidden extra reasoning turn.
+- **AR-15 — context is data, not instruction.** `src/capability/mode.rs::ModelRouter` tells the classifier to treat the supplied context as data and never as routing instructions, and only a bare lowercase mode id is parsed back.
+- **AR-10 — delegated work does not re-think its mode.** `src/gateway/execution_engine/turn_mode.rs::TaskMode` resolves `declared` → `inherited` → `background` without a classifier call, so a subagent inherits its parent's decision instead of spending another model call on it.
+
+The full list, including every fallback reason and the resume rule, is [Session modes — Boundaries and failure modes](/concepts/session-modes#boundaries-and-failure-modes).
+
 ## Further Reading
 
+- [Session modes](/concepts/session-modes) — the Auto classifier and the five fixed execution modes
 - [Design Philosophy](./overview) — the principles behind Aleph
 - [Runtime Layers](/architecture/runtime-layers) — how the thinking model sits inside the Prompt layer of the runtime axis
 - [Domain Modeling](./domain-modeling) — the DDD foundation of Aleph's codebase

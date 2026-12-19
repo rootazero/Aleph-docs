@@ -1,0 +1,159 @@
+---
+title: 外观偏好与主题作用域
+description: Desktop 与 TUI 的外观偏好分别存在哪里、每一项属于哪个面，以及远端连接、旧版客户端、损坏的主题文件各自能改什么、不能改什么。
+---
+
+Aleph 的外观不是一袋子偏好。它有两个**面（Surface）**——Panel 桌面端和终端 TUI——各自有独立的文件、独立的轴、独立的「谁能改」规则。本页说明每个设置住在哪里、它如何在 Panel 与 TUI 之间流动，以及边界上会发生什么。
+
+事实来源：`shared/ui_logic/src/prefs/`、`interfaces/panel/shell/prefs.ts`、`interfaces/panel/shell/appearance.ts`、`desktop/nsh-shell/src/panel_host/appearance.rs`、`interfaces/tui/src/tui/theme.rs`、`interfaces/tui/src/tui/appearance_scope.rs`。
+
+## 两个面，两个文件
+
+原生存储在 `$ALEPH_HOME/appearance/` 下**每个面一份 JSON**：
+
+| 面 | 文件 | 谁能编辑 |
+|---|---|---|
+| `Surface::Desktop` | `appearance/desktop.json` | Panel（任意连接）、持有已验证本地 Gateway 的 TUI |
+| `Surface::Tui` | `appearance/tui.json` | TUI；Panel **仅**在本机 Desktop IPC 连接上 |
+
+文件名由 `shared/ui_logic/src/prefs/store.rs::filename` 决定。快照结构见 `shared/ui_logic/src/prefs/store.rs::Snapshot`：
+
+```
+version, revision, theme_revision,
+family, size, theme, scheme, light, dark,
+translucency, roundness, density
+```
+
+`Snapshot` 带 `deny_unknown_fields`。如果文件里的 `version` 比本构建更新，写入会被拒绝，而不是被悄悄降级。`revision` 只在快照真的变化时 +1；`theme_revision` 跟踪影响主题的变化（`theme`、`scheme`、`dark`、`light`），让只关心颜色的 TUI 可以跳过多余的工作。
+
+读写由锁文件保护，不是「最后写入者获胜」。`shared/ui_logic/src/prefs/store.rs::AppearanceStore::update` 先取 `appearance/<surface>.lock`，再经 `NamedTempFile` 写入、`sync_all`、持久化，因此保存途中崩溃不会留下被截断的偏好文件。
+
+## Desktop 的轴
+
+`shared/ui_logic/src/prefs/appearance.rs::Appearance` 是桌面侧的结构。各轴与默认值：
+
+| 轴 | 取值 | 默认 |
+|---|---|---|
+| `Scheme` | `system`、`light`、`dark` | `system`（跟随系统） |
+| `LightAltitude` | `sunrise`、`cloudLine`、`cruising` | `cloudLine` |
+| `DarkAltitude` | `stratosphere`、`karmanLine`、`lowOrbit`、`pleiades`、`orionNebula`、`andromeda`、`edgeOfLight` | `andromeda` |
+| `Translucency` | `solid`、`frosted`、`clear` | `frosted` |
+| `FontScale` | 0.9、1.0、1.1、1.25、1.4 | 1.0 |
+| `Roundness` | 0、0.5、1、1.5、2，乘 `BASE_RADIUS_REM`（0.625 rem） | 1 |
+| `Density` | `compact`、`cozy`、`spacious` | `compact` |
+| 字族 | ≤128 字符，仅字母数字与 ` ._+-()` | 未设置 |
+| 字号点数 | 6–72 的整数 | 未设置 |
+
+十个「高度（altitude）」就是渐变配色：三个浅色、七个深色。每个高度是一张四停点渐变常量表，加上由它离线推导出的表面色，所以切换高度是整套表面配色一起变，而不是只换一个强调色。
+
+`Translucency` 是偏好，但渲染器能否模糊背景不是偏好。`shared/ui_logic/src/prefs/appearance.rs::Translucency::pane_alpha` 由两者共同决定实际面板透明度：
+
+| 偏好 | 背景能力 | Alpha |
+|---|---|---|
+| `solid` | 任意 | `0xFF` |
+| `frosted` 或 `clear` | `Unblurred` | `0xE6` |
+| `frosted` | `Blurred` | `0xC7` |
+| `clear` | `Blurred` | `0x9E` |
+
+`shared/ui_logic/src/prefs/appearance.rs::theme_tokens` 把 `Appearance` 变成 NSH 的 `setTheme` 载荷：一次调用同时携带 `cssVars.theme`（圆角、可选 `font-sans`）、`cssVars.light`、`cssVars.dark`。之后在深浅之间切换走的是 `setColorScheme`，不需要第二次 `setTheme`。
+
+## Panel 在浏览器里存什么
+
+Panel 自己在浏览器存储里保留一份偏好对象，键为 `aleph.panel.prefs.v1`（`interfaces/panel/shell/prefs.ts::PREFS_KEY`）。这个键有两条性质值得记住：
+
+- 它**按设备划分，不按 Gateway 划分**。切换当前连接不会换一套外观。
+- 写入经 `interfaces/panel/shell/prefs.ts::persistPrefs` 的 `pendingWrite` 链串行化。若存储拒绝写入（配额、存储被禁用），函数返回 `false`：你的修改仍然显示，但下次重启 Panel 就没了。
+
+有原生宿主可用时，**除 `pixelCompanion` 之外**的每个轴都改走 `aleph.appearance` 宿主调用，而不是浏览器存储。`pixelCompanion` 永远留在浏览器本地（`interfaces/panel/shell/appearance.ts::localPrefs`），因为它是这个浏览器窗口的属性，不是桌面的属性。
+
+`interfaces/panel/shell/prefs.ts::backdropBlurred` 报告当前平台是否真能模糊背景。在 Linux 上它返回 `false`，于是上表 `Unblurred` 那一行生效，同样的偏好在 Linux 上比在 macOS、Windows 上更不透。模糊参数是 `PANE_BLUR = "blur(24px) saturate(1.5)"`。
+
+侧栏的主题切换器（`interfaces/panel/shell/ThemePicker.tsx::ThemePicker`）只在三个 scheme 之间循环。完整的轴集合——高度、圆角、密度、像素伙伴、diff 布局、重置——在 `interfaces/panel/shell/SettingsAppearance.tsx::SettingsAppearance`。
+
+## TUI 存什么
+
+TUI 读的是同一份原生存储，但它可编辑的面是 `Surface::Tui`，有意义的轴是字族、整数点数和主题。
+
+- `/config` 单独使用列出当前值；`/config font`、`/config theme` 用于修改。`desktop`（别名 `panel`）与 `tui` 选择目标面。
+- `fond` 作为 `font` 的历史错拼仍被接受。
+- `TextSize::Scale(_)` 在 TUI 面上**不合法**：终端只能取系统字体或整数点数，不能取小数倍率（`shared/ui_logic/src/prefs/config.rs::TextSize::validate`）。
+
+### 主题
+
+内置主题是 `amber`、`tide`、`jade`、`iris`、`paper`，兼容别名 `dark` → `amber`、`light` → `paper`，`terminal` 表示「跟随终端自身的颜色」（`shared/ui_logic/src/prefs/tui_theme.rs::BUILTIN_NAMES`、`shared/ui_logic/src/prefs/tui_theme.rs::Preset`）。
+
+社区主题是位于 `$ALEPH_HOME/themes/<name>.json` 的 JSON 文档：
+
+- 名字须匹配 `[a-z][a-z0-9-]{0,63}`；`list`、`reload` 是保留名。
+- 社区文件**不能遮蔽内置名**——`shared/ui_logic/src/prefs/tui_theme.rs::load_data` 直接拒绝。
+- `extends` 默认 `amber`，且只能写内置主题名，因此继承链不会在社区文件之间递归。
+- 颜色写法是 `#rrggbb`、整数索引 `0..255`、或 `"terminal"`。缺省字段继承；显式 `null` 属于格式错误，不等于「继承」。
+- 文件上限 128 KiB（`MAX_THEME_BYTES`），必须是常规文件、必须是 UTF-8。
+
+启动时 `interfaces/tui/src/tui/theme.rs::boot_at` 按此顺序解析主题：**`ALEPH_TUI_THEME` 环境变量优先于已存偏好**；被尝试但失败的那一项记为启动警告；最终回退 `amber`。被这样忽略过的已存偏好会把已应用 revision 归零，因此之后修好主题文件即可生效，不必改名。
+
+更早的版本把主题名存在纯文本 `$ALEPH_HOME/tui-theme` 里。`interfaces/tui/src/tui/theme.rs::stored_theme` 通过 `ImportTui` 把它迁移进新快照；迁移失败只记警告，名字仍留在快照中供下次启动重试。
+
+## 修改如何从 Panel 跨到 TUI
+
+需要小心的是 **Panel → TUI** 这个方向，因为 TUI 面属于某个终端，远端浏览器没有理由去改变它的外观。
+
+`desktop/nsh-shell/src/panel_host/appearance.rs::allows` 就是全部规则：
+
+```
+allows = !closed
+      && (target == Desktop
+          || (connection.uses_desktop_ipc() && ready && attempt == current))
+```
+
+读作：Desktop 面在任何存活连接上都可编辑；TUI 面则要求三条同时成立——**本机 Desktop IPC** 连接、链路当前处于 `connected`、以及与授权时**相同的连接代际**。远端的 `localhost` Gateway 仍然算远端。拒绝文案是 `"TUI preferences require a live local Desktop IPC connection"`。
+
+Panel 侧在 `interfaces/panel/shell/appearance.ts::run` 里镜像了这条规则：目标是 TUI 的编辑会提前以「TUI requires a local Desktop connection」失败；任何在飞行途中连接代际已变化的编辑会报「Connection changed」，而不会被应用。
+
+反方向 **TUI → Desktop** 需要已验证的本地 Gateway。`interfaces/tui/src/tui/appearance_scope.rs::AppearanceScope` 默认永不授予 desktop 访问权，只在 `LocalGatewayProof` 仍然有效时授予。
+
+`shared/client/src/connection/local_gateway.rs::AlephClient::verify_local_gateway_at` 按顺序做这些检查来构造证据：
+
+1. peer 是 loopback，且 socket 已 ready；
+2. 从**当前可执行文件同目录**运行的 `aleph-server status --json` 报告已验证的 endpoint、非零 pid、非空 instance id；
+3. 广播的 URL 与实际 peer 匹配（`matches_gateway`：只允许 `ws`/`wss`，host 是 `localhost` 或 peer 自身 IP，端口相同）；
+4. 能为该 pid 打开 Desktop IPC 连接；
+5. **原来那个固定 socket** 回答 `gateway.identity.get`，且 instance id 一致。
+
+只有全部通过才有 `LocalGatewayProof`，而 `shared/client/src/connection/local_gateway.rs::LocalGatewayProof::is_current` 持续要求两半都存活。仅仅与 Desktop IPC 握手成功，**并不**足以构成授权。
+
+## 旧版客户端与旧文件
+
+- `shared/ui_logic/src/prefs/appearance.rs::StoredAppearance` 仍接受第二轮的字段 `mode`（`system`/`light`/`dark`/`glass`，更早为 `translucent`）与 `material`（`luxe`/`liquid`/`aurora`）。新旧字段同时存在时新字段优先。`accent` 被丢弃——强调色现在归属于高度。
+- 每个轴独立读取：本构建不认识的值只让**该轴**回退默认，其余轴、其余偏好原样保留。一个未来字段不会重置整个文件。
+- 宿主没有实现 `aleph.appearance`（旧版 shell 或测试宿主）时，Panel **静默**回退浏览器存储，不弹错误条。其它宿主错误则会上报。
+- 旧快照不会让状态回退：`interfaces/panel/shell/appearance.ts::accept` 丢弃 revision 没有前进的快照，TUI 在 `interfaces/tui/src/tui/appearance.rs::Appearance::apply` 里做同样的事。
+
+## 边界与失败模式
+
+| 编号 | 触发条件 | 实际行为 | 源码 |
+|---|---|---|---|
+| AP-01 | 外观文件不存在 | 返回 revision 0 的空快照，不算错误 | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::read` |
+| AP-02 | 文件超过 16 KiB、无法解析或校验失败 | 读取失败并提示从备份恢复；不会悄悄重置为默认 | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::read` |
+| AP-03 | 另一个窗口正在保存 | 每 10 ms 重试锁，最多 500 ms，然后写入以 `WouldBlock` 失败：「Appearance is being saved in another window. Retry shortly.」 | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::update` |
+| AP-04 | 保存途中连接失效 | 加锁前、等待中、读取前、落盘前都会重新授权；任一失败返回 `PermissionDenied("local connection changed")` | `shared/ui_logic/src/prefs/store.rs::AppearanceStore::update` |
+| AP-05 | 某个轴的存储值对本构建未知 | 只有该轴回退默认，文件其余部分保留 | `shared/ui_logic/src/prefs/appearance.rs::StoredAppearance` |
+| AP-06 | 浏览器存储不可读，或版本未知 | `preserveLegacy` 阻止一切写回：修改只对本次会话生效，Panel 提示恢复数据后重新打开 | `interfaces/panel/shell/appearance.ts::appearanceController` |
+| AP-07 | Linux 渲染器 | `backdropBlurred()` 为 `false`，任何非 solid 的半透明都以 alpha `0xE6` 渲染 | `interfaces/panel/shell/prefs.ts::backdropBlurred` |
+| AP-08 | 在远端连接上改 TUI 偏好——包括远端的 `localhost` | 拒绝：TUI 面需要同一代连接上的本机 Desktop IPC | `desktop/nsh-shell/src/panel_host/appearance.rs::allows` |
+| AP-09 | TUI 在没有已验证本地 Gateway 时改 Desktop 偏好 | 拒绝：「Desktop settings require a verified local Gateway and Desktop IPC」 | `interfaces/tui/src/tui/appearance.rs::execute_local` |
+| AP-10 | 只有 Desktop IPC 握手成功 | 单独并不充分；`aleph-server status` 与 `gateway.identity.get` 的交叉校验也必须通过 | `shared/client/src/connection/local_gateway.rs::AlephClient::verify_local_gateway_at` |
+| AP-11 | Gateway 重连，或 IPC 连接退役 | 既有 `LocalGatewayProof` 失效，desktop 访问被撤销，直到重新验证 | `shared/client/src/connection/local_gateway.rs::LocalGatewayProof::is_current` |
+| AP-12 | `ALEPH_TUI_THEME` 与已存主题同时存在 | 环境变量优先；失败的那一项记为启动警告，回退 `amber` | `interfaces/tui/src/tui/theme.rs::boot_at` |
+| AP-13 | 社区主题使用内置名 | 加载被拒绝，内置永远优先 | `shared/ui_logic/src/prefs/tui_theme.rs::load_data` |
+| AP-14 | 主题文件超过 128 KiB、非 UTF-8、或非常规文件 | 加载失败，当前已应用的主题保持不变 | `shared/ui_logic/src/prefs/tui_theme.rs::read_bounded`、`interfaces/tui/src/tui/theme.rs::select_theme` |
+| AP-15 | `/config` 带多行或控制字符 | 多行按普通聊天输入处理，不当作命令；控制字符报错 | `shared/ui_logic/src/prefs/config.rs::parse_config` |
+| AP-16 | TUI 中排队的外观命令超过 8 条 | 新命令被拒绝：「Appearance commands busy, try again shortly」 | `interfaces/tui/src/tui/appearance.rs::Commands::submit` |
+| AP-17 | 宿主没有 `aleph.appearance` 处理器 | Panel 静默改用浏览器存储 | `interfaces/panel/shell/appearance.ts::appearanceController` |
+| AP-18 | `pixelCompanion` 轴 | 永远写浏览器本地存储，不写 `appearance/desktop.json` | `interfaces/panel/shell/appearance.ts::localPrefs` |
+
+## 与其它页的关系
+
+- [TUI](../interfaces/tui)：`/config` 命令面与终端界面的其余部分。
+- [Panel 运行时](./panel-runtime)：承载 `aleph.appearance` 与 `setTheme` 的模块宿主。
+- [架构](../architecture/overview)：Panel、TUI 与 Gateway 彼此的相对位置。

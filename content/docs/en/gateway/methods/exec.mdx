@@ -3,7 +3,7 @@ title: "exec.*"
 description: "Execution approval RPC methods"
 ---
 
-`exec.*` is the approval surface for runtime exec-tier gating. The runtime ships **two real JSON-RPC methods** (`exec.approval.resolve`, `exec.approvals.pending`); the rest of the approval UX — Triggering an approval card, the approval card, the Ask / Auto / Full switch — lives in the **agent loop** and is reached through `chat.send` or `agent.run`, not over this namespace.
+`exec.*` is the approval surface for runtime exec-tier gating. The runtime ships **three real JSON-RPC methods** (`exec.approval.resolve`, `exec.approvals.pending`); the rest of the approval UX — Triggering an approval card, the approval card, the Ask / Auto / Full switch — lives in the **agent loop** and is reached through `chat.send` or `agent.run`, not over this namespace.
 
 The 26.7.15+ Ask/Auto/Full exec-tier gate fires from `src/tools/scoped/` (the action-aware approval card and the bypass of the slash fast-path, `tools.invoke`, and background continuations). The wiring details live in `docs/superpowers/specs/2026-05-21-gateway-robustness-kit-design.md`; this page only documents the RPC surface.
 
@@ -29,6 +29,10 @@ List every approval still awaiting a decision. Read-only; the card and the tool 
 **Response:** `{ "pending": [ ...PendingApproval... ] }`.
 
 Each `PendingApproval` carries the tool call, the grant scopes the operator can pick, and the original agent session key, so a Panel reload can re-render any in-flight card.
+
+### exec.native.control
+
+Answer a native authorization request with `{ "id": <uuid>, "action": <NativeControl> }`. The handler in `src/gateway/handlers/exec_approvals.rs` resolves the request back to its originating session, checks that this session is visible to the verified caller, and only then applies the control. An unknown id, an invisible session or an already unavailable request all fail closed as `INVALID_PARAMS: Native authorization request unavailable`; success is `{ "ok": true }`.
 
 ## Approval operations that are **not** RPC
 

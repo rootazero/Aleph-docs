@@ -241,7 +241,17 @@ There is no event replay and no snapshot subscription in the current implementat
 - `shared/protocol/src/resume.rs` defines receipts for resumed tasks (`ResumeReceipt`, `ResumeStatus`, and its constants), which are unrelated to event replay.
 - The subscription semantics themselves do not support replay: `events.subscribe` records patterns, not a cursor.
 
-> **Status: planned** — the blueprint is `docs/research/NSH_PROTOCOL_V1.md` (chapter 9, Snapshot + Replay, including 9.3 on lossless subscription, 9.4 on unavailable history, and 9.5 on the deduplication cursor); the current implementation is in `shared/protocol/src/trace_replay.rs`, `shared/protocol/src/resume.rs`, and `src/gateway/handlers/events.rs`. `session.get_snapshot` is not registered in `src/gateway/method_census.rs`, so the snapshot interface does not exist yet.
+> **Status: planned** — the blueprint is `docs/research/NSH_PROTOCOL_V1.md` (chapter 9, Snapshot + Replay, including 9.3 on lossless subscription, 9.4 on unavailable history, and 9.5 on the deduplication cursor); the current implementation is in `shared/protocol/src/trace_replay.rs`, `shared/protocol/src/resume.rs`, and `src/gateway/handlers/events.rs`. the planned session.get_snapshot RPC is not registered in `src/gateway/method_census.rs`, so the snapshot interface does not exist yet.
+
+## Boundaries and failure modes
+
+| # | Trigger | Contract |
+|---|---|---|
+| PP-01 | A `context_progress` frame arrives for a different session or run | It is scoped by `src/context/compact/progress.rs::Progress::scope` to the admitted run; consumers drop mismatches rather than re-attributing them. See [Context progress](../../interfaces/panel#context-progress-and-the-context-vial) |
+| PP-07 | Frames are duplicated or reordered on a reconnect | There is no replay cursor to re-sort from: `events.subscribe` records patterns, not positions, and consumers ignore non-increasing sequence numbers |
+| PP-11 | The retained event buffer overflows | `src/capability/events.rs::InMemoryEventStream` drops the oldest record and counts it in `EventSnapshot.dropped`; the snapshot is a diagnostic cut, not a recovery mechanism |
+| PP-12 | A client asks for a snapshot RPC or a replay cursor | No such method is registered. `events.subscribe` records patterns, not cursors. Recovery is a bounded `chat.history` read (`src/gateway/handlers/chat.rs`) plus a live subscription. `shared/protocol/src/trace_replay.rs` replays tool traces for debugging, and `resume.rs` restores session identity; neither replays the event log |
+| PP-19 | The session runs with `ContextMode::Off` | `src/context/compact/progress.rs::recover` returns no receipt, so no context progress is published for recovery |
 
 ## History: How Event Names Converged
 

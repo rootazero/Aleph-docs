@@ -248,6 +248,24 @@ The audits found no production caller for `EventBus` or for `EventHandlerRegistr
 - `src/event/filter.rs` — `EventFilter` struct
 - `src/event/types.rs` — `AlephEvent` + `EventType` + payload types
 
+## Event snapshots
+
+`src/capability/events.rs::EventSnapshot` is a diagnostic, in-memory cut of the event stream: `{ records: Vec<Event>, dropped: u64 }`. `InMemoryEventStream::snapshot` takes the cut while holding the same lock used by `publish`, so the records and the loss counter belong to one consistent point in time. The retained buffer is a `VecDeque` capped at `DEFAULT_EVENT_CAPACITY` (1024); when it is full the oldest record is popped and `dropped` is incremented.
+
+This is not a subscription cursor, not a replay log, and not the way the Panel recovers a chat. Subscribers use resubscribe-based watch receivers and get no historical records, so a slow consumer is not handed a backlog by this buffer. It is also unrelated to `src/context/compact/event_snap.rs`, which adjusts a compaction cut so the retained journal does not begin with an orphaned tool result.
+
+## Boundaries and failure modes
+
+| # | Trigger | What happens |
+|---|---|---|
+| PP-11 | More than `DEFAULT_EVENT_CAPACITY` records are retained | `src/capability/events.rs::InMemoryEventStream` pops the oldest record and increments `dropped`; `snapshot` reports both, so the loss is visible rather than silent |
+| PP-12 | A client wants to catch up from a snapshot | No snapshot subscription exists; recovery is a history read plus a live subscription. See [Replay and Snapshots](../gateway/methods/events#replay-and-snapshots) |
+| PP-15 | A tool result has escaped the current prompt window | `src/context/compact/event_snap.rs::snap_past_tool_results` advances the cut past contiguous `ToolResult` / `ToolError` records, so the retained region never begins with a result whose `tool_use` was retired; it returns the adjusted cut |
+| PP-16 | A session split occurs | `session_split` deliberately does not call `snap_out_of_open_run`; the new session re-reads the pinned summary as active evidence |
+| PP-17 | An event emitter fails to publish | `src/gateway/event_emitter/mod.rs::EventEmitter::emit` returns `EventEmitError`; the convenience emitters log the failure, and permissions and the run are unchanged |
+| PP-18 | An event is outside the subscriber's `TrustedEventScope` | `src/capability/events.rs::ScopedEventSubscription::recv` filters it out before delivery |
+| PP-20 | The stream is closed | `publish` returns `EventError::Closed` and receivers are woken so they can terminate |
+
 ## See Also
 
 - [Gateway](../architecture/gateway) — How events are forwarded to WebSocket clients

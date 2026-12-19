@@ -328,6 +328,41 @@ Consider using `cargo check` instead of `cargo build` when you only need to veri
 
 ---
 
+## Incremental compilation and build artifacts
+
+The workspace manifest, not a repository-level Cargo config, decides what is cached. `Cargo.toml::[profile.dev]` sets four things:
+
+```toml
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+strip = true
+```
+
+`incremental = true` applies to the **dev profile only**: it reuses dep-node work between repeated local builds and writes that state under `target/debug/incremental`. The release profile does not opt into incremental compilation and sets `strip = true`. Nothing here is a measured promise about wall-clock time; the manifest comment states the mechanism (reuse on repeated builds) and its cost (extra disk), not a speedup figure.
+
+`debug = "line-tables-only"` is an artifact-size decision documented in `Cargo.toml`: full debug info took `libalephcore-*.rlib` to 2.8G in the recorded incident, and every integration-test binary statically links a copy. Line tables keep the symbol table and file:line mapping, so panics and `std::backtrace::Backtrace` still resolve function names and line numbers; only local-variable inspection in a debugger is lost. Dependencies get `debug = 0`.
+
+There is **no** `.cargo/config.toml` at the repository root and no sccache, `RUSTC_WRAPPER`, or remote-cache configuration anywhere in the repo. A compiler cache on your own machine is a machine-level choice, not something a fresh checkout inherits. `desktop/nsh-shell/.cargo/config.toml::[patch.crates-io]` exists for a different reason: it mirrors the `nsh-platform-linux` / `nsh-platform-windows` patches into the separate `.nsh/rust` workspace that NSH 0.10.0 generates, and it configures no caching.
+
+## Boundaries and failure modes
+
+- **BD-01 — Incremental compilation is dev-only.** `Cargo.toml::[profile.dev]` sets `incremental = true`; the release profile does not opt in and uses `strip = true`.
+- **BD-02 — A first or clean build is still a full build.** With no prior `target/` state there is nothing to reuse. This page describes reuse mechanics and makes no promise that build time necessarily drops by any amount.
+- **BD-03 — Cache invalidation means recompilation, not staleness.** Changing the toolchain, feature flags, profile settings, or a dependency rebuilds the affected units; cached artifacts are never a source of correctness that overrides the current sources.
+- **BD-04 — Incremental state costs disk.** `target/debug/incremental` grows with repeated builds, and deleting `target/` removes both artifacts and the reuse state, so the next build is full again.
+- **BD-05 — Line tables are not full debug info.** `debug = "line-tables-only"` keeps backtrace function names and line numbers but drops debugger local-variable inspection; `Cargo.toml::[profile.dev.package."*"]` sets `debug = 0` for dependencies.
+- **BD-06 — Release binaries are stripped.** `Cargo.toml::[profile.release]` sets `strip = true`; do not expect a release binary to carry the symbols a dev binary has.
+- **BD-07 — Test binaries multiply artifact size.** Each integration-test binary statically links the core library, which is why debug-info policy matters more than any single binary's size. Test targets with `required-features` are skipped without the feature rather than failing to compile.
+- **BD-08 — The NSH config is a patch mirror, not a cache config.** `desktop/nsh-shell/.cargo/config.toml` only carries `[patch.crates-io]` entries for the generated `.nsh/rust` workspace; keep those patches in sync with the root manifest and expect no incremental or cache setting from it.
+- **BD-09 — Framing has a recommended cap, endpoints enforce their own.** `crates/aleph-framing/src/lib.rs::DEFAULT_MAX_PAYLOAD_BYTES` is 8,388,608 bytes excluding the 4-byte header; each endpoint applies its own limit, so the constant is not a promise that every peer accepts 8 MiB.
+- **BD-10 — Framing fails closed on malformed streams.** `decode_header` validates the declared length before the body is read or allocated; `split_frame` returns `Ok(None)` when more bytes are needed and `Err` (`Empty`, `Oversize`, `InvalidUtf8`) ends framing for that stream.
+
 ## History: 26.7.x Addendum
 
 ### Rust Toolchain 1.95+

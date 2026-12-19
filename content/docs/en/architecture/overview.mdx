@@ -162,7 +162,7 @@ The build axis is five layers, each with a single owner:
 | **Loop** | Goals, wakes, and strategies across turns | `src/looping/`, `src/goal/`, `src/strategy/` |
 | **Graph** | Governance topology across loops | `src/loop_graph/` |
 
-Two consequences follow. First, the Gateway and Orchestrator are *request-path* stages, not build layers: they route and dispatch, but they do not think. Second, the capability plane (`src/capability/`) cuts across every build layer — anything externally composable is a Capability, whichever layer mounts it. Production follows descriptor → owner binding → resolve/claim → BackendLease → RunningCapabilityCall, with revision, provider-generation, and degradation handling. `ModeHost` and `ContextLayerHost` use private control planes; the thinking axis is resolved separately through `ThinkLevel` / `ThinkingProfile` and the model catalog, with no production `ThinkHost`. [Runtime Layers](/architecture/runtime-layers) develops the build axis; see the [Capability system](../capabilities/overview) for lifecycle details.
+Two consequences follow. First, the Gateway and Orchestrator are *request-path* stages, not build layers: they route and dispatch, but they do not think. Second, the capability plane (`src/capability/`) cuts across every build layer — anything externally composable is a Capability, whichever layer mounts it. Production follows descriptor → owner binding → resolve/claim → BackendLease → RunningCapabilityCall, with revision, provider-generation, and degradation handling. `ModeHost` and ContextLayerHost use private control planes; the thinking axis is resolved separately through `ThinkLevel` / `ThinkingProfile` and the model catalog, with no production ThinkHost. [Runtime Layers](/architecture/runtime-layers) develops the build axis; see the [Capability system](../capabilities/overview) for lifecycle details.
 
 ---
 
@@ -647,6 +647,13 @@ The `PolicyEngine` performs stateless permission checks at the Executor level, e
 
 ---
 
+## Boundaries and failure modes
+
+The framing primitive is a small shared crate with its own failure contract, and build-artifact trade-offs are documented with the [build profiles](../development/building).
+
+- **BD-08 — The NSH config is a patch mirror, not a cache config.** The desktop shell's separate generated workspace inherits `[patch.crates-io]` entries, not an incremental or remote-cache setup; the repository root has no `.cargo/config.toml`.
+- **BD-09 — Framing has a recommended cap, endpoints enforce their own.** `crates/aleph-framing/src/lib.rs::DEFAULT_MAX_PAYLOAD_BYTES` (8,388,608 bytes, excluding `HEADER_BYTES = 4`) is the recommended Protocol v1 cap used by `shared/protocol` and `aleph-sandbox-provider-ipc`; each endpoint still enforces its own limit.
+- **BD-10 — Framing fails closed on malformed streams.** `decode_header` validates the declared length before reading or allocating the body; `split_frame` borrows exactly one UTF-8 payload, returns `Ok(None)` when more bytes are needed, and treats `Empty` / `Oversize` / `InvalidUtf8` as the end of framing for that stream.
 ## Next Steps
 
 - [Gateway Architecture](./gateway) — WebSocket protocol, JSON-RPC methods, and multi-channel routing
@@ -714,5 +721,6 @@ The `aleph-server` process holds 69 `src/<module>` directories plus 6 top-level 
 ### See Also
 
 - [Architecture 1-2-3-4 Model](/architecture/1-2-3-4-model) — stable skeleton
+- [Context layers, folding and rescue](/architecture/context-layers) — raw log, fold records, request views and model delivery
 - [Architectural Redlines R1–R10](/philosophy/redlines) — hard constraints
 - [Gateway Protocol](/gateway/protocol) — protocol

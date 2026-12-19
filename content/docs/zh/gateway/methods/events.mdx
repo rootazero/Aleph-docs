@@ -241,7 +241,17 @@ description: "Aleph 网关的事件主题册：规范主题名、线上方法名
 - `shared/protocol/src/resume.rs` 定义的是恢复任务的回执（`ResumeReceipt`、`ResumeStatus` 及其常量），与事件重放无关。
 - 订阅语义本身也不支持重放：`events.subscribe` 只记录模式，不记录游标。
 
-> **状态：规划中** — 蓝图为 `docs/research/NSH_PROTOCOL_V1.md`（第 9 章 Snapshot + Replay，含 9.3 无丢失订阅要求、9.4 历史不可用、9.5 去重游标）；当前实现见 `shared/protocol/src/trace_replay.rs`、`shared/protocol/src/resume.rs` 与 `src/gateway/handlers/events.rs`。`session.get_snapshot` 在 `src/gateway/method_census.rs` 里没有登记，快照接口尚未存在。
+> **状态：规划中** — 蓝图为 `docs/research/NSH_PROTOCOL_V1.md`（第 9 章 Snapshot + Replay，含 9.3 无丢失订阅要求、9.4 历史不可用、9.5 去重游标）；当前实现见 `shared/protocol/src/trace_replay.rs`、`shared/protocol/src/resume.rs` 与 `src/gateway/handlers/events.rs`。规划名 session.get_snapshot 在 `src/gateway/method_census.rs` 里没有登记，快照接口尚未存在。
+
+## 边界与失败模式
+
+| # | 触发 | 契约 |
+|---|---|---|
+| PP-01 | `context_progress` 帧指向别的会话或 run | 它由 `src/context/compact/progress.rs::Progress::scope` 限定在被接纳的 run 上；消费方丢弃不匹配的帧，而不是重新归属。见[上下文进度](../../interfaces/panel#上下文进度与上下文量杯) |
+| PP-07 | 重连后帧重复或乱序 | 没有可供重排的 replay 游标：`events.subscribe` 记录的是模式而不是位置，消费方忽略不递增的序号 |
+| PP-11 | 保留事件缓冲溢出 | `src/capability/events.rs::InMemoryEventStream` 丢弃最旧记录并计入 `EventSnapshot.dropped`；快照是诊断切片，不是恢复机制 |
+| PP-12 | 客户端请求 快照 RPC 或 replay 游标 | 没有注册该方法。`events.subscribe` 记录模式而非游标。恢复是有界的 `chat.history` 读取（`src/gateway/handlers/chat.rs`）加实时订阅。`shared/protocol/src/trace_replay.rs` 重放工具轨迹用于调试，`resume.rs` 恢复会话身份；两者都不重放事件日志 |
+| PP-19 | 会话以 `ContextMode::Off` 运行 | `src/context/compact/progress.rs::recover` 不返回回执，恢复时不发布上下文进度 |
 
 ## 历史：事件名从旧命名收敛
 

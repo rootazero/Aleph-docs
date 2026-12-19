@@ -96,6 +96,10 @@ Aleph 中有三个用户可调的维度，构成分类用户偏好的核心轴�
 
 三者是**正交**的。`session_mode` 的 Auto 为新用户轮选择固定执行模式；解析后的模式只对工具**呈现**面做静态分区（progressive-disclosure 核心集 + deferred-tool 层级），**不影响权限**——权限仍由 `exec_tier` 与审批门控制。可在运行时通过 `session_set_mode` 工具切换。分区与路由规则见[会话模式](../concepts/session-modes)。
 
+## thinking 旋钮的 Gateway 接口
+
+`thinking.get` 返回全局作用域或指定 `session_key` 的授权 `ThinkingView`：revision、模型键、兼容选项以及是否允许保存默认值。`thinking.set` 以预期 revision 保存兼容的默认值；会话级操作走 `sessions.patch`。`interfaces/tui/src/tui/widgets/thinking_picker.rs` 的选择器把 revision 冲突当作需要重新确认的新状态，而不是成功写入；绑定命令目录未授权 `thinking` 时会暂停确认。
+
 ## 第一性原理锚定
 
 在任何任务执行开始之前，Aleph 应用**第一性原理思考**——在开始执行之前定义成功。POE（Principle-Operation-Evaluation）架构在历史中曾起到这个作用，但**已退役**——Aleph 26.5+ 的方法是把 POE 的「智慧」搬到 system prompt 模板中（R9），由 LLM 一次调用自然覆盖所有判断：
@@ -121,8 +125,19 @@ Harness 不参与判断意图、不做完成度判断、不做内容审查、不
 
 结果是一个不仅仅响应提示，而是**有目的地追求目标、从经验中学习并知道何时请求帮助**的代理。
 
+## 边界与失败模式
+
+`session_mode` 这个维度是架构中唯一一处刻意在思考循环开始之前多付一次模型调用的地方，它的失败行为属于思维模型本身，而不是实现细节：
+
+- **AR-03——分类器不是推理者。** `src/orchestrator/harness_bridge/runner_impl.rs::decide_mode` 以 `ToolChoice::None`、`max_tokens = 128` 发起路由调用，并拒绝任何带工具调用、截断或异常停止原因的响应。路由是一步分类，不是一次隐藏的思考轮。
+- **AR-15——上下文是数据，不是指令。** `src/capability/mode.rs::ModelRouter` 要求分类器把传入上下文当作数据、绝不当作路由指令，返回时只解析小写裸模式 id。
+- **AR-10——被委派的工作不重新思考自己的模式。** `src/gateway/execution_engine/turn_mode.rs::TaskMode` 依次解析 `declared` → `inherited` → `background`，不调用分类器，因此子代理继承父轮次的决定，而不是再花一次模型调用。
+
+完整清单（含全部回退原因与恢复规则）见[会话模式——边界与失败模式](/zh/concepts/session-modes#边界与失败模式)。
+
 ## 进一步阅读
 
+- [会话模式](/zh/concepts/session-modes) —— Auto 分类器与五个固定执行模式
 - [设计理念](./overview) —— Aleph 背后的基本原则
 - [运行分层](/zh/architecture/runtime-layers) —— 思维模型如何落在运行主轴的 Prompt 层内
 - [领域建模](./domain-modeling) —— Aleph 的 DDD 基础结构

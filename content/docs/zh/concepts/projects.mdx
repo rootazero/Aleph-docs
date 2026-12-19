@@ -1,0 +1,97 @@
+---
+title: 项目与目录绑定
+description: 会话如何绑定工作目录，绑定如何被授权、切换与恢复，以及它与项目目录册的区别。
+---
+
+# 项目与目录绑定
+
+Aleph 里“项目”指两件不同的东西，混淆它们会对目录切换究竟改变了什么产生错误预期：
+
+- **项目目录册**：有名称、成员名单、所有者和工作区设置的房间，通过 `projects.*` 方法与 `project_manage` 工具管理。
+- **会话目录绑定**：挂在单个私人会话上的持久记录，说明该会话的 run 在哪个目录工作。
+
+后者刻意独立于前者。`src/projects/directory.rs` 的模块头注释写明："Durable session selection, deliberately independent from the project catalog." 会话可以只有目录绑定而不属于任何房间；房间会话则根本不接受私人目录绑定。
+
+## 绑定记录
+
+| 类型 | 字段 | 含义 |
+|---|---|---|
+| `src/projects/directory.rs::SelectedDirectory` | `cwd`、`project_root` | 工作目录，以及它所属的根 |
+| `src/projects/directory.rs::DirectoryBinding` | `revision`、`selection: Option<SelectedDirectory>` | 存在会话上的内容；`revision` 是乐观并发计数器 |
+| `src/projects/directory.rs::RunDirectory` | `revision`、`selection` | run 实际看到的绑定 |
+
+绑定存放在会话身份元数据的 `src/projects/directory.rs::DIRECTORY_KEY`（`"session_directory"`）下，由 `src/gateway/handlers/session/db_handlers/directory.rs::read_directory` 读回。`DirectoryBinding::write_custom` 还会镜像旧的 `project_root` 字段：有选择时写入所选 `cwd`，重置时删除该字段，老读者因此不会看到过期根目录。
+
+有两个后果值得直说。`DirectoryBinding::from_custom` 拒绝 `revision` 为 0、`project_root` 为相对路径、或 `cwd` 逃出 `project_root` 的记录，报 `invalid session directory`。`DirectoryBinding::into_run` 在没有选择时返回 `None`——没有绑定的会话以非作用域方式在 agent 自身工作区运行，而不是碰巧继承宿主所在目录。
+
+路径被接受之前，`checked_selection` 先解析它，再套用文件系统拒绝规则，`fs::refuse_if_denied` 拒绝时返回 `permission_denied`。`SelectedDirectory::available` 会重新解析已存路径并要求结果完全一致，目录被改名或替换后即失效，而不是悄悄指向别处。
+
+## 宿主侧选择目录
+
+`sessions.directory` 由 `src/gateway/handlers/session/db_handlers/directory.rs::handle_directory` 处理，有五个动作：`inspect`、`switch`、`check_create`、`reset`、`create`。旧的 `sessions.set_project_root` 会被改写成 `switch`（空路径则为 `reset`），并按旧的 `{session_key, project_root, updated}` 形状应答。
+
+handler 对谁能做这件事很保守：
+
+- 会话必须可见且为私人会话——`personal_key` 只接受非团队会话的 main 与 direct-message 键——房间会话（`is_room`，即 `ScopeId::Project` 作用域）按 not found 应答。
+- `caller_may_choose_directory()` 为 false 的调用方得到 `error: "restricted"`，绑定不变。
+- 每个变更调用都必须带上等于已存 `binding.revision` 的 `expected_revision`；不匹配返回 `error: "conflict"`，而不是覆盖别人的选择。
+
+路径不存在时，`switch` 不会创建任何目录，而是返回 `not_found`，附 `creation::offer` 给出的 `confirmation` token，并在父目录可浏览时附最多五条 `suggestions`。只有携带该 token 的 `create` 动作会走到 `creation::create`；新建目录若随后通不过 `checked_selection`，应答为 `created_but_not_selected`。
+
+提交本身是比较并交换：`commit_directory` 调 `store.compare_directory(key, expected, selection)`，成功后发布带新 revision 的 `sessions.directory.changed`，并在阻塞任务里把目录登记为最近项目。竞争失败报 `conflict`；创建后读不回绑定则报 `created_but_binding_unknown`。
+
+## 模型侧切换目录
+
+模型可以通过 `project_manage` 的 `action: "switch_directory"` 请求同样的变更，但前面有三道相互独立的闸门。
+
+**1. 路径必须逐字来自用户。** `src/tools/directory_transition.rs::explicit_path` 要求绝对路径、无控制字符、无 `..`，且该字符串必须出现在当前用户请求中——被引号包住，或由函数识别的标点定界。否则 `src/tools/directory_transition.rs::switch` 拒绝：
+
+> Directory switch requires the exact absolute path in the current user request. Quote the path when followed by more text, or select it with /cwd.
+
+**2. 切换单独执行。** `src/tools/directory_transition.rs::isolate` 在标识符修复之后、并发规划之前把切换调用从批次中取出，其它工具调用不会在目录即将变化时执行。turn 状态机（`Fresh → Armed → Committed → Ready`，每次拒绝都落到 `Closed`）把待执行调用绑定到唯一的 `CallIdentity`、唯一路径和一个取消令牌。
+
+**3. 操作员一次性批准。** `src/gateway/handlers/session/db_handlers/directory.rs::switch_with_approval` 要求私人会话、当前调用身份，以及既非 unattended 也非 side question 的 turn。它构造指明目标与预期 revision 的 `ApprovalAction`，通过 `OperatorApprovalRequester::request_operator_once` 请求批准。批准后再校验一次——会话仍可见、revision 未变、路径仍被接受——turn 被取消或审批窗口过期则拒绝："Directory switch cancelled, expired or changed"。
+
+`finish` 保护本轮剩余部分：切换未完成则剩余调用不执行；工具结果未记录则本轮停止；迭代预算耗尽则如实报告，而不是假装本轮还能继续。
+
+## 恢复与 scoped 工具
+
+run 记录的是提交时的目录，而不是之后的当前目录。`src/tools/scoped/dispatch.rs` 在提交时构造 `WorkspaceEvidence::capture(current_project_root())` 并附加 `.with_session_directory(current_binding())`，证据因此携带提交时刻的绑定。
+
+恢复时，`src/gateway/resume_coordinator.rs::verify_directory_handoff` 检查这次交接是否真的发生。被中断的切换使恢复失败："Directory switch interrupted. Verify the working directory with /cwd and submit the request again."；`RunStarted` 身份中缺少 `DIRECTORY_KEY` 则失败于 "The submission directory was not recorded. Submit the message again."——提交目录未记录，必须重新提交。只带旧 `project_root` 的恢复按非作用域处理，协调器注释明确写着这种 resume "runs UNSCOPED"。
+
+周边的恢复流程见[会话恢复](./session-recovery)。
+
+## 房间、成员与变更事件
+
+目录册一侧有独立的授权规则，位于 `src/projects/authz.rs`：`project_for` 为某个 actor 解析房间；`manageable` 与 `is_active_admin` 决定谁能修改它；`may_remove_member` 执行 `OWNER_REMOVAL_REFUSAL`（"cannot remove the project owner from its own roster"）；`unknown_user_refusal` 与 `ambiguous_user_refusal` 防止成员管理去猜测身份。
+
+所有已提交的 `projects.*` 变更都经唯一发布点 `src/projects/events.rs::publish_changed` 广播，侧栏列表与打开的房间页因此重新拉取而不是各自漂移。只有 `member_remove` 设置 `affected_user`，让被移除者越过普通的名单可见性规则得知变更。发布是 best-effort：序列化失败不得让已提交变更的 RPC 失败。
+
+Panel 的输入区（`interfaces/panel/modules/chat/ComposerProjects.tsx`）消费的正是这套接口：加载 `projects.list`，带返回的 `confirmation` token 重发 `create`，并把最近项目保存失败与切换本身分开报告（"Folder switched. Could not save it to recent projects."）。
+
+## 边界与失败模式
+
+| # | 触发 | 结果 |
+|---|---|---|
+| PJ-01 | 会话没有目录绑定 | `DirectoryBinding::into_run` 返回 `None`；run 非作用域，在 agent 自身工作区工作 |
+| PJ-02 | 已存绑定 revision 为 0、`project_root` 为相对路径，或 `cwd` 在其根之外 | `DirectoryBinding::from_custom` 报 `invalid session directory`，不使用该记录 |
+| PJ-03 | 模型请求切换，但路径不是当前用户请求中逐字出现的绝对路径 | 被 `src/tools/directory_transition.rs::switch` 拒绝；补救是给路径加引号或用 `/cwd` 选择 |
+| PJ-04 | 切换与其它工具调用同批 | `isolate` 让它单独执行；切换未完成时剩余调用不运行 |
+| PJ-05 | 会话是房间、团队会话、unattended 或 side question | `switch_with_approval` 拒绝；RPC handler 对房间与非私人会话按 not found 应答 |
+| PJ-06 | 已批准，但 revision 变了、turn 被取消或窗口过期 | 第二次校验失败，报 "Directory switch cancelled, expired or changed"，不提交任何内容 |
+| PJ-07 | `expected_revision` 与已存 revision 不符 | `error: "conflict"`；`commit_directory` 输掉比较并交换，而不是覆盖更新的选择 |
+| PJ-08 | 目标目录不存在 | `not_found` 加 `confirmation` token 与建议项；只能显式 `create` 创建，结果异常报 `created_but_not_selected` |
+| PJ-09 | 调用方非 loopback 且父目录在可浏览 roots 之外，或命中拒绝规则 | `candidate` 拒绝该路径，`checked_selection` 报 `permission_denied` |
+| PJ-10 | run 在切换被中断后恢复 | `verify_directory_handoff` 使恢复失败，要求用 `/cwd` 核实目录 |
+| PJ-11 | `RunStarted` 身份中没有 `DIRECTORY_KEY` | 提交目录未记录，恢复被拒绝，消息必须重新提交 |
+| PJ-12 | 恢复只带旧 `project_root` | run 按非作用域恢复，不从旧字段重建绑定 |
+| PJ-13 | run 提交之后目录发生变化 | scoped 工具仍看到 `WorkspaceEvidence` 里捕获的提交时绑定，而不是新目录 |
+| PJ-14 | 成员被移出房间 | `publish_changed` 只为这一次变更设置 `affected_user` 通知被移除者；其它变更传 `None` |
+
+## 另请参阅
+
+- [会话恢复](./session-recovery)：run 及其证据如何恢复。
+- [沙箱](../security/sandboxing)：为什么为一个项目授予的权限不得泄漏到另一个项目。
+- [配置](../cli/config)：`[projects]` 配置小节。
+- [Panel](../interfaces/panel)：宿主如何呈现会话及其状态。

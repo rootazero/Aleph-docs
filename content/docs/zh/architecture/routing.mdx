@@ -324,9 +324,22 @@ src/tool_metadata/registry/
 
 ---
 
+## 边界与失败模式
+
+会话路由决定消息*进入哪个会话、哪个 agent*；模式路由决定这一轮随后*以哪个固定执行模式运行*。第二个决定发生在执行引擎内部，此时会话键已经解析完成。完整的边界清单见[会话模式——边界与失败模式](/zh/concepts/session-modes#边界与失败模式)。与本页相关的几条：
+
+- **AR-02 / AR-06——路由器缺失或过慢。** 没有 `mode.route` 租约或没有任何已安装模式声明时，`src/capability/mode.rs::ModeHost::route` 返回 `RouteError::Unavailable`；`src/gateway/execution_engine/turn_mode.rs::decide` 把分类器限制在 `min(本轮 deadline, 5 秒)` 内。两者都选择 `chat` 并把原因记进 `mode_route_reason`，都不影响消息被路由到哪个会话。
+- **AR-13——选中了未安装的模式。** `src/config/types/policies/session_mode.rs::ModeChoice::parse_available` 以 `Unknown or unavailable mode '<id>' (expected …)` 拒绝该选择，而不是悄悄改成 `auto`。
+- **AR-11——恢复运行。** `src/gateway/execution_engine/turn_mode.rs::ExecutionEngine::resolve_turn_mode` 复用持久化的具体模式，绝不重新分类，因此故障转移或路由变更不会改写已在进行中的工作的模式。
+
+模式不属于上面的路由绑定匹配顺序：`RouteBinding` 选择的是 agent 与工作区，从来不是执行模式。
+
+---
+
 ## 相关页面
 
-- [会话模式](/zh/architecture/overview#第三双生子会话模式) —— `session_mode` 静态分区
+- [会话模式（架构补充）](/zh/architecture/overview#第三双生子会话模式) —— `session_mode` 静态分区
+- [会话模式](/zh/concepts/session-modes) —— Auto 路由、五个固定模式与 AR 边界清单
 - [Loop / Goal / Strategy](/zh/concepts/looping-goal-strategy) —— composite key 命名空间
 - [AI 提供商](/zh/concepts/ai-providers) —— provider failover + VESR
 - [配置 `route_config.*`](/zh/getting-started/configuration) —— 完整字段

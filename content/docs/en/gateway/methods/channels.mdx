@@ -214,3 +214,12 @@ The earlier table listed `app_password` for Teams (`msteams`). The field was rem
 - [Methods Reference](/gateway/methods) -- All currently registered namespaces
 - [Gateway routing](/concepts/gateway) -- Inbound routing + access policy
 - [Delivery queue](/concepts/gateway) -- The durable outbound queue
+
+## Boundaries and failure modes
+
+Channel RPCs mutate declared configuration and channel state. They do not create a parallel ownership or lease path: the same registry revision and lease generation discipline described in [Slots and replacement](../../capabilities/slots-and-replacement) applies to the backends a channel depends on.
+
+- **CP-04 — Resolve mints a lease, and use re-validates it.** A capability a channel calls is used through a `BackendLease` whose owner and generation are checked again at use.
+- **CP-05 — Replacement invalidates; it never extends.** After an owner bump, revoke or provider restart, older leases fail with `StaleOwner` / `StaleProvider`; no channel state keeps them alive.
+- **CP-08 — A stale handle cannot delete a newer entry.** Exact registration handles and provider generations stop an old backend registration from removing a newer revision.
+- **CP-11 — Configured is not running.** Writing channel configuration or pairing a channel changes declared state; the running backend still follows registry revisions and lease generations, so a successful RPC is not proof that a backend is ready.

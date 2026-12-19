@@ -1,0 +1,163 @@
+---
+title: 上下文分层、折叠与救援
+description: 原始事件日志、折叠记录、请求视图与模型交付各自产出和消费什么，折叠在什么条件下允许提交，预算压力与廉价预检的执行顺序，以及模型仍然溢出时救援路径做什么。
+---
+
+Aleph 里并不存在单一的“上下文”。同一段对话有四种表示，各有自己的产出者和消费者，层与层之间的转移是一个需要授权的步骤，而不是一次字符串操作。本页说明这四层、折叠允许提交的条件、压力感知与廉价预检的执行顺序，以及请求仍然溢出时走的救援路径。
+
+源码依据：`src/session/raw_view.rs`、`src/context/compact/folds.rs`、`src/context/compact/view.rs`、`src/context/compact/commit.rs`、`src/context/budget/mod.rs`、`src/context/budget/preflight.rs`、`src/context/compact/rescue.rs`、`src/context/compact/session_split.rs`、`src/context/fabric.rs`。
+
+## 四个层次
+
+| 层次 | 产物 | 产出者 | 消费者 |
+|---|---|---|---|
+| Raw | 会话事件日志上的 `RawSnapshot { revision, events, gaps }` | 事件存储，经 `raw_view::authorize` 读取 | 下面所有层；唯一事实来源 |
+| Fold | `FoldRecord`：把一段已退役的区间变成可寻址对象，并附带 token 账目 | 各压缩排水点，与 `CompactionPerformed` 同批发出 `FoldRecorded` | 视图层、折叠账本、恢复 |
+| View | `ProjectedView { rows, omitted, gaps, usage, eligible, excluded, visible_ids }` | 每次请求用 `HydratedSnapshot` 加折叠集合投影 | 仅请求构造器 |
+| Deliverable | 仅面向模型的交付见证与 `ContextProgress` 通知 | `src/tools/result_processing/delivery.rs`、`src/context/compact/progress.rs` | Provider 载荷与界面 |
+
+两条规则把这叠层固定住。第一，原始层是唯一持久的一层：`src/context/compact/folds.rs::list_folds` 不建第二张表，因为 `session_events` 始终是唯一事实来源，折叠注册表是对事件切片的纯派生视图。第二，视图层是请求局部的：`src/context/compact/view.rs` 开篇写明“Authorized, request-local projection. Never feed projected records to execution or storage.”
+
+### Raw：乐观读栅栏，不是授权
+
+`src/session/raw_view.rs::RawRevision` 是 `{ head, generation, branch }`。读到它不代表获得了任何权限——`src/session/raw_view.rs::authorize` 只校验调用者的 session id 等于目标键、且会话不在拒绝账本里处于暂停状态，违规统一报 `SessionError::Storage("raw source unavailable")`。`src/context/compact/view.rs::HydratedSnapshot::hydrate` 把这个关系写得很明确：revision 是**乐观读栅栏，绝不是授权**。它回答的是“日志有没有在我脚底下变动”，不是“你能不能读”。
+
+### Fold：可寻址，且对来源诚实
+
+`src/context/compact/folds.rs::FoldRecord` 携带 `fold_id`、`from_seq`、`to_seq`、`summary_ref`、`strategy`、`trigger`、`folded_tokens`、`summary_tokens`、`owner` 与 `at`。`derive_fold_id` 是确定性的——用固定密钥的 `DefaultHasher` 生成 `fold_<session_hash8>_<from_seq>`，同一区间跨进程得到同一个 id。那八位十六进制只是会话名的碰撞预算，不是安全边界；真正起区分作用的是 `from_seq`。
+
+注册表由两种事件形状喂出来。显式的 `SessionEvent::FoldRecorded` 与它注解的 `CompactionPerformed` 在同一个 `emit_batch` 里，因此要么都落库要么都不落。注册表存在之前写入的裸 `CompactionPerformed` 仍然派生出一个 `Legacy` 折叠，token 账目全零，于是旧会话无需迁移也保持可寻址。同一区间若两种形状都在，以显式记录为准——两个都数会把一次折叠列成两条。
+
+`src/context/compact/folds.rs::FoldStrategy` 是封闭集合、开放线格式：`manual`、`auto-llm`、`auto-deterministic`、`session-memory-reuse`、`legacy`。`AutoDeterministic` **从不记录**，因为确定性截断没有产生可寻址的摘要产物。无法识别的策略词映射为 `Legacy`：折叠仍然可寻址，只是来源未知。`FoldTrigger` 区分 `manual-command`（`/compact`、`/compress`、`session.compact` RPC）、`pressure-escalation`、`preventive`、`model-tool`（模型自己调用 `session_compact`）与 `legacy`。
+
+恢复只按持久化的 owner 路由。`src/context/compact/folds.rs::route_fold_recovery` 把缺失 owner 或 `builtin` 映射为 `FoldRecoveryRoute::Builtin`，其余映射为 `ForeignOwner { owner }`，不查第二本注册表——外部 owner 被显式保留，好让将来的门面去解析它的适配器，而不是悄悄把这折叠交给内建 owner。
+
+### View：绑定持久事件，而不是绑定某个渲染
+
+`src/context/compact/view.rs::HydratedSnapshot` 持有原始快照、逐行 SHA-256 摘要映射和扣留集合。注释本身就是设计：“Bind the durable event (including every verified source digest), not a rendering.” 投影失败是带类型的 `ViewError::{InvalidFold, InvalidExchange, MissingPin, RequiredOverCapacity}`，`ProjectedView::eligible` 给出的是完整的可选中单元——相邻单元可以合并，绝不拆分。
+
+有一种缺口是刻意渲染出来的。当 `ToolResult` 携带 `ToolResultSource::Gap(ToolSourceGap::ForkPreview)` 且没有链接源时，`src/context/compact/view.rs::model_receipt` 渲染为 `[Fork preview only. Original unavailable. Do not repeat the action.]` 再加可见正文。只有 Core 的分支边界会产生这种缺口，只有模型请求会这样渲染；预览永远不会变成原件。
+
+### Deliverable：见证，不是副本
+
+`src/tools/result_processing/delivery.rs` 开篇写明“Model-only delivery witnesses. The event already holds the visible text. Never duplicate a body here or turn a preview into an original.” `src/context/compact/progress.rs` 对通知执行同样的纪律：折叠进度只在被接纳的 run 范围内发布，任何摘要、原始错误、工具参数或转录行都不越过这条边界。`responded` 只发布那个响应挺过了所有重试循环的请求，后到的完整请求会清掉旧窗口而不伪造折叠回执。
+
+## 折叠在什么条件下允许提交
+
+`src/context/compact/commit.rs` 用一句话概括自己：“Conditional L1 writes. Neither a public event reference nor a fold id conveys authority.” 知道某个折叠的 id，并不等于有权改写它。
+
+`FoldAccess::new` 要求调用者通过 `raw_view::authorize`、策略模式不是 `ContextMode::Off`、策略会话等于调用者会话、revision 的 branch 等于调用者会话。任何一项失败都返回同一个错误串 `invalid, unauthorized or stale view fold`，调用者无法分辨是哪一项没通过。随后 `FoldAccess::check` 用实时注册表重算 `ContextFabric::snapshot` 并与捕获的策略比较，不一致就是 `SessionError::FoldChanged`，整个投影重试而不是打补丁。`verify_sources` 在获取注册表 pin 或写锁**之前**重放持久引用、存在性、缺口与摘要，branch 或 generation 变化同样是 `FoldChanged`。
+
+`src/context/compact/commit.rs::FoldProposal::prepare` 再加上经济与完整性条件：
+
+- 取消令牌尚未触发；
+- `request_id` 非空；
+- `before > after`——不能让投影变小的折叠直接拒绝；
+- `proposal_totals(&folds)` 仍等于声明的 `(before, after)`，账目不可以在提议与提交之间漂移；
+- `input_digest` 把策略键、head、generation、请求、折叠集合、两个总量和被 pin 的行绑进一个 SHA-256。
+
+owner 要对照实时注册表检查。`FoldAccess::current_owner` 要求内建 owner 运行在 `ContextMode::BuiltinAllowed` 下，外部 owner 则必须出现在策略的 owner 列表里、模式不是 `Observer` 或 `Builtin`、`ContextPhase::Compaction` 在其阶段集合内、且 `producer_version` 等于注册表当前的 `implementation_version`。版本已被替换的生产者不能再提交折叠。
+
+能力也不能声称自己改变了 Aleph 状态：`src/context/fabric.rs::ContextTransformResult` 写明，只有 Core 在核验效果之后才记录折叠。
+
+## 先测压力，再跑廉价通道，最后才是 LLM 压缩
+
+`src/context/budget/mod.rs::ContextBudget::before_turn` 测量提示词并返回一个 `LoopDirective`：
+
+| 条件 | 指令 |
+|---|---|
+| `ratio >= critical_threshold` | `CompactToFit` |
+| `ratio >= warning_threshold`、熔断跳闸、还有 split 名额 | `SplitSession` |
+| `ratio >= warning_threshold`、熔断跳闸、split 名额用尽 | `CompactToFit` |
+| `ratio >= warning_threshold`、熔断未跳闸 | `CompactAndContinue` |
+| 低于 warning | `Continue`，熔断复位 |
+
+`CompactToFit` 取代了旧的 `FinalReply` 硬停，它的文档注释就是不变量：**run 不会因为上下文填满就结束**。压力估算对内容敏感——`src/context/budget/pressure.rs` 对散文用 3.5 字符每 token，中日韩文本 1.5，代码 2.5——预算为零时按比率 1.0 即“已满”处理。
+
+熔断器不是单调计数器。`ContextBudget::note_compaction_effect` 在压缩后重新测量，压力下降达到 `COMPACTION_EFFECTIVE_DROP`（预算的 5%）就复位熔断。只有一连串**无效**压缩才会升级为会话分裂，而且要到 split 名额耗尽之后才退回 `CompactToFit`。
+
+### 在考虑任何 LLM 调用之前，预检做了什么
+
+`src/context/budget/preflight.rs` 运行确定性、零 LLM 的结构化变换——工具结果修剪、文件操作取代、历史图像剥离——**先于** LLM 压缩被考虑。`PreflightPipeline::run` 有三个分支：
+
+1. **低于预防带**（配置的 warning 阈值减去 10% 带宽）：返回 0，历史逐字保留。在近乎空白的对话上削掉模型可能还想要的上下文，是纯损失。
+2. **达到或超过 flush 比率**：原地运行全部阶段。前缀反正要被压缩器重写，两个缓存守卫都豁免；这也是唯一跳过 staging 克隆的路径。
+3. **介于两者之间**：量化切点，克隆到 staging 缓冲区，运行各阶段，只有当重写释放至少 `DEFAULT_MIN_SAVINGS_RATIO`（预算的 2%）才提交，否则丢弃重写、候选保持待定。
+
+这两个守卫的存在理由是成本，值得说精确。`DEFAULT_CUT_QUANTUM = 16` 让切点“踏步”而不是“滑动”，同一步内渲染出的历史逐轮字节相同，前缀缓存得以存活；工具循环大约每轮增加两条消息，16 大约摊到八轮。2% 下限则是因为被删掉的 token 本来按*缓存价*计费（约每轮 0.1×），而使前缀失效的代价是整个前缀一次性约 1.15×。一次只释放舍入误差的重写，换不来任何对抗昂贵得多的 LLM 压缩的余地。
+
+`src/context/budget/preflight.rs::default_pipeline` 把阶段排成 `FileOpSupersedeStage` → `ToolResultPruningStage` → `HistoricalImageStrippingStage`，这样取代阶段留下的存根先缩小工具结果正文，修剪器和剥离器再处理。当 provider 在服务端清理工具结果时，前两个阶段整体省略，图像剥离也只处理用户消息里的图像。这个决定每轮做一次；代码记录了一个缺口：故障转移到不做清理的 provider 时，本轮剩余时间里它们仍然关闭。
+
+### 确定性地板
+
+`src/context/compact/fit.rs::truncate_to_fit` 是“永不破表”保证的最后一道：零 LLM 调用、完全确定性地丢弃最老的非尾部消息，直到工作列表放得下。它对角色敏感——assistant 轮次和工具结果先于任何用户发言被丢弃，只有在受保护尾部之外再没有别的东西时才动用户消息。过去盲目的 `remove(0)` 最先删掉的正是用户最初的指令；而在 `compact_to_fit` 内部它删掉的是刚花一次 LLM 调用买来的 `[Context Summary]`，因为摘要是作为头部用户消息插入的。
+
+工具调用成对逐出。丢掉结果却留下调用，会让 `ensure_tool_results_present` 合成一个 `is_error = true` 的“tool call was interrupted”回答——一次被捏造出来的失败，而且比它替换掉的结果还贵。丢掉调用却留下结果，结果会在发线处被剥离，于是估算把根本不会发出去的 token 也算进去了。
+
+`src/context/compact/preserve.rs` 覆盖另一面：每个排水点都在 token 预算内把窗口里的用户轮次逐字重新接上，紧贴在摘要之前。压缩之后模型看到的是 `[user turns…, summary, fresh tail]`，而不是一份悄悄替换了原始指令的摘要。
+
+## 救援：重新投影，最多两次
+
+`src/context/compact/rescue.rs` 在模块文档里给出模型：重试是**同一 run 的一次全新授权投影**，只有溢出重试消耗名额，而且必须展示出失败输入的实测缩减。`MAX_REACTIVE_COMPACT_ATTEMPTS` 为 2，在 provider 错误、显式停止与静默溢出之间共享，也跨轮共享。
+
+有些 provider 从不抛上下文溢出错误。`is_silent_truncated_overflow` 只在三件事同时成立时判定静默溢出：`StopReason::MaxTokens`、输出完全为空（无正文、无工具调用、无思考）、以及 provider 自报的 `prompt_tokens_total()` 达到或超过一个非零 token 预算。带着部分正文的 `MaxTokens` 停止是真正的输出上限情形，属于调用方的续写提示循环；没有用量回报或没有接预算，就没有可信的判断依据，答案为 false。
+
+`RescueCx::project_retry` 从日志重建请求，而不是编辑那份失败的消息列表。遇到 `SessionError::FoldChanged` 会重载重试。若水位线之后出现任何 `RunStarted`、`RunFinished`、`AssistantMessage`、工具调用或工具结果事件，投影以 `run advanced during model request` 失败——并发的回答或执行属于日志，不为已在进行中的工作签发替代决策。溢出路径上，上限被设为最多比失败输入实测值少一个 token，因此没有变小的重试根本不会被发出。拟合之后已不再是最新的候选会被丢弃而不是发布。
+
+`retry_after_output` 为空白回复和输出续写复用同一个请求构造器，`overflow = false`：这两者都不意味着输入压力。之后仍然会跑 `drain_context_overflow`，于是第二次静默溢出不会被误当成新的输出故障。被丢弃的响应同样是计费往返，经 `RescueHost::account_discarded_tokens` 恰好记账一次。
+
+耗尽是显式的。没有接预算、或 `reserve_rescue_slot` 拒绝时，`mark_rescue_exhausted` 触发并透出原始错误。仍带工具调用的溢出响应完全不重试：以 `context overflow with unresolved tool calls` 失败，因为重放投影会重新发出结果未知的工具工作。
+
+## 会话分裂，以及哪里会断
+
+就地压缩压不住压力时，`src/context/compact/session_split.rs::perform_session_split` 让 run 在 `epoch + 1` 的全新子会话里继续，用尾部之前历史的摘要加逐字新尾做种子。父日志被冻结、循环不再重读，每轮成本重新变得有界。
+
+写入顺序*就是*崩溃契约：
+
+1. 父：`[RunFinished { Completed }]`，一个事务；
+2. 子：`[SessionForked, summary, tail…, RunStarted]`，一个事务；
+3. 路由：`register_epoch(child)`，另一条连接。
+
+在步骤 1 之后死掉，父会话是 `Clean`、没有子会话、路由仍指父；下一轮直接重新分裂，没有任何东西执行两次。在步骤 2 之后死掉，日志说“已分裂”而路由说“父”；`ProjectionReconciler::heal_split_epochs` 在启动时、恢复通道之前注册子会话。若先写子会话，会打开一个两个会话都归约为 `Interrupted`、都被恢复的窗口——双重执行，而且没有任何启动通道能把它与两次独立崩溃区分开。路由写被拒绝会被记录并在下次启动修复，而不是报成分裂失败，因为两个批次都提交之后分裂已经发生。
+
+尾部边界先钳到事件数，再向前跳过开头的 `ToolResult`/`ToolError` 连续段，因为 Anthropic 兼容后端会拒绝前面没有工具使用的工具结果。这里刻意**不**调用 `snap_out_of_open_run`：分裂的尾部按构造就始于当前打开的 run 内部，把边界往回拉会让子会话重新种入一段父会话已经完成的 run。
+
+## 结构织物在哪里
+
+`src/context/fabric/runtime.rs` 是宿主策略的接缝：经注册表接纳能力、调用处理器、重新校验授权，然后才提交 staged 结果。原生廉价通道、入口与压缩仍是 Core 拥有的回退路径。`ContextMode` 取 `Off`、`BuiltinAllowed`（默认）或 `PluginOnly`，降级以 `DegradedReason::{BuiltinFallback, BudgetExceeded, ScopeDenied, Timeout, InvalidContract, Unavailable}` 报告，而不是被悄悄吸收。
+
+线格式契约以失败即拒绝的方式强制：每次被接纳的调用都重新校验描述符、作用域与权限一致性、两个方向的预算各自解析各自校验（绝不取两者的 `min`）、变换类操作必须有 snapshot 而元信息类必须没有、请求/快照/结果三方指纹一致、声明尺寸诚实、以及拒绝可识别的凭据材料。它**不**证明某个 `ContextSnapshot::payload` 已被过滤：载荷是任意 JSON，凭据检查是模式检测，而不是“任意用户撰写的字符串无害”的证明。收到一份快照并不等于过滤发生过。
+
+## Agent 内的检查工具
+
+注册内置工具 `context_status` 把同一组层暴露给模型，而不暴露跨会话存储。`ContextStatusArgs { fold_id: Option<String> }` 可选择一份 fold；`src/builtin_tools/sessions/context_view.rs::ContextStatusTool` 通过 tool-admission Host 取得当前授权会话，只读取该会话的 raw 日志、fold 与 view。调用方可以要求保留 fold 投影，但不能指定别的会话。
+
+## 边界与失败模式
+
+| # | 触发 | 实际行为 | 源码 |
+|---|---|---|---|
+| CL-01 | 提议折叠时策略、branch 或 generation 已变化 | `SessionError::FoldChanged`；投影重载重试，绝不原地打补丁 | `src/context/compact/commit.rs::FoldAccess::check` |
+| CL-02 | 折叠不能缩小投影（`before <= after`），或总量漂移 | 在任何写入之前以 `invalid, unauthorized or stale view fold` 拒绝 | `src/context/compact/commit.rs::FoldProposal::prepare` |
+| CL-03 | 折叠的 producer 版本与注册表实现版本不再匹配 | 拒绝；已被替换的生产者不能提交新折叠 | `src/context/compact/commit.rs::FoldAccess::current_owner` |
+| CL-04 | 压力达 critical，或压缩熔断跳闸且 split 名额用尽 | `CompactToFit`；确定性地板丢弃最老的非尾部消息。run 不会因上下文填满而终止 | `src/context/budget/mod.rs::ContextBudget::before_turn_measured` |
+| CL-05 | LLM 压缩器未接线，或其摘要仍然溢出 | `truncate_to_fit` 仍保证列表放得下，零 LLM 调用 | `src/context/compact/fit.rs::truncate_to_fit` |
+| CL-06 | 低于 flush 比率时，一次预检重写释放不足预算 2% | 丢弃重写、候选保持待定；不为舍入误差使前缀失效 | `src/context/budget/preflight.rs::PreflightPipeline::run` |
+| CL-07 | 两个救援名额用尽，或未接预算 | `mark_rescue_exhausted` 标记救援耗尽并透出原始错误；救援不循环 | `src/context/compact/rescue.rs::drain_context_overflow` |
+| CL-08 | 溢出响应仍带工具调用 | 以 `context overflow with unresolved tool calls` 失败；被丢弃的响应仍计费且恰好记账一次 | `src/context/compact/rescue.rs::drain_context_overflow` |
+| CL-09 | 构造重试投影期间 run 已推进 | `run advanced during model request`；不为进行中的工作签发替代决策 | `src/context/compact/rescue.rs::RescueCx::project_retry` |
+| CL-10 | Provider 返回 `length`、零输出、且无溢出错误 | 仅当上报的 prompt token 达到预算才按静默溢出处理；否则按原样接受响应 | `src/context/compact/rescue.rs::is_silent_truncated_overflow` |
+| CL-11 | 用过期 revision 构造视图 | revision 是乐观读栅栏而非授权；水合重新读取，投影重建而不是被信任 | `src/context/compact/view.rs::HydratedSnapshot::hydrate` |
+| CL-12 | 工具结果只是分支预览 | 渲染为 `[Fork preview only. Original unavailable. Do not repeat the action.]`；预览不变成原件 | `src/context/compact/view.rs::model_receipt` |
+| CL-13 | 会话键没有 epoch，或 run 是私有的 | `SplitError::NotSplittable`；run 留在会话内 compact-to-fit 路径 | `src/context/compact/session_split.rs::SplitError` |
+| CL-14 | 父日志没有可继承的打开 `RunStarted` | `SplitError::NoOpenRun`，在写任何批次之前拒绝 | `src/context/compact/session_split.rs::perform_session_split` |
+| CL-15 | 崩溃落在父会话关闭与路由写入之间 | 日志说已分裂、路由说父；`ProjectionReconciler::heal_split_epochs` 在启动时、恢复之前注册子会话 | `src/context/compact/session_split.rs::perform_session_split` |
+| CL-16 | 分裂的新尾会落在孤立的工具结果上 | 边界向前跳，保留更多逐字内容；跳变绝不增加被压缩的量 | `src/context/compact/event_snap.rs` |
+| CL-17 | 确定性截断没有产生摘要 | 不记录折叠；`AutoDeterministic` 从不记录，因为没有可寻址的摘要产物 | `src/context/compact/folds.rs::FoldStrategy` |
+| CL-18 | 折叠写于注册表存在之前，或策略词无法识别 | 以账目全零的 `Legacy` 折叠保持区间可寻址，来源未知 | `src/context/compact/folds.rs::list_folds` |
+
+## 相关页面
+
+- [运行时层次](./runtime-layers)——这套上下文栈运行在其中的进程与服务分层。
+- [架构总览](./overview)——上下文预算在各子系统中的位置。
+- [消息](../concepts/messages)——视图层投影的消息形状。
+- [事件系统](../concepts/event-system)——作为原始层的事件日志。

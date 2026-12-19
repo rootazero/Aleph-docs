@@ -123,8 +123,10 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 |---------|---------|------------|
 | **NSH** | NSH | The target shape of the Aleph desktop end: the native desktop host crate `aleph-nsh-shell` (`desktop/nsh-shell/`), built on nsh 0.10.0 (`nsh-core` / `nsh-base` / `nsh-engine` all pinned to `=0.10.0`) |
 | **Desktop Host** | 桌面宿主 | A thin native shell: window container, tray, global hotkey, notifications, credential storage, login-item status — and **no chat or session projection of its own** (`desktop/nsh-shell/src/shell_host.rs`) |
+| **Appearance scope** | 外观作用面 | One of the two independent appearance surfaces, `Surface::Desktop` or `Surface::Tui`; each has its own `$ALEPH_HOME/appearance/<surface>.json`, revision and save lock, so changing the desktop theme never writes the TUI store. See [Appearance](./desktop-hosts/appearance) |
 | **Panel** | 面板 | The single source of truth for the business UI: one TSX application in `interfaces/panel/`, bound to the native shell through the `aleph-panel-ui` crate. NSH hosts this one Panel; it is not a second business UI |
 | **Panel Runtime** | 面板运行时 | The modular runtime inside the Panel: `TabRegistry` (`shared/ui_logic/src/panel/registry.rs`), `PanelProjection` (`shared/ui_logic/src/panel/projection.rs`), `PanelModel` (`interfaces/panel/src/lib.rs`), `PanelSdk` (`interfaces/panel/shell/sdk.ts`); the Panel ships as an NSH native module named `aleph/panel` |
+| **Event snapshot** | 事件快照 | `EventSnapshot` (`src/capability/events.rs`): a diagnostic in-memory cut `{ records, dropped }` taken under the same lock as `publish`, so the retained records and the loss counter belong to one instant; it is not an event-replay or snapshot subscription. See [Event system](./concepts/event-system) |
 | **embedded-core** | 本机服务启动 | Default NSH build feature. Connects to a compatible local Gateway or starts the bundled `aleph-server` after a definite loopback connection refusal. |
 | **aleph:// deep link** | aleph:// 深链 | The URL scheme NSH registers; today only the exact `aleph://open` is recognised (opens Chat), every other `aleph://` URL is ignored |
 
@@ -140,6 +142,7 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 | **OwnerGeneration / FencingToken** | 属主世代 / 围栏令牌 | The owner's generation number and fencing token, which stop a retired owner from staying effective (`src/capability/ownership.rs`) |
 | **OwnershipChange** | 归属变更 | The event emitted when a capability's ownership changes |
 | **Backend / BackendLease** | 后端 / 后端租约 | Where a capability is actually implemented, and the lease on it; `BackendSourceEvidence` records the source evidence (`src/capability/backend.rs`, `facade.rs`) |
+| **Zahir lease** | Zahir 租约 | The `BackendLease` minted by `ZahirFacade::resolve`: it captures the descriptor, owner, owner generation, backend evidence and fixed dependency leases, and `validate_lease` re-checks it fail-closed at use (`StaleOwner` / `StaleProvider` / `Revoked`). See [Slots and replacement](./capabilities/slots-and-replacement) |
 | **PolicyDenial** | 策略拒绝 | The result of the policy engine refusing a capability call (`src/capability/policy_runtime.rs`) |
 | **Zahir** | Zahir | The one live host for capability resolution and dispatch: `ZahirFacade` (`src/capability/zahir_facade.rs`) composes the tool backend adapter (the single source of truth for callable tools) with the `OwnershipTree` (the single source of truth for ownership / revocation / disposal), and keeps no second descriptor or handler map; see [Capability Plane](/capabilities/capability-plane) |
 | **ToolBackendAdapter** | 工具后端适配器 | `src/capability/backend.rs` — the Zahir-side adapter that turns `ToolHandlerRegistry` entries into callable tools; the single source of truth for callable tools |
@@ -152,6 +155,14 @@ This page establishes canonical names for Aleph concepts to ensure consistency a
 | **EffectClaim** | 效果声明 | `src/capability/ownership.rs` — the claim record (`{ request_id, fence: FencingToken, owner: OwnerRef }`); state comes from `OwnershipTree::claim` / `claim_state` (`ClaimState::Active` / `Unknown`). The older standalone reconciliation module `src/capability/effect_claim.rs` (`EffectClaimState`) was deleted on 2026-12-11 in `6aed350c4e` |
 | **EventAudience** | 事件受众 | `src/capability/event_audience.rs` — the trusted audience that may observe events (`TrustedEventScope`); not another ACL store |
 | **DiagnosticControl** | 诊断控制 | `src/capability/diagnostic_control.rs` — the projection host's diagnostic plane: at most one hold at a time (`DiagnosticStatus`), auto-released on timeout |
+
+## Context and Session Scope
+
+| English | Chinese | Definition |
+|---------|---------|------------|
+| **Context layer** | 上下文层 | One of the four representations of a conversation — raw event log, fold records, per-request view, model deliverable; moving between them is an authorized projection, not string editing, and the fold registry keeps no second table beside `session_events`. See [Context layers](./architecture/context-layers) |
+| **Fold and rescue** | 折叠与救援 | A fold is a derived, atomically committed view over a journal span that never deletes source events; rescue is a fresh authorized projection of the same run after overflow, capped by `MAX_REACTIVE_COMPACT_ATTEMPTS = 2` and required to be measurably smaller than the failed input. See [Context layers](./architecture/context-layers) |
+| **Project binding** | 项目绑定 | The `(session, root)` directory selection (`SelectedDirectory` / `DirectoryBinding` in `src/projects/directory.rs`) that turns a run into a scoped run; with no selection a run stays in the agent's own workspace, and switches use `expected_revision` compare-and-swap. See [Projects](./concepts/projects) |
 
 ## Security
 

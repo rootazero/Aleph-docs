@@ -1,0 +1,131 @@
+---
+title: Shell authorization, identity and sandbox edges
+description: How a local Shell operation gets authorized, what the approval card actually commits to, how the helper's identity is derived, and which failures close the door instead of opening a fallback.
+---
+
+The privileged Shell path is not a general "run this as admin" channel. It is a small set of typed operations, each turned into a reviewable card, released exactly once, and carried out by a helper whose identity is re-derived from OS evidence rather than trusted from a process name. This page covers that authorization model, the identity chain behind it, and the point where authorization ends and sandboxing begins.
+
+Source of truth: `desktop/shared/src/shell_auth.rs`, `desktop/shared/src/shell_auth/identity.rs`, `desktop/shared/src/shell_auth/enrollment.rs`, `desktop/shared/src/shell_auth/native.rs`, `crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs`, `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs`.
+
+## What can be authorized
+
+`desktop/shared/src/shell_auth.rs::NativeRequest` is the complete list of operations the native path will consider:
+
+| Operation | What it does |
+|---|---|
+| `Install(Box<InstallPlan>)` | Install a package transaction the local source resolved |
+| `GitHubLogin { host, account, executable_digest, profile_digest, scopes }` | Authorize the GitHub CLI for one account with an explicit scope set |
+| `Unlock { purpose }` | Request system credential access for one stated purpose |
+
+There is no "arbitrary command" variant, and there is no way to widen one of these from the outside. `desktop/shared/src/shell_auth/native.rs::NativeLauncher` states the boundary directly: no process paths, credential data, or operation arguments are accepted from the model or from a Panel connection. `desktop/shared/src/shell_auth/proof.rs::InstallPlan` says the same for installs — a plan is resolved by the local source and is never deserialized from tool arguments.
+
+Every label that reaches a human is narrowed by `desktop/shared/src/shell_auth.rs::TargetLabel`: non-empty, at most 128 bytes, ASCII alphanumerics plus `.-_:@+`. Platform output never becomes a label, so a malicious string from a helper cannot be rendered as if it were a trusted host or account name.
+
+### The approval card is the authorization
+
+`desktop/shared/src/shell_auth.rs::NativeTarget::approval_summary` renders the whole transaction from the **same immutable target** that will later be released: host, operation, and for installs every artifact's name, version, SHA-256 and script digests; for GitHub logins the account, host, scopes and both binary digests.
+
+Two consequences follow:
+
+- If the rendered card would exceed `MAX_REVIEW_BYTES` (8192) or the target is not valid, the function returns `None`, and `desktop/shared/src/shell_auth/native.rs::NativeCatalog::connect` refuses the operation with `InvalidProof`. **A transaction the operator cannot fully review is not offered at all** — it is not truncated into an approvable-looking summary.
+- Because the card and the release share one immutable target, approving the card cannot be divorced from what runs.
+
+Before anything is offered, `NativeCatalog::connect` also requires the retired token to be live, the intent's operator to equal the bound operator, the requester to match, the peer's session to equal the operator's session, and the bound identity's account to equal the peer's account. Any mismatch is `InvalidProof`.
+
+`desktop/shared/src/shell_auth.rs::resolve_operator` requires **exactly one** matching operator session. Zero matches and multiple matches both yield `NeedsOperator`; the code never picks the first plausible session.
+
+### One release, once
+
+`desktop/shared/src/shell_auth.rs::native_rendezvous` pairs a `NativeRelease` with a `WaitingNativeExecutor`. The release side flips an `attempted` flag before doing anything else, so a second `try_release_before` returns `false` regardless of timing. Release is only possible while the executor is inside its wait, the deadline has not passed, and any protection guard is still current.
+
+`desktop/shared/src/shell_auth.rs::WaitingNativeExecutor::wait` documents the failure rule: a timeout or a disconnect discards the attempt and requires **fresh authorization**. The enrollment exchange has `ENROLLMENT_TIMEOUT` of 60 seconds, and on Unix the `REOPEN_REQUEST` byte only wakes the next handshake — it carries no identity and no authorization.
+
+Observation is deliberately conservative. `desktop/shared/src/shell_auth.rs::Observation` distinguishes `Unknown`, `Absent` and `Present(proof)`, and `desktop/shared/src/shell_auth.rs::NativeTarget::preflight` only continues on `Absent` with a valid target. An unavailable or ambiguous read produces `Unknown` and never triggers a second external grant.
+
+Status is reported through `desktop/shared/src/shell_auth.rs::NativeStatus`: `needs_operator`, `awaiting_consent`, `verifying`, `verified`, `denied`, `unavailable`, `unknown`. `unavailable` and `unknown` are distinct outcomes, not synonyms for "nothing to do".
+
+## Identity: derived, not declared
+
+`desktop/shared/src/shell_auth/identity.rs` supplies the local OS evidence for the private transport. Four roles exist — `Core`, `Host`, `Provider`, `Helper` — and `desktop/shared/src/shell_auth/identity.rs::allowed_edge` permits only `Core↔Host`, `Core↔Provider`, `Host↔Provider`, and `Provider↔Helper`. A `Core↔Helper` or `Host↔Helper` edge is rejected as `EndpointUnverified` no matter how healthy the process looks.
+
+`desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::verify` builds the peer from both ends independently, with reversed roles and the same fresh Core nonce. The connection label is a SHA-256 over the nonce, both process digests (ordered by role), the session, and the release archive fingerprint, under the domain separator `aleph.shell.platform.v1`. A zero nonce or a disallowed edge fails immediately.
+
+The important method is `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::revalidate`: process, installation and desktop evidence are **re-read after every wait and before every privileged step**. If the current observation differs from the one captured at verification, the result is `EndpointUnverified`. Identity here is a property that keeps having to be true, not a credential issued once.
+
+`desktop/shared/src/shell_auth/identity.rs::InstallationKey` never exports private material and is scoped to an OS account incarnation. Reading its public key revalidates before and after; on Linux the broker key is re-read and compared against the cached one, and a change is reported as `Retired`.
+
+### What gets signed
+
+`desktop/shared/src/shell_auth/enrollment.rs::EnrollmentChallenge::signing_bytes` serializes the typed fields in declaration order under the domain separator `aleph.shell.enroll.v2`. It refuses to produce bytes when the generation is zero, the installation or nonce is all-zero, any label is invalid, or the purpose is invalid — and it never signs an arbitrary buffer supplied by an IPC caller.
+
+`desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::enrollment_message` additionally requires the challenge's OS account, session and connection to match the peer exactly, and `challenge.installation` to equal the SHA-256 of the public key being enrolled.
+
+The trust root is not configurable at runtime. `desktop/shared/src/shell_auth/identity/release.rs::VerifiedRelease` is constructed from the update manifest, its detached signature, and the local archive, verified against the updater public key embedded at compile time from `desktop/nsh-shell/nsh.json`. There is no constructor that accepts a caller-selected trust root or precomputed member digests.
+
+## Platform matrix
+
+Each platform selects a native service per purpose, then builds the catalog. If no signed launcher is available, `desktop/shared/src/shell_auth/native.rs::NativeCatalog::new` returns `PlatformUnavailable` — the request is denied, not rerouted through an unsigned helper. Each platform has a test named `shell_policy_native_denial_without_signed_service` pinning that behavior.
+
+| Purpose | macOS | Linux | Windows |
+|---|---|---|---|
+| `Install` | `SignedMacHelper` | `Polkit` | `Uac` |
+| `Login`, `Unlock` | `Keychain` | `SecretService` | `WindowsCredentialManager` |
+
+Sources: `desktop/macos/src/shell_auth.rs::service`, `desktop/linux/src/shell_auth.rs::service`, `desktop/windows/src/shell_auth.rs::service`.
+
+The transport differs too. On Unix the local endpoint is a `UnixStream`; on Windows, `desktop/shared/src/shell_auth/identity.rs::LocalEndpoint` is a `Server` or `Client` pipe pair, and both sides carry an `expected_peer` process handle captured at launch, so the pipe is checked against the process it was launched with.
+
+Release verification only recognizes `macos-aarch64`, `linux-x86_64` and `windows-x86_64` (`desktop/shared/src/shell_auth/identity/release.rs::Platform::current`). The member list is `aleph-server` (Core), `Aleph` (Host) and `aleph-computer-use-provider` (Provider); macOS adds the `AlephBridge` helper and Linux adds `aleph-shell-identity`. Windows has no Helper member.
+
+## Where authorization stops and sandboxing starts
+
+A granted operation still has to survive process creation. `crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs::ShellLifecycle` tracks `PREPARING → SPAWNED → RUNNING → REAPED`, with `CANCELLED` and `CANCELLED_BEFORE_SPAWN` as terminal alternatives.
+
+On Linux and macOS, `ShellLifecycle::spawn` requires the live Shell source to confirm process creation over a registered socket, within at most 250 ms of remaining budget. After taking the spawn fence it checks again that the socket is still live, silent and unexpired — because a cancellation or an expired grant can win while the fence was being acquired. Failure at either point is `SandboxError::CapabilityDenied`, and no process is created.
+
+One deliberate asymmetry: if the child **was** created but writing the acknowledgement back fails, the child is not killed. The acknowledgement protects the connection's ability to serve the next job, not the child's existence.
+
+### Windows: a degradation chain with a floor
+
+Windows has three launch paths, tried in order by `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs::run_init`:
+
+1. **AppContainer** — a per-execution profile with capability SIDs derived from policy, workspace grant ACEs, and deny ACEs on metadata and secrets.
+2. **Restricted token** — the SP-3a path.
+3. **Host token** — plain `CreateProcessW`, with Job Object containment still applied.
+
+By default `use_app_container` and `use_restricted_token` are on and both `require_*` flags are off, so an AppContainer setup failure logs the reason and falls through to the restricted-token path, and a missing `ERROR_PRIVILEGE_NOT_HELD` privilege falls through to the host token.
+
+The floor is `crates/aleph-sandbox-provider/src/session.rs`: on Windows, when `protected_read_paths` is non-empty, `require_app_container` is forced to `true`. With protected read paths configured there is **no** downgrade — an AppContainer setup failure exits 64. Asking for a required capability while its `use_*` flag is off is caught earlier by `disabled_requirement` as a preflight blocker.
+
+`crates/aleph-sandbox-provider/src/sandbox/windows_init/imp/app_container.rs::AppContainerProfile` is RAII: dropping it revokes the workspace ACEs, deletes the profile, and frees the SIDs, in that order. For `<ws>/{.git,.aleph,.codex,.agents}`, an existing directory gets a deny ACE; an **absent** one gets an empty stub directory created first and then the ACE, because otherwise the sandboxed process could `mkdir` it and inherit the workspace root's `GENERIC_ALL`. The mask is `GENERIC_WRITE | DELETE`, so the container can still read `.git` for `git log` and `git status`.
+
+## Boundaries and failure modes
+
+| # | Trigger | Actual behavior | Source |
+|---|---|---|---|
+| SH-01 | No signed launcher on this platform | `PlatformUnavailable`; the request is denied rather than served by an unsigned helper | `desktop/shared/src/shell_auth/native.rs::NativeCatalog::new` |
+| SH-02 | Unsupported OS or architecture | `PlatformUnavailable`; only macos-aarch64, linux-x86_64, windows-x86_64 have a release asset | `desktop/shared/src/shell_auth/identity/release.rs::Platform::current` |
+| SH-03 | Zero or several matching operator sessions | `NeedsOperator`; no session is guessed | `desktop/shared/src/shell_auth.rs::resolve_operator` |
+| SH-04 | The approval card exceeds 8192 bytes or the target is invalid | The operation is refused with `InvalidProof`; it is not offered in truncated form | `desktop/shared/src/shell_auth.rs::NativeTarget::approval_summary` |
+| SH-05 | The observation is unknown, pending or ambiguous | Preflight stops at `Unknown` and never issues a second external grant | `desktop/shared/src/shell_auth.rs::NativeTarget::preflight` |
+| SH-06 | The same release is attempted twice | The second attempt returns `false`; authorization is single-use | `desktop/shared/src/shell_auth.rs::NativeRelease::try_release_before` |
+| SH-07 | The wait times out or the connection drops | The attempt is discarded and fresh authorization is required | `desktop/shared/src/shell_auth.rs::WaitingNativeExecutor::wait` |
+| SH-08 | Process, installation or desktop evidence changes while waiting | `revalidate()` returns `EndpointUnverified`; the peer identity stops being usable | `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::revalidate` |
+| SH-09 | A role edge outside the allowed set, e.g. Core↔Helper | `EndpointUnverified` | `desktop/shared/src/shell_auth/identity.rs::allowed_edge` |
+| SH-10 | The challenge's account, session or connection disagrees with the peer | `InvalidProof`; arbitrary IPC-supplied bytes are never signed | `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::enrollment_message` |
+| SH-11 | On Linux the broker key differs from the key being verified | `InvalidProof`; a key that changes during use reports `Retired` | `desktop/shared/src/shell_auth/identity.rs::VerifiedLocalPeer::verify_host_proof` |
+| SH-12 | GitHub scopes are empty, more than 32, unsorted, or contain illegal characters | The target is invalid and the request is not constructed | `desktop/shared/src/shell_auth/enrollment.rs::EnrollmentPurpose::is_valid` |
+| SH-13 | `gh auth status` exits 0 with an empty host map or a failed check | Treated as not authorized; the parsed JSON decides, not the exit code | `desktop/shared/src/shell_auth/proof.rs::verify_account` |
+| SH-14 | The live Shell source does not confirm process creation, or the confirmation expires while waiting for the fence | `CapabilityDenied` and no process is created | `crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs::ShellLifecycle::spawn` |
+| SH-15 | The child exists but the acknowledgement write fails | The child is not dropped or killed | `crates/aleph-sandbox-provider/src/sandbox/shell_lifecycle.rs::ShellLifecycle::spawn` |
+| SH-16 | AppContainer setup fails (`AppContainerSetupFailed`) and it is not required | The reason is logged and launch falls back to the restricted-token path, then to the host token with the Job Object still applied | `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs::run_init` |
+| SH-17 | `protected_read_paths` is configured on Windows | `require_app_container` is forced on; an AppContainer failure exits 64 with no downgrade | `crates/aleph-sandbox-provider/src/session.rs` |
+| SH-18 | A protected metadata directory such as `.git` does not exist yet | An empty stub is created before the deny ACE is stamped, so the sandbox cannot create a fully-writable directory itself | `crates/aleph-sandbox-provider/src/sandbox/windows_init/imp/app_container.rs::ensure_protected_metadata_deny` |
+| SH-19 | Reading the Windows sandbox init's exit code | 64 = a required capability was unavailable, 65 = setup/wait failure, 66 = argv parse failure, 67 = every spawn path failed, 78 = not Windows | `crates/aleph-sandbox-provider/src/sandbox/windows_init/mod.rs::run_init` |
+
+## Related pages
+
+- [Execution approval](./exec-approval) — the operator-facing approval flow this page's cards feed into.
+- [Sandboxing](./sandboxing) — the filesystem and network policy applied after launch.
+- [Local IPC security](./ipc) — the transport the peer identity is bound to.
+- [Security overview](./overview) — the wider trust model.

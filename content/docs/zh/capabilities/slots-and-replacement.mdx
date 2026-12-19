@@ -112,6 +112,50 @@ import { Callout } from "fumadocs-ui/components/callout";
 - provider 侧有 `ProviderId` 与 `ProviderState`（`src/capability/provider.rs`），它描述一个后端的生命周期，不是槽位；
 - 行为侧的注册表是 `src/extension/hooks/registry.rs`，它是 legacy hook 的注册表，既有 wire 表面仍使用 `crates/aleph-slot-api/src/hooks.rs` 的 24 变体 `HookEvent`，不是新 Hook@1 契约的生产分发器。
 
+## 实际运行的生命周期：发现到释放
+
+上面的蓝图解析器仍在规划中，但它底下的 **lease 流水线已经在运行**。实际路径是 发现 → 注册 → resolve → lease → 替换 → 释放，中心是 `src/capability/zahir_facade.rs` 的 `ZahirFacade`。
+
+### 一个宿主，两个事实源
+
+`ZahirFacade` 把现有的 `ToolBackendAdapter`（其内部 `ToolHandlerRegistry`，见 `src/tools/registry.rs`，是唯一可调用 Tool 事实源）与 `Arc<OwnershipTree>`（`src/capability/ownership.rs`，唯一 owner / revoke / dispose 事实源）组合起来。模块头注释写得很明确：facade **不持有第二份 descriptor 表、handler 表或 owner 计数器**，每次读取都穿过这两个事实源之一。因此，槽位 id、descriptor 或扫描到的目录项本身都不是可以调用的东西。
+
+### 发现与订阅
+
+`Zahir` trait（`src/capability/facade.rs`）暴露：
+
+- `describe(scope) -> CapabilitySnapshot` —— 可见 descriptor 加 `committed_cursor`；
+- `subscribe(scope, cursor) -> CapabilityChangeStream` —— 原子快照加增量流；
+- `resolve(reference) -> Result<BackendLease, ResolveError>`；
+- `validate_lease(&lease) -> Result<(), ResolveError>`。
+
+`subscribe` 背后的 registry 广播是实时**通知**通道，容量 256 槽，lag 会丢事件。它从来不是持久恢复源：落后的接收方从 fresh 快照重新同步并发出 `CapabilityChange::Invalidated`，而不是假装投递了每个事件。`Invalidated` 保留最后提交的 cursor——订阅者重新同步，而不是从零重来。
+
+### resolve 签发的是 lease，不是权限
+
+`BackendLease`（`src/capability/facade.rs`）携带 `descriptor`、resolve 时捕获的 `owner_generation` 与 `owner`、`source` 证据，以及 `required_resources`——审批前捕获的固定依赖，**使用时绝不再解析**。捕获的 `owner` 很重要：`OwnershipTree::register` 可能在不推进树 epoch 的情况下转移 owner，单凭 generation 无法把这种转移与未变绑定区分开。
+
+`validate_lease` 是 fail-closed。`ResolveError` 是封闭集合：
+
+| 变体 | 触发时机 |
+|---|---|
+| `Unknown` | 查找未命中、绑定缺失、descriptor 新鲜度不匹配，或任何无法归类的失败 |
+| `NotVisible` | 调用方 `Reference.visibility` 对该 id 没有绑定（仅 resolve） |
+| `Revoked` | 绑定已被撤销 |
+| `StaleOwner` | lease 的 `owner_generation` 落后于当前每绑定 generation（仅 validate） |
+| `StaleProvider` | provider 实例在 lease 签发后被停止或替换 |
+| `DependencyUnavailable { target, state }` | `Requires` 依赖可见但其 provider 不是 `Ready`；能力保持列出，调用被拒绝并带回依赖状态 |
+
+`StaleOwner` 刻意**不是** resolve 期错误：新签发的 lease 携带 resolve 时读到的 generation，构造时不可能过期。过期是**持有中** lease 的属性，在使用时再次检查。
+
+### 替换与释放
+
+替换是 registry 事务加 generation 变更，绝不是对存活 handler 的就地修改。`src/tools/registry.rs` 建立在 `src/capability/versioned_registry.rs` 的不可变发布原语上：`transact` 原子发布新 revision 并广播。捕获了 `CanonicalEntryLease` 的消费方用 `CanonicalEntryLease::validate` 对照当前 `CanonicalPublication` 再检查；文件头注释直接写出规则——过期句柄永远不能移除更新的条目。`RegistrationHandle::dispose` 只撤销该句柄自己拥有的注册。
+
+释放是 ownership 一侧。`OwnershipTree::bump(scope)` 重写某个 lifetime scope 及其之下每个绑定的 generation；`revoke` 与 `dispose` 不可逆并清除 effect claim。从那一刻起，变更前签发的每个 lease 都过不了 `validate_lease`。不存在让失效 lease 继续工作的路径：`StaleOwner` / `StaleProvider` 拒绝调用，`src/capability/special.rs` 在派发前还会再检查捕获的 special 记录是否仍是当前记录，这是过期捕获的 ABA 边界。
+
+这些检查读取的 descriptor、visibility 与 policy 字段见[能力模型](./capability-model)。
+
 ## 替换机制
 
 > **状态：规划中** — 蓝图 `docs/research/aleph_modularization_plan.md` §4 替换机制（§4.1 用户配置、§4.2 解析顺序、§4.3 生效与热换）。
@@ -165,6 +209,21 @@ import { Callout } from "fumadocs-ui/components/callout";
 - 显式声明回退到内置的槽位在调用期可以回退，但必须标出它是由内置实现的，并记一条审计事件——不允许静默回退。
 
 现状里没有任何一条对应物：没有内置实现的标记位，也没有回退审计事件。
+
+## 边界与失败模式
+
+- **CP-01 —— 槽位 id 不是授权。** `crates/aleph-slot-api/src/slot.rs` 的 `SlotId` / `ContractVersion` 是关联 newtype；任何插件都能表达，不等于获得授权。
+- **CP-02 —— Hook@1 闸门先于实现。** `validate_hook_request` 在 `Hook::execute` 之前拒绝版本、事件标签与 envelope 不匹配；legacy 24 变体 `HookEvent` 不是 Hook@1 的 wire 标签，新契约也不是生产 hook 派发器。
+- **CP-03 —— 一个可调用事实源，一个 owner 事实源。** `ZahirFacade` 不保存第二份 descriptor 或 handler 表：发现结果、descriptor 与快照描述状态，而不是复制状态。
+- **CP-04 —— resolve 签发 lease，使用时再校验。** 持有的 `BackendLease` 只在 `owner`、`owner_generation` 与 provider generation 仍匹配时有效，否则 `validate_lease` fail-closed。
+- **CP-05 —— 替换使失效，从不延期。** owner bump、revoke、dispose 或 provider 重启之后，先前签发的 lease 以 `StaleOwner` / `StaleProvider` 失败。不存在让替换前 lease 继续调用的宽限路径。
+- **CP-06 —— 通知不是恢复。** 256 槽广播在 lag 下会丢事件；订阅者在 `Invalidated` 时从快照重新同步并保留已提交 cursor，而不是从零重放。
+- **CP-07 —— 面向用户的槽位配置仍在规划中。** SlotResolver、SlotPlan、`[slots."<slot-id>"]` 配置节与 `config::live_apply` 的 `slots` 分支都不存在；今天 `register` / `replace` / `unregister` 的调用方是内部注册路径。
+- **CP-08 —— 过期句柄删不掉更新的条目。** 精确注册句柄、provider generation 与 owner token 封住 ABA：旧实现无法注销或覆盖更新的 revision。
+- **CP-09 —— 依赖不可用是拒绝，不是消失。** `DependencyUnavailable` 让能力保持列出并返回依赖的 `ProviderState`，模型能看到原因并稍后重试。
+- **CP-10 —— 发现输出是描述性的。** 扫描到的技能目录、MCP 服务器条目或 marketplace 记录，只有经过注册与 resolve 签发 lease 之后才变得可调用。
+- **CP-11 —— 已配置不等于在运行。** 在配置里修改 channel 或 MCP 后端改变的是声明状态；运行中的后端仍遵守同一套 registry revision 与 lease generation 纪律。
+- **CP-12 —— revoke 与 dispose 不可逆。** ownership 移除清除 effect claim，并把 id 或 scope 加入不可逆集合；不存在复活旧 lease 的撤销操作。
 
 ## 规划中与现状对照表
 
